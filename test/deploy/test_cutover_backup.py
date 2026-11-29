@@ -118,8 +118,11 @@ class CutoverVerification(unittest.TestCase):
         self.assertEqual(inspect.call_args_list, [unittest.mock.call("vm2api"), unittest.mock.call("vm2api")])
         self.assertIs(self.cutover.control, self.before["control"])
 
-    def verify(self, live, reference="registry.example/vm2api@sha256:manifest"):
-        self.cutover.snapshot = Mock(return_value={**self.before, "control": live})
+    def verify(self, live, reference="registry.example/vm2api@sha256:manifest", *, slots=None):
+        snapshot = {**self.before, "control": live}
+        if slots is not None:
+            snapshot["slots"] = slots
+        self.cutover.snapshot = Mock(return_value=snapshot)
         with patch.object(cutover, "output", return_value=json.dumps([self.image])), \
              patch.object(cutover.urllib.request, "urlopen") as urlopen:
             response = urlopen.return_value.__enter__.return_value
@@ -133,6 +136,25 @@ class CutoverVerification(unittest.TestCase):
                 result = self.verify(self.live, reference)
                 self.assertTrue(result["passed"])
                 self.assertEqual(result["image_id"], "sha256:new")
+
+    def test_verify_checks_running_kernels_and_preserves_paused_slot_state(self):
+        slot = dict.fromkeys(("protected_hash", "account_identity_hash", "schedule_state", "container_id",
+                              "started_at", "image_id", "container_mounts_hash"))
+        running = {**slot, "status": "running", "schedulable": True, "healthy": True,
+                   "inflight": 0, "queue_depth": 0}
+        paused = {**running, "status": "paused", "schedulable": False}
+        self.before["slots"] = {"running": running, "paused": paused}
+
+        after = {"running": running, "paused": {**paused, "healthy": False}}
+        result = self.verify(self.live, slots=after)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["healthy"], 1)
+        self.assertEqual(result["healthy_required_kernels"], result["required_kernels"])
+
+        with self.assertRaisesRegex(RuntimeError, "Not all (required )?kernels healthy"):
+            self.verify(self.live, slots={**after, "running": {**running, "healthy": False}})
+        with self.assertRaisesRegex(RuntimeError, "Protected slot field changed.*:status"):
+            self.verify(self.live, slots={**after, "paused": {**paused, "status": "running"}})
 
     def test_verify_still_rejects_wrong_images_revisions_mounts_and_environment(self):
         cases = [

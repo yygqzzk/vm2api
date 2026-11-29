@@ -244,10 +244,15 @@ class Cutover:
         yield from protected_vm_files(self.vmroot)
 
     def fleet_summary(self, state):
-        return {"slots": len(state["slots"]),
-                "healthy": sum(s["healthy"] for s in state["slots"].values()),
-                "inflight": sum(s["inflight"] for s in state["slots"].values()),
-                "queue_depth": sum(s["queue_depth"] for s in state["slots"].values())}
+        slots = state["slots"].values()
+        # Paused and stopped slots can lose their controller-owned kernel during a swap.
+        required = [s for s in slots if s["status"] not in ("paused", "stopped") or s["schedulable"] is not False]
+        return {"slots": len(slots),
+                "healthy": sum(s["healthy"] for s in slots),
+                "required_kernels": len(required),
+                "healthy_required_kernels": sum(s["healthy"] for s in required),
+                "inflight": sum(s["inflight"] for s in slots),
+                "queue_depth": sum(s["queue_depth"] for s in slots)}
 
     def browser_idle(self):
         require(not output(["docker", "ps", "-q", "--filter", "name=kin-browser-"]).strip(),
@@ -300,7 +305,8 @@ class Cutover:
         self.browser_idle()
         before = self.snapshot()
         summary = self.fleet_summary(before)
-        require(summary["healthy"] == summary["slots"] and summary["slots"] > 0, "Fleet not fully healthy")
+        require(summary["slots"] > 0 and summary["healthy_required_kernels"] == summary["required_kernels"],
+                "Required kernels not fully healthy")
         parent = self.root / "backups"
         parent.mkdir(mode=0o700, exist_ok=True)
         folder = parent / ("cutover-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
@@ -490,7 +496,8 @@ for (const id of IDS) {
                           "container_id", "started_at", "image_id", "container_mounts_hash"):
                 require(after["slots"][vid][field] == old[field],
                         "Protected slot field changed: " + hashlib.sha256(vid.encode()).hexdigest()[:12] + ":" + field)
-        require(self.fleet_summary(after)["healthy"] == len(before["slots"]), "Not all kernels healthy")
+        summary = self.fleet_summary(after)
+        require(summary["healthy_required_kernels"] == summary["required_kernels"], "Not all required kernels healthy")
         expected_db = json.loads((folder / "database.json").read_text())
         additions = {}
         for table, expected_rows in expected_db["protected"].items():
@@ -506,7 +513,7 @@ for (const id of IDS) {
                 "mounts_and_compose_environment_preserved": True, "protected_configuration_preserved": True,
                 "account_identity_and_fingerprints_preserved": True, "slot_containers_unchanged": True,
                 "protected_rows_unchanged": True, "business_additions_during_window": additions,
-                **self.fleet_summary(after)}
+                **summary}
 
     def rollback_script(self, folder):
         prefix = self.compose_prefix()
