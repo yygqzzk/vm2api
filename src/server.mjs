@@ -1,3 +1,4 @@
+import { createGeminiInferenceEvidence } from './lib/gemini/inference-evidence.mjs'
 /**
  * vm2api — Node control plane.
  * Inference data plane: one long-lived Go slot worker per VM
@@ -81,6 +82,7 @@ import {
   normalizeCragZombieGuardConfig,
 } from './lib/vm/crag-zombie-guard.mjs'
 import { kernelFaults, rustKernelHealth } from './lib/transport/rust-kernel-client.mjs'
+import { recycleStaleCodexKernels } from './lib/transport/codex-kernel-supervisor.mjs'
 import { slotExec } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
 import { releaseKernelInstallSafetyHold, resumePendingKernelInstalls } from './lib/vm/kernel-install.mjs'
@@ -93,7 +95,7 @@ import { invalidateLiveCredentialCache } from './lib/admin/panel-live-credential
 import { normalizeHealthProbeConfig, createHealthProbeMonitor, HEALTH_REAL_HEADER } from './lib/admin/health-probe.mjs'
 import { normalizeNotifyConfig, createNotifyMonitor, dispatchNotify } from './lib/admin/notify.mjs'
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
-import { runVmTestChat } from './lib/admin/vm-test-chat.mjs'
+import { resolveSelfLoopbackBaseUrl, runVmTestChat } from './lib/admin/vm-test-chat.mjs'
 import { VmTestScheduleRunner } from './lib/admin/vm-test-schedule.mjs'
 import { TestReports } from './lib/fork/test-reports/store.mjs'
 import {
@@ -218,6 +220,8 @@ import { createKeySelfHandler, KEY_SELF_PATHS } from './lib/protocol/key-self.mj
 import { createPanelHandler, syncInstalledKernels } from './lib/admin/panel-routes.mjs'
 import { IntegrationTokenStore } from './lib/admin/integration-tokens.mjs'
 import { createIntegrationHandler } from './lib/admin/integration-routes.mjs'
+import { AfoBackendModeStore } from './lib/afo/backend-mode.mjs'
+import { SupplierTagStore } from './lib/afo/supplier-tags.mjs'
 import {
   createCragShopHandler,
   createGeminiCragShopHandler,
@@ -426,8 +430,8 @@ if (vmSync.reclaimed_vm_ids.length) {
 }
 // Idempotent Leader-only backfill of legacy vm_pools -> scheduler_pools (skipped under KIN_STANDBY=1 until SIGUSR2).
 runAtActivation('scheduler-pools-bootstrap', () => {
-  const res = bootstrapSchedulerPools({ db: getDb(), isStandby: !standbyActive })
-  if (res.pools || res.members || res.bindings || res.apiKeysUpdated) {
+  const res = bootstrapSchedulerPools({ db: getDb(), isStandby: !standbyActive, vms: listVms(cfg.paths.project) })
+  if (res.pools || res.members || res.repairedMembers || res.bindings || res.apiKeysUpdated) {
     console.log('[db] scheduler pools bootstrapped:', JSON.stringify(res))
   }
 })
@@ -762,7 +766,7 @@ healthMonitor = createHealthProbeMonitor({
       max_tokens: real.max_tokens,
       timeoutMs: real.timeout_ms,
       personaMode: 'overwrite',
-      baseUrl: `http://127.0.0.1:${cfg.port}`,
+      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
       unofficial: false,
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
@@ -819,7 +823,7 @@ const vmTestSchedule = new VmTestScheduleRunner({
       projectRoot: cfg.paths.project,
       vmId,
       ...params,
-      baseUrl: `http://127.0.0.1:${cfg.port}`,
+      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
       accountQuota,
     }),
@@ -1766,6 +1770,12 @@ const geminiScheduler = createGeminiScheduler({
   groupsRepo: { rateMultiplier: (id) => groupsRepo.rateMultiplier(id) },
   geminiOwnersRepo: geminiOwnersProxy,
   slotPrefs: geminiSlotPrefs,
+  inferenceEvidence: createGeminiInferenceEvidence({
+    settingsRepo: {
+      get: (key, fallback) => new SettingsRepo().get(key, fallback),
+      set: (key, value) => new SettingsRepo().set(key, value),
+    },
+  }),
   cragSubscription: geminiCragSubscription,
   getRoutingConfig: () => routingConfig,
   getAttemptsRepo: () => attemptsRepo,
@@ -1818,6 +1828,8 @@ poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)
 apiScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 const integrationTokenStore = new IntegrationTokenStore()
+const afoBackendModeStore = new AfoBackendModeStore()
+const supplierTagStore = new SupplierTagStore()
 const handlePanel = createPanelHandler({
   getDb,
   getSchedulerRuntime: () => schedulerRuntime,
@@ -1825,6 +1837,8 @@ const handlePanel = createPanelHandler({
     return schedulerRuntime
   },
   integrationTokenStore,
+  afoBackendModeStore,
+  supplierTagStore,
   cragSubscription,
   geminiCragSubscription,
   geminiOwnersRepo: geminiOwnersProxy,
@@ -1913,6 +1927,7 @@ const handlePanel = createPanelHandler({
 })
 const handleIntegration = createIntegrationHandler({
   tokenStore: integrationTokenStore,
+  backendModeStore: afoBackendModeStore,
   handlePanel,
   json,
   readBody,
@@ -2652,6 +2667,12 @@ function runExclusivePass() {
     const synced = await runCapture('/usr/local/bin/vm2api-entrypoint', ['sync'], { timeoutMs: 120_000 })
     const wrapChanged = /WRAP_CHANGED=1/.test(synced.stdout || '')
     if (synced.status !== 0) console.error(`[handover] shared sync failed: ${(synced.stderr || '').trim().slice(-300)}`)
+    const codexRecycled = await recycleStaleCodexKernels().catch((e) => ({
+      recycled: [],
+      deferred: [],
+      failed: [],
+      error: e?.message || String(e),
+    }))
     refreshGuestBin()
     const done = await markExclusive()
     // Gates whose recreate was deferred were just ensured by markExclusive; re-check only the others.
@@ -2683,7 +2704,14 @@ function runExclusivePass() {
       )
     }
     console.log(
-      JSON.stringify({ event: 'handover-exclusive', synced: synced.status === 0, wrapChanged, deferred: keys, done }),
+      JSON.stringify({
+        event: 'handover-exclusive',
+        synced: synced.status === 0,
+        wrapChanged,
+        codexRecycled,
+        deferred: keys,
+        done,
+      }),
     )
   })()
   return exclusivePass
