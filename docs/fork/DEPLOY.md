@@ -66,7 +66,7 @@
 
 ## v1.4.287 切换检查
 
-从 `1.4.229` 升至 `1.4.287`，控制面使用新增的 Rust `kin-scheduler`。隔离 PostgreSQL 18 已验证 007–012 迁移、二启、旧镜像回读及独立库恢复。迁移会把现有端点的 `persona` body policy 改为 `caller`。切换前按实际数据库清点受影响端点。旧粘性记录仍在 `sticky_sessions`，Rust 读取 `scheduler_sticky_bindings`。切换后的首轮请求会重新建立粘性和 Codex 缓存键。此后同一会话在同槽沿用缓存键，并发借槽保留主绑定。有状态续写沿用新调度器已建立的主绑定。
+从 `1.4.229` 升至 `1.4.287` 或更新版本时，控制面使用 Rust `kin-scheduler`。隔离 PostgreSQL 18 已验证 007–012 迁移、二启、旧镜像回读及独立库恢复。迁移会把现有端点的 `persona` body policy 改为 `caller`。切换前按实际数据库清点受影响端点。旧粘性记录仍在 `sticky_sessions`，Rust 读取 `scheduler_sticky_bindings`。升级后通过 `/api/panel/scheduler/explain` 验证绑定密钥能够在原账号池内选槽。`1.4.292` 使用上游 Codex 调度和会话策略。
 
 线上如使用 Compose PostgreSQL，先安装本候选的 `vm2api-cutover`。切换工具核对控制面配置指向同一 Compose 项目的 PostgreSQL，生成 `postgres.dump`，读完整份归档并保存 SHA-256。数据库回滚演练在隔离库恢复，线上程序回滚走旧镜像并保留当时的业务数据。
 

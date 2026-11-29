@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.4.292 — 2026-11-30 · Codex 热路径缓存与内核回收不杀在途流、虚拟机列表批量操作、新建与导入的默认值预选（含外部贡献）
+
+> 本版合并发布 `dev` 上 v1.4.291 之后连续合入的 4 个改动（#2223、#2219、#2220、#2225）。它们在发版前已先后合入 `dev`，无法再拆开；`main` 只接受 `dev -> main` 的普通合并，所以只能合成一版。
+
+- **Codex 热路径缓存、内核回收不再杀掉在途流，并对齐 PG 下的虚拟机镜像与冷却（#2223，Phase A，零 DDL）**：
+  - `writeCodexKernelConfig` 缓存序列化后的内容（`configWriteCache`），`ensureCodexKernel` 的健康探测加 5 秒 TTL 缓存，并在二进制被替换（`statSync` 即时检查）、传输错误或进程退出时立即失效，去掉每一跳重复的磁盘写和 `/internal/health` UDS 往返。
+  - 新增对本机 Codex 内核真实在途并发的计数（`acquireCodexKernelInFlight` / `getCodexKernelInFlight`），覆盖 `handle-codex.mjs` 与 `codex-kernel-client.mjs`；`codex-kernel-supervisor.mjs` 的主动 / 惰性回收按“真实在途”与原有信号取较大值判断，不会在仍有流进行时杀掉内核。此前只看 `openAIRuntimeSignals(vmId).inFlight`，内核上仍有流而该信号为 0 时（回归用例复现）会被回收。面板同时展示 Codex 的实时在途数。
+  - `vms-repo.mjs` 收口 `buildSafeVmRowParams` 为单一来源，Codex 虚拟机行补齐 `email`、`org_uuid`、`oauth_expires_at`、`oauth_source`，并通过 `stripCodexSecrets` 去掉原始令牌。
+  - PG 模式新增异步 `refreshActiveNodePenaltiesAsync`（2 秒 L1 缓存，PG 模式下不再 `Atomics.wait`）与异步 `unrestNode` 删除；`activeNodePenalties()`、`panel-api.mjs` 与 `needsStaleCodexCreditsRefresh()` 暴露 `codex_vm` 冷却。
+  - **已知边界**：PG 相关路径只在 SQLite 与模拟的异步 `pgPool` 上测过，**没有在真实 PostgreSQL 18 + Redis 8 上做端到端验证**（作者明确推迟到后续阶段）；本阶段无 DDL、无 Redis 键变化，回退是整体 revert 单个提交。未部署 `ph24`。
+- **虚拟机列表与机架视图支持批量操作（#2219，外部贡献 `Niutopia`，纯前端）**：多选后可批量恢复冷却 / 熔断、启用调度、停用调度、重置、删除。逐台调用服务端已有接口，权限仍由服务端校验，不新增后端路径。
+  - 安全设计：重置与删除需输入 `RESET N` / `DELETE N` 确认短语；重置与删除串行执行，恢复与启停调度并发 3；按动作把选中项分为可执行与自动跳过（附原因）；删除范围含全局活跃槽时先切走活跃槽，切换失败则整批中止、不强删；`force` 只对用户勾选且确属“节点不可达”的普通槽生效；可中途停止剩余项，逐项显示结果与警告（例如 CRAG 额度待回收、节点不可达未清理容器）。
+  - **已知边界**：只有单测、类型检查与构建层面的验证，没有渲染真实面板、没有对真实虚拟机批量重置或删除，也没有看移动端与暗色下的呈现；与 AFO 模式（v1.4.290）同在列表页，自动合并无冲突但未做同屏交互验证。
+- **新建与导入虚拟机支持默认平台、数据面、系统、区域与语言（#2220，外部贡献 `Niutopia`）**：`routing.vm` 新增 `default_platform`（`anthropic` / `openai`）、`default_dataplane`（`wrap` / `crag`）、`default_kernel`（`ubuntu-24.04` / `debian-12` / `archlinux` / `fedora-41` / `crag-debian13`，`debian-13` 归一为 `crag-debian13`）、`default_region`（`auto` / `us-west` / `us-central` / `us-east` / `eu-west` / `ap-east` / `ap-southeast`）、`default_locale`（`en_US.UTF-8` / `zh_CN.UTF-8` / `ja_JP.UTF-8` / `C.UTF-8`），在 `src/lib/vm/machine-spec.mjs` 做归一化与严格校验，缺省按各自默认值归一。
+  - 跨字段约束前后端一致：`openai` 平台把 `crag` / `crag-debian13` 退回 `wrap` / `ubuntu-24.04`；`crag-debian13` 锁定 `default_dataplane` 为 `crag`；非法补丁返回 400。
+  - 规格页新增折叠区“默认平台与内核”“默认系统与环境”及右栏“新建 / 导入默认预选”摘要；新建与导入（导入流程第一步）通过 `useCreateVmDraft` 预选这 5 个默认值。目标宿主不支持 CRAG 时回退 `cli-node` / `ubuntu-24.04`。`POST /api/panel/vms/create` 省略字段时的行为不变。
+  - **已知边界**：作者在编译产物上做过暗色目视验证，我方没有复现渲染。
+- **合并 `vm-list-table.tsx` 里对 `@/lib/gemini-account-status` 的重复导入（#2225）**：#2214 合入后该文件同时存在两条导入，触发 eslint `no-duplicate-imports`（web CI 不跑 eslint，所以一直没被发现）。现合并为一条，导入的 7 个符号不变，仅按字母序排列，无行为变化。`dev` 上另有 16 个历史遗留的 eslint 错误（13 个 `no-restricted-imports` 分层规则、2 个 `exhaustive-deps`、1 个 `preserve-manual-memoization`）不在本次范围，是否把 eslint 纳入 CI 另议。
+- 部署说明：含控制面（Node）与前端改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本改动；更新镜像并重启 `vm2api` 生效。已有 `routing.vm` 缺少新键时按默认值归一化，无需手动迁移。
+
+## 1.4.291 — 2026-11-30 · CRAGGemini 错误契约封闭：未登记的 400 / 413 / 422 不再熔断与换号，会话绑定改为滚动 1800s，缓存读不再双计
+
+- **未登记的 400 / 413 / 422 不再跌成 502，也不再触发熔断与跨号换号（#2208）**：CRAGGemini 内核返回的未登记校验错误码（如 `unsupported_field`、`invalid_messages`、`prompt_part_too_long`、`unsupported_media_type`）此前在 `direct-client.mjs`、`scheduler.mjs`、`gemini_host_native.py` 三处都落成 `502 gemini_inference_failed`，被计入 `unitCircuit` 并触发换号；建流前的 HTTP 错误与流内 SSE `error` 帧各有一套不完整的映射，内核给出的 `retryable` / `failoverable` 也被丢弃。
+  - `direct-client.mjs` 的 `mapCragWorkerError` 与 `gemini_host_native.py` 的 `_map_worker_error` 现逐分支镜像同一份封闭错误字典：校验类 400 → `400 gemini_invalid_request`，`request_size` → 413，通用 `400 / 413 / 422` 兜底 → `gemini_invalid_request`（`retryable=false`、`failoverable=false`、不熔断）；`acp_models_uninitialized` → 502 可换号，`acp_builtin_tool_denied` → 502 不换号不熔断；无 `upstream_status` 的 403 账号类字面码稳定返回 403；`429 QUOTA_EXHAUSTED` / `INSUFFICIENT_G1_CREDITS_BALANCE` 缺省 `retryable=false`、`failoverable=true`。
+  - `extractCragErrorFields` 读取顶层、嵌套 `error`、`details` 里的布尔 `retryable` / `failoverable`；`scheduler.mjs` 的 `/infer` HTTP 错误与两条流内 SSE 错误路径统一经 `buildMappedInferFailure` / `mapStreamFailure` 收口。`failoverable=false` 或 400 / 413 / 422 永不 `recordFailure`、永不 `switchNode`；`failoverable=true` 且未出首字节才换号；`retryable=false` 跳过同号重试。**内核没有带这些字段时保持旧行为。**
+  - `partial_output_nonretryable` 不再被当作会话冲突：首字节前不再自动 `_r1` 同号重发（此前可能重放已产生副作用的部分输出），并清理损坏的会话绑定。
+- **会话 / 响应 ID 绑定改为滚动 1800s、逐条 LRU 淘汰，不再整表清空（#2208）**：`outboundConversationMemory` / `toolContinuationBindings` 满额时此前直接 `Map.clear()`，一次溢出就清掉全部 4096 / 2048 条绑定；`CONV_MEMORY` / `RESPONSE_ID` 绑定的 TTL 为 24 小时且命中不续期，与内核 `session_idle_ttl_secs=600`、sticky `ttl_seconds=3600` 三处不一致。现两者对齐 1800s，命中即续期并按访问序维护，满额先清过期项再逐条淘汰最久未访问项；`routing-config` 默认 `session_idle_ttl_secs=1800`、`sticky.ttl_seconds=1800`，`gemini-host.py` 的 `NATIVE_SESSION_TTL` / `sticky_ttl_secs` 同步；`TOOL_CONTINUATION_TTL_MS` 仍为 10 分钟（只改为命中续期加 LRU）。
+- **缓存读不再双倍扣减，补上缓存写计量（#2208）**：`releaseLease` 的 `tokens_used` 此前同时累加同义键 `cache_read_tokens` 与 `cache_read_input_tokens`，缓存读被计两次；`cache_creation_input_tokens` 完全没有提取。现只计一次缓存读（`cache_read_input_tokens ?? cache_read_tokens`），并在 `usageFromProviderResult`、`normalizeGeminiUsage`、透传的 `usageMetadata`、`provider_result` 解码与 `toAnthropicUsage` 补齐 `cache_creation_input_tokens`（兼容 `cachedWriteTokens`，缺省 0）。
+- **host 按能力位写配置，内核扩展能力位不再被丢弃（#2208）**：`normalizeTargetCapabilities` 此前只保留 3 个硬编码键，现除校验 `internal_wire_protocols` 外透传 `acp_admission_v1`、`error_contract_v2`、`acp_process_per_session_v1` 等扩展能力位。`gemini-host.py` 向 `kernel.json`、`PUT /internal/v1/policy`、`POST /internal/v1/accounts` 写入新键时，按 `KERNEL_BASE_CONFIG_FIELDS` / `KERNEL_BASE_POLICY_PATCH_FIELDS` / `ACCOUNT_BINDING_BASE_FIELDS` 白名单、manifest 能力位（`account_rules_v1`、`acp_process_per_session_v1`）与 `payload_version < (0,4,5,1)` 三重守门，避免向 `deny_unknown_fields` 的 0.5.7 内核写入未知键导致启动失败；400 / 413 / 422 / 499 这类客户端请求错不再计入 daemon 健康失败。`scripts/verify-craggemini-sessions.mjs` 的会话格式校验改为 `^cs_[a-f0-9]{24}(?:_r\d+)?$`（原来校验的是已废弃的 `gc_<24hex>`）。
+- **验证与已知边界**：
+  - 发布前把 #2208 合进最新 `dev`（含 v1.4.290 与同样改了 `scheduler.mjs` 的 #2214）后重跑：Gemini 关联 19 个测试文件 303 例、`npm run test:ci` 13 个文件 224 例、4 个 Python 测试均通过；手破（禁用 `direct-client.mjs` 的 400 / 413 / 422 兜底）使 `gemini-scheduling-status` 的 `Step 2 guard` 用例转红，还原后通过。
+  - 内核侧输出 `retryable` / `failoverable` 与新错误码（Step 3，在内核仓）尚未落地，本版依靠“字段缺省保持旧行为”兼容现役 0.5.7；入站四协议统一整流（Step 4）延后。
+  - 作者的 48 例五进程本地回环 Replay 用的是 antigravity-cli-proxy PR #28 分支 `89c8628` 配对内核，不是现役 0.5.7。在现役 0.5.7 上仍有两项待内核收口：`messages/upstream-partial-event` 仍按 `upstream_http (retryable: true)` 重试（3 次尝试、1 次换号）；`agy 1.5.9` 在前置 3 秒纯 SSE 心跳后不吐 chunk，会 `first_byte_timeout` 返回 504（两者都不熔断）。
+  - 未在 `ph24` 灰度，未接真实 Gemini 账号。
+- 部署说明：含控制面（Node）与 `scripts/gemini-host.py`、`scripts/gemini_host_native.py`、`scripts/verify-craggemini-sessions.mjs` 改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、零 `web/` 变更；更新镜像并重启 `vm2api` 生效，Gemini host 服务需一起更新并重启。注意会话记忆与响应 ID 绑定的有效期由 24 小时改为滚动 1800 秒：空闲超过 30 分钟的会话续接会回到新会话，依赖更长续接窗口的客户端需知悉。
+
 ## 1.4.290 — 2026-11-29 · AFO 后端模式与 crag-debian13 KVM 默认、Gemini 面板状态拆分、原生工具契约校验与多项修复（含外部贡献）
 
 > 本版为积压合并发布：自 v1.4.287 起已陆续合入 `dev` 的 12 个改动合成一版（hotfix v1.4.288 / v1.4.289 已单独发布）。此后每个功能或修复单独发一版。

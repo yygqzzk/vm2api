@@ -974,6 +974,7 @@ export function bootstrapSchedulerPools({ db = getDb(), isStandby = false, vms =
     const legacyMembers = db
       .prepare('SELECT pool_id, vm_id, created_at FROM vm_pool_members ORDER BY pool_id, vm_id')
       .all()
+    const legacyVmIds = new Set(legacyMembers.map((member) => member.vm_id))
     for (const member of legacyMembers) {
       const members = legacyMembersByPool.get(member.pool_id) || []
       members.push({ ...member, nodeType: isCodexVm(vmById.get(member.vm_id)) ? 'codex_vm' : 'claude_vm' })
@@ -993,6 +994,10 @@ export function bootstrapSchedulerPools({ db = getDb(), isStandby = false, vms =
       ON CONFLICT (pool_id, node_type, node_id) DO NOTHING
     `)
     const readMembers = db.prepare('SELECT * FROM scheduler_pool_members WHERE pool_id = ?')
+    const findVm = db.prepare('SELECT 1 FROM vms WHERE id = ?')
+    const removeBackfilledMember = db.prepare(
+      "DELETE FROM scheduler_pool_members WHERE pool_id = ? AND node_id = ? AND node_type = 'claude_vm'",
+    )
     const repairMember = db.prepare(
       "UPDATE scheduler_pool_members SET node_type = 'codex_vm' WHERE pool_id = ? AND node_id = ? AND node_type = 'claude_vm'",
     )
@@ -1010,7 +1015,7 @@ export function bootstrapSchedulerPools({ db = getDb(), isStandby = false, vms =
       const promptMode = defaultSystemPromptModeForProvider(providerScope)
       const existing = existingById.get(lp.id)
       if (existing) {
-        // Repair the previous bootstrap's exact rows and preserve edits in the unified scheduler.
+        // A rollback can leave generated rows for slots the legacy controller later deleted.
         if (
           codex.length === 0 ||
           existing.provider_scope !== 'anthropic' ||
@@ -1023,8 +1028,9 @@ export function bootstrapSchedulerPools({ db = getDb(), isStandby = false, vms =
           continue
         const timestamps = new Map(members.map((member) => [member.vm_id, member.created_at]))
         const stored = readMembers.all(lp.id).map(rowToMember)
+        const removed = stored.filter((member) => !timestamps.has(member.node_id))
         if (
-          stored.length !== members.length ||
+          stored.length - removed.length !== members.length ||
           stored.some(
             (member) =>
               member.node_type !== 'claude_vm' ||
@@ -1033,11 +1039,13 @@ export function bootstrapSchedulerPools({ db = getDb(), isStandby = false, vms =
               member.member_order !== 0 ||
               member.weight_tier_override !== null ||
               member.sub_weight_override !== null ||
-              member.created_at !== timestamps.get(member.node_id) ||
+              (timestamps.has(member.node_id) && member.created_at !== timestamps.get(member.node_id)) ||
               member.updated_at !== member.created_at,
-          )
+          ) ||
+          removed.some(({ node_id: id }) => vmById.has(id) || legacyVmIds.has(id) || findVm.get(id))
         )
           continue
+        for (const member of removed) removeBackfilledMember.run(lp.id, member.node_id)
         for (const member of codex) {
           membersRepaired += Number(repairMember.run(lp.id, member.vm_id).changes)
         }

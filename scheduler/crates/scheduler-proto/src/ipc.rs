@@ -228,12 +228,6 @@ pub struct AcquireRequest {
     /// but concurrent requests of one member are not serialized by SessionGate.
     #[serde(default)]
     pub skip_session_gate: bool,
-    /// Long-context Codex canary. Zero marks the immediate-borrow control.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub codex_sticky_wait_ms: Option<u64>,
-    /// A stored Codex response can only continue on its existing session node.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub codex_require_session_home: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -96,8 +96,6 @@ fn make_req(model: &str, family: ModelFamily) -> AcquireRequest {
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
-        codex_sticky_wait_ms: None,
-        codex_require_session_home: false,
     }
 }
 

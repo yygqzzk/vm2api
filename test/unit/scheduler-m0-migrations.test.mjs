@@ -703,6 +703,8 @@ function verifyLegacyCodexPools(db) {
     backfilledPool.run(poolId, poolId, poolId, timestamp, timestamp)
     backfilledMember.run(poolId, vm.id, timestamp, timestamp)
   }
+  // The legacy controller removed this slot after a rollback.
+  backfilledMember.run(stale, 'vm_migration_deleted', timestamp, timestamp)
   key.run('key_migration_mixed', 'Migration Mixed', 'sk-migration-mixed', 'active', fresh, timestamp)
   key.run('key_migration_stale', 'Migration Stale', 'sk-migration-stale', 'active', stale, timestamp)
   const repo = new SchedulerPoolsRepo(db)

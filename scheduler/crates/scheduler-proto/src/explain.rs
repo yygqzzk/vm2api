@@ -63,10 +63,6 @@ pub struct AffinityExplain {
     pub machine_id_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id_source: Option<CompactString>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub codex_sticky_contention: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub codex_sticky_wait_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<AffinityWhy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -87,8 +87,6 @@ fn base_req(
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
-        codex_sticky_wait_ms: None,
-        codex_require_session_home: false,
     }
 }
 
@@ -1050,128 +1048,6 @@ async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_and_preserv
         ..Default::default()
     });
     assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
-}
-
-#[tokio::test]
-async fn codex_short_wait_prefers_the_pinned_node_only_while_queue_capacity_is_available() {
-    use std::future::{Future, poll_fn};
-    use std::task::Poll;
-
-    let engine = SchedulerEngine::new(EngineOptions::default());
-    engine.bootstrap(BootstrapRequest {
-        controller_epoch: CompactString::const_new("ep1"),
-        role: Role::Leader,
-        config_version: Some(1),
-        config_snapshot: ConfigSnapshot {
-            config_version: 1,
-            pools: vec![PoolConfig {
-                id: CompactString::const_new("codex"),
-                provider_scope: ProviderScope::Openai,
-                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
-                queue_max: 1,
-                members: vec![
-                    member_cfg("codex_vm:home", NodeType::CodexVm, "home", 1),
-                    member_cfg("codex_vm:spare", NodeType::CodexVm, "spare", 2),
-                ],
-                ..Default::default()
-            }],
-            nodes: vec![
-                node_cfg(
-                    "codex_vm:home",
-                    NodeType::CodexVm,
-                    "home",
-                    Provider::Openai,
-                    9,
-                    1,
-                    0,
-                ),
-                node_cfg(
-                    "codex_vm:spare",
-                    NodeType::CodexVm,
-                    "spare",
-                    Provider::Openai,
-                    8,
-                    1,
-                    0,
-                ),
-            ],
-            ..Default::default()
-        },
-        active_sticky_bindings: vec![],
-        active_penalties: vec![],
-        initial_telemetry: vec![],
-    });
-    let request = |id, session| base_req(id, "codex", "gpt", ModelFamily::Openai, session, None);
-    for (id, session) in [("seed1", "sticky1"), ("seed2", "sticky2")] {
-        let seeded = engine.acquire(request(id, session)).await.unwrap();
-        assert_eq!(seeded.selected_node.node_key, "codex_vm:home");
-        engine.commit(CommitRequest {
-            lease_id: seeded.lease_id.clone(),
-        });
-        release_ok(&engine, &seeded.lease_id);
-    }
-
-    let holder = engine.acquire(request("holder", "other")).await.unwrap();
-    assert_eq!(holder.selected_node.node_key, "codex_vm:home");
-    let mut continuation = request("continuation", "sticky2");
-    continuation.codex_require_session_home = true;
-    continuation.no_queue = true;
-    assert!(matches!(
-        engine.acquire(continuation.clone()).await,
-        Err(ScheduleError::SessionNodeBusy { .. })
-    ));
-    continuation.exclude_nodes.push("codex_vm:home".into());
-    let err = engine.acquire(continuation).await.unwrap_err();
-    let ScheduleError::PoolExhausted { explain } = err else {
-        panic!("unexpected scheduler error: {err:?}");
-    };
-    assert!(explain.affinity.notes.iter().any(|note| {
-        note.why == AffinityWhy::SessionNodeUnavailable && note.node == "codex_vm:home"
-    }));
-
-    let mut first = request("first", "sticky1");
-    first.codex_sticky_wait_ms = Some(1_000);
-    let mut first = std::pin::pin!(engine.acquire(first));
-    let pending = poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx).is_pending())).await;
-    assert!(pending, "the pinned Codex slot should wait before spilling");
-
-    let mut second = request("second", "sticky2");
-    second.codex_sticky_wait_ms = Some(1_000);
-    let second = engine.acquire(second).await.unwrap();
-    assert_eq!(second.selected_node.node_key, "codex_vm:spare");
-    assert_eq!(second.explain.affinity.codex_sticky_wait_ms, None);
-    assert!(second.explain.affinity.codex_sticky_contention);
-    engine.commit(CommitRequest {
-        lease_id: second.lease_id.clone(),
-    });
-    release_ok(&engine, &second.lease_id);
-
-    let mut control = request("control", "sticky2");
-    control.codex_sticky_wait_ms = Some(0);
-    let control = engine.acquire(control).await.unwrap();
-    assert_eq!(control.selected_node.node_key, "codex_vm:spare");
-    assert_eq!(control.explain.affinity.codex_sticky_wait_ms, None);
-    assert!(control.explain.affinity.codex_sticky_contention);
-    release_ok(&engine, &control.lease_id);
-
-    release_ok(&engine, &holder.lease_id);
-    let acquired = first.await.unwrap();
-    assert_eq!(acquired.selected_node.node_key, "codex_vm:home");
-    assert_eq!(
-        acquired.explain.affinity.why,
-        Some(AffinityWhy::SessionHitAfterWait)
-    );
-    assert!(acquired.explain.affinity.codex_sticky_wait_ms.is_some());
-    release_ok(&engine, &acquired.lease_id);
-
-    let returned = engine
-        .acquire(request("returned", "sticky2"))
-        .await
-        .unwrap();
-    assert_eq!(returned.selected_node.node_key, "codex_vm:home");
-    assert_eq!(returned.explain.affinity.why, Some(AffinityWhy::SessionHit));
-    assert!(!returned.explain.affinity.codex_sticky_contention);
-    release_ok(&engine, &returned.lease_id);
 }
 
 #[tokio::test]
