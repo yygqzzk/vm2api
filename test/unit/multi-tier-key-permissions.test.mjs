@@ -33,6 +33,7 @@ import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createIntegrationHandler } from '../../src/lib/admin/integration-routes.mjs'
 import { DEFAULT_INTEGRATION_SCOPES, IntegrationTokenStore } from '../../src/lib/admin/integration-tokens.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 function makeReq({ method = 'GET', url = '/', headers = {}, body, remoteAddress = '127.0.0.1' } = {}) {
   const chunks = body !== undefined ? [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))] : []
@@ -210,14 +211,16 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
     // gem-admin has no row -> platform owned (null)
 
     const envSpecs = [
-      { id: 'gem-admin', proxy_id: 'px-1', models: ['gemini-admin-pro'] },
-      { id: 'gem-sup-a-1', proxy_id: 'px-1', models: ['gemini-supa1-pro'] },
-      { id: 'gem-sup-a-2', proxy_id: 'px-1', models: ['gemini-supa2-pro'] },
-      { id: 'gem-sup-b-1', proxy_id: 'px-1', models: ['gemini-supb-pro'] },
+      // Real default-enabled ids: the model policy rejects unknown gemini-series names.
+      { id: 'gem-admin', proxy_id: 'px-1', models: ['gemini-4-neon'] },
+      { id: 'gem-sup-a-1', proxy_id: 'px-1', models: ['gemini-4-argon'] },
+      { id: 'gem-sup-a-2', proxy_id: 'px-1', models: ['gemini-4-hydrogen'] },
+      { id: 'gem-sup-b-1', proxy_id: 'px-1', models: ['gemini-4-carbon'] },
     ]
     const inferredEnvs = []
     const scheduler = createGeminiScheduler({
       geminiOwnersRepo: gemOwners,
+      schedulerRuntime: createMockSchedulerRuntime(),
       callHost: async (op, payload) => {
         if (op === 'list') {
           return {
@@ -272,7 +275,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
     assert.equal(adminListRes.status, 200)
     assert.deepEqual(
       adminListRes.body.data.map((m) => m.id),
-      ['gemini-admin-pro'],
+      ['gemini-4-neon'],
     )
 
     // 2. Supplier A tenant key sees ONLY gem-sup-a-1 & gem-sup-a-2, CANNOT invoke gem-admin or gem-sup-b-1
@@ -285,14 +288,14 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
     const supAListRes = makeRes()
     await pub({ ...supAReqBase, method: 'GET', url: '/v1/models', headers: {} }, supAListRes)
     assert.equal(supAListRes.status, 200)
-    assert.deepEqual(supAListRes.body.data.map((m) => m.id).sort(), ['gemini-supa1-pro', 'gemini-supa2-pro'])
+    assert.deepEqual(supAListRes.body.data.map((m) => m.id).sort(), ['gemini-4-argon', 'gemini-4-hydrogen'])
 
     const supACallAdminRes = makeRes()
     await pub(
       {
         ...supAReqBase,
         method: 'POST',
-        url: '/v1beta/models/gemini-admin-pro:generateContent',
+        url: '/v1beta/models/gemini-4-neon:generateContent',
         headers: {},
         body: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
       },
@@ -316,7 +319,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
     await pub(
       {
         method: 'POST',
-        url: '/v1beta/models/gemini-supa1-pro:generateContent',
+        url: '/v1beta/models/gemini-4-argon:generateContent',
         headers: {},
         apiKeyKind: 'managed',
         apiKeyRecord: supAPinRec,
@@ -333,7 +336,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
     await pub(
       {
         method: 'POST',
-        url: '/v1beta/models/gemini-supa2-pro:generateContent',
+        url: '/v1beta/models/gemini-4-hydrogen:generateContent',
         headers: {},
         apiKeyKind: 'managed',
         apiKeyRecord: supAPinRec,

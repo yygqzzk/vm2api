@@ -64,6 +64,12 @@
   ```
 - **首次装机与单槽热重载：** 首次在目标机执行 `cd /opt/vm2api && python3 deploy/fork/cutover.py install` 并配只读 GHCR `docker login ghcr.io`。线上单槽抽样重载时，先 `POST /api/panel/vms/schedule/hold`（`{"reason":"...","ids":["<id>"]}`）确认 `paused: 1, drained: true` 后再 `fleet-update`，并在 `finally` 中 `schedule/resume`（省略 `ids` 为整组维护，空数组会被拒绝）。
 
+## v1.4.287 切换检查
+
+从 `1.4.229` 升至 `1.4.287`，控制面使用新增的 Rust `kin-scheduler`。隔离 PostgreSQL 18 已验证 007–012 迁移、二启、旧镜像回读及独立库恢复。迁移会把现有端点的 `persona` body policy 改为 `caller`。切换前按实际数据库清点受影响端点。旧粘性记录仍在 `sticky_sessions`，Rust 读取 `scheduler_sticky_bindings`。切换后的首轮请求会重新建立粘性和 Codex 缓存键。此后同一会话在同槽沿用缓存键，并发借槽保留主绑定。有状态续写沿用新调度器已建立的主绑定。
+
+线上如使用 Compose PostgreSQL，先安装本候选的 `vm2api-cutover`。切换工具核对控制面配置指向同一 Compose 项目的 PostgreSQL，生成 `postgres.dump`，读完整份归档并保存 SHA-256。数据库回滚演练在隔离库恢复，线上程序回滚走旧镜像并保留当时的业务数据。
+
 ## 生产布局与回滚
 
 - **禁止运行面板官方一键升级或 `install.sh`：** 会将 fork 镜像覆盖回官方版本。保留现网 `/opt/vm2api/.env`、`/opt/vm2api/src/config/`、`/opt/vm2api/data/`、`/root/.vm2api/vms/` 与原 `docker-compose.yml`，仅通过 `compose.fork.yml` 覆盖镜像与 `VM2API_BROWSER_IMAGE`。

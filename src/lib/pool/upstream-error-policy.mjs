@@ -73,6 +73,19 @@ const ORGANIZATION_DISABLED_PATTERNS = [
   /organization.*(?:blocked|banned|disabled)/i,
 ]
 
+// Static Pydantic / request-schema validation 400s fail the same way on every
+// healthy slot and must not open the unit circuit breaker.
+const DETERMINISTIC_REQUEST_SCHEMA_400_PATTERNS = [
+  /\b(?:tools|messages|system)\.\d+[^:]*:\s*(?:extra inputs are not permitted|input tag\b.+\bdoes not match|field required|input should be|string should have|list should have)/i,
+  /\b(?:input_schema|tool_choice|output_config|thinking|max_tokens)\b[^:]*:\s*(?:extra inputs are not permitted|field required|input should be|greater than|less than)/i,
+]
+
+function isDeterministicRequestSchema400(message) {
+  const text = String(message || '')
+  if (!text) return false
+  return DETERMINISTIC_REQUEST_SCHEMA_400_PATTERNS.some((pattern) => pattern.test(text))
+}
+
 /**
  * The org refuses this seat. Shared by the runtime 400/401/403 classifier and
  * the official /usage probe pipeline so both park the slot on the same
@@ -425,6 +438,7 @@ function classifyUpstreamResultRaw(
     credentialGeneration = null,
     priorAuth401Generation = null,
     signatureRepair = false,
+    disableRequestRepair = false,
     usage = null,
   } = {},
 ) {
@@ -438,7 +452,7 @@ function classifyUpstreamResultRaw(
     }
   }
   if (result.cragPolicyBlock === true && !result.committed) {
-    if (result.cragCacheControlBlocked === true && !repaired) {
+    if (result.cragCacheControlBlocked === true && !repaired && !disableRequestRepair) {
       return {
         scope: 'request',
         action: 'repair-and-retry',
@@ -655,6 +669,13 @@ function classifyUpstreamResultRaw(
       retrySameAccount: true,
     })
   }
+  if (code === 'crag_prompt_replace_empty_unsupported' || workerCode === 'crag_prompt_replace_empty_unsupported') {
+    return continueWithoutCooldown({
+      scope: 'worker',
+      reason: 'crag_prompt_replace_empty_unsupported',
+      retrySameAccount: false,
+    })
+  }
   if (result.transportError || status === 0) {
     if (isProxyFailure(workerCode, message)) return proxyTransportFailure(now)
     return continueWithoutCooldown({
@@ -680,8 +701,14 @@ function classifyUpstreamResultRaw(
     // Default off. Turning this on drops thinking history and retries, so the
     // client sees 200 and never learns the upstream rejected the signature.
     // Probe / forged signatures need the 400. Search / prefill / tool-pair
-    // / schema / adaptive repairs are independent of this switch.
-    if (!repaired && signatureRepair && SIGNATURE_PATTERNS.some((pattern) => pattern.test(hay))) {
+    // / schema / adaptive repairs are independent of this switch, except when
+    // `disableRequestRepair` (crag_strict_passthrough) turns all silent 400 repairs off.
+    if (
+      !repaired &&
+      !disableRequestRepair &&
+      signatureRepair &&
+      SIGNATURE_PATTERNS.some((pattern) => pattern.test(hay))
+    ) {
       return {
         scope: 'request',
         action: 'repair-and-retry',
@@ -689,7 +716,7 @@ function classifyUpstreamResultRaw(
         cooldownUntil: null,
       }
     }
-    if (!repaired && SEARCH_HISTORY_PATTERNS.some((pattern) => pattern.test(hay))) {
+    if (!repaired && !disableRequestRepair && SEARCH_HISTORY_PATTERNS.some((pattern) => pattern.test(hay))) {
       return {
         scope: 'request',
         action: 'repair-and-retry',
@@ -697,7 +724,7 @@ function classifyUpstreamResultRaw(
         cooldownUntil: null,
       }
     }
-    if (!repaired && PREFILL_PATTERNS.some((pattern) => pattern.test(hay))) {
+    if (!repaired && !disableRequestRepair && PREFILL_PATTERNS.some((pattern) => pattern.test(hay))) {
       return {
         scope: 'request',
         action: 'repair-and-retry',
@@ -705,7 +732,7 @@ function classifyUpstreamResultRaw(
         cooldownUntil: null,
       }
     }
-    if (!repaired && TOOL_PAIR_PATTERNS.some((pattern) => pattern.test(hay))) {
+    if (!repaired && !disableRequestRepair && TOOL_PAIR_PATTERNS.some((pattern) => pattern.test(hay))) {
       return {
         scope: 'request',
         action: 'repair-and-retry',
@@ -713,7 +740,7 @@ function classifyUpstreamResultRaw(
         cooldownUntil: null,
       }
     }
-    if (!repaired && SCHEMA_PATTERNS.some((pattern) => pattern.test(hay))) {
+    if (!repaired && !disableRequestRepair && SCHEMA_PATTERNS.some((pattern) => pattern.test(hay))) {
       return {
         scope: 'request',
         action: 'repair-and-retry',
@@ -721,7 +748,7 @@ function classifyUpstreamResultRaw(
         cooldownUntil: null,
       }
     }
-    if (!repaired && SAMPLING_PATTERNS.some((pattern) => pattern.test(hay))) {
+    if (!repaired && !disableRequestRepair && SAMPLING_PATTERNS.some((pattern) => pattern.test(hay))) {
       return {
         scope: 'request',
         action: 'repair-and-retry',
@@ -729,7 +756,7 @@ function classifyUpstreamResultRaw(
         cooldownUntil: null,
       }
     }
-    if (!repaired && ADAPTIVE_PATTERNS.some((pattern) => pattern.test(hay))) {
+    if (!repaired && !disableRequestRepair && ADAPTIVE_PATTERNS.some((pattern) => pattern.test(hay))) {
       if (requestBody && !canRepairAdaptiveThinking(requestBody, model)) {
         return {
           scope: 'request',
@@ -742,6 +769,16 @@ function classifyUpstreamResultRaw(
         scope: 'request',
         action: 'repair-and-retry',
         reason: 'thinking_repairable',
+        cooldownUntil: null,
+      }
+    }
+    // Deterministic Pydantic / request-schema validation 400s fail identically on
+    // every healthy slot, so they must not trip the unit circuit breaker.
+    if (isDeterministicRequestSchema400(message)) {
+      return {
+        scope: 'request',
+        action: 'stop',
+        reason: 'invalid_request_schema',
         cooldownUntil: null,
       }
     }

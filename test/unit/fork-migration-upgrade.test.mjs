@@ -114,6 +114,10 @@ test('1.4.076 migrations preserve accounts and correlated usage across lifetime-
     '067_crag_shop_activation_error.sql',
     '068_multi_tier_key_permissions.sql',
     '069_log_error_details_and_hop_correlation.sql',
+    '070_usage_logs_advisor_billing.sql',
+    '071_scheduler_center.sql',
+    '072_scheduler_pool_prompt_default.sql',
+    '073_api_endpoint_body_policy_default.sql',
   ])
   assert.deepEqual(db.prepare('SELECT * FROM accounts').all(), accounts)
   const usage = db.prepare('SELECT id, request_id, correlation_id, usage_account_id FROM usage_logs').get()
@@ -160,6 +164,10 @@ test('1.4.115 upgrades preserve correlated history and keep the previous schema 
     '067_crag_shop_activation_error.sql',
     '068_multi_tier_key_permissions.sql',
     '069_log_error_details_and_hop_correlation.sql',
+    '070_usage_logs_advisor_billing.sql',
+    '071_scheduler_center.sql',
+    '072_scheduler_pool_prompt_default.sql',
+    '073_api_endpoint_body_policy_default.sql',
   ])
   assert.deepEqual(db.prepare('SELECT * FROM accounts').all(), accounts)
   const reopened = f.open({ migrationsDir: legacy })

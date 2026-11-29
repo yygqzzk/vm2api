@@ -4,7 +4,9 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
+import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { validateCacheBreakpoints } from '../../src/lib/protocol/cache-ttl.mjs'
+import { withRequestProtocolBetas } from '../../src/lib/protocol/claude-code-betas.mjs'
 import { applyClaudeSSELineToMessage, createClaudeMessageAssembler } from '../../src/lib/protocol/convert.mjs'
 import { prepareCragPrintBody } from '../../src/lib/protocol/crag-print-prompt.mjs'
 import {
@@ -14,7 +16,7 @@ import {
   sanitizeSafeguardsForCrag,
 } from '../../src/lib/protocol/crag-whitelist.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
-import { prepareCragRequest } from '../../src/lib/protocol/kernel-request.mjs'
+import { prepareCliNodeRequest, prepareCragRequest } from '../../src/lib/protocol/kernel-request.mjs'
 import { classifyClaudeRequestPurpose, prepareClassifierBody } from '../../src/lib/protocol/request-purpose.mjs'
 import { relocateThirdPartySystem } from '../../src/lib/protocol/third-party-system.mjs'
 import { finalizeWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
@@ -101,6 +103,7 @@ test('CRAG whitelist keeps every advisor tool option and still rejects a bad def
     // Bounds the advisor's own output per call; it was being dropped, which
     // silently removed the caller's ceiling on advisor spend.
     max_tokens: 4096,
+    defer_loading: true,
     caching: { type: 'ephemeral', ttl: '1h' },
   }
   const { body } = sanitizeCragBodyWhitelist(
@@ -113,10 +116,34 @@ test('CRAG whitelist keeps every advisor tool option and still rejects a bad def
   )
   assert.deepEqual(body.tools, [advisor])
 
-  // An advisor tool carrying input_schema is refused outright rather than cleaned:
-  // the upstream contract has no schema for it.
+  // A stray input_schema from a proxy caller is stripped rather than rejected,
+  // matching CRAG's own advisor whitelist contract.
+  const { body: strippedBody } = sanitizeCragBodyWhitelist(
+    {
+      model: 'claude-sonnet-5-5',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      tools: [{ ...advisor, input_schema: { type: 'object', properties: {} } }],
+    },
+    { capabilities: V3_CAPS },
+  )
+  assert.deepEqual(strippedBody.tools, [advisor])
+  assert.equal('input_schema' in strippedBody.tools[0], false)
+
+  // cli-node request preparation also strips stray input_schema on advisor_* tools
+  // while leaving custom tools untouched.
+  const cliPrepared = prepareCliNodeRequest({
+    model: 'claude-sonnet-5-5',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [
+      { ...advisor, input_schema: { type: 'object', properties: {} } },
+      { name: 'lookup', input_schema: { type: 'object', properties: {} } },
+    ],
+  })
+  assert.equal('input_schema' in cliPrepared.tools[0], false)
+  assert.deepEqual(cliPrepared.tools[1].input_schema, { type: 'object', properties: {} })
+
+  // Invalid advisor identity (wrong name or missing model) still fails closed.
   for (const bad of [
-    { ...advisor, input_schema: { type: 'object' } },
     { ...advisor, name: 'helper' },
     { ...advisor, model: '' },
   ]) {
@@ -133,6 +160,27 @@ test('CRAG whitelist keeps every advisor tool option and still rejects a bad def
       /advisor/i,
     )
   }
+})
+
+test('the advisor shape Claude Code actually sends keeps defer_loading and still arms its beta', () => {
+  // Exactly what Claude Code 2.1.x puts in `tools` for /advisor: no max_uses, no
+  // caching -- the optional knobs above are API surface, this is the real traffic.
+  const advisor = { type: 'advisor_20260301', name: 'advisor', model: 'claude-opus-5-5', defer_loading: true }
+  const { body } = sanitizeCragBodyWhitelist(
+    {
+      model: 'claude-sonnet-5-5',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      tools: [advisor],
+    },
+    { capabilities: V3_CAPS },
+  )
+  assert.deepEqual(body.tools, [advisor])
+
+  // The other half of the regression: beta derivation runs on the sanitized body,
+  // so dropping the field here also cost the request its advanced-tool-use beta.
+  const betas = withRequestProtocolBetas([], body)
+  assert.ok(betas.includes('advanced-tool-use-2025-11-20'))
+  assert.ok(betas.includes('advisor-tool-2026-03-01'))
 })
 
 test('CRAG whitelist fails closed 400 on unknown top-level and unrepresentable fields', () => {
@@ -152,10 +200,10 @@ test('CRAG whitelist fails closed 400 on unknown top-level and unrepresentable f
   }
 })
 
-test('CRAG whitelist strictly rebuilds cache_control, strips scope/evict_on_complete and thinking markers, and enforces budget/TTL order', () => {
+test('CRAG whitelist preserves valid 2.1.321 cache_control scope/evict_on_complete while stripping unknown keys and thinking markers, and enforces budget/TTL order', () => {
   assert.deepEqual(
     sanitizeCragCacheControl({ type: 'ephemeral', ttl: '1h', scope: 'org', evict_on_complete: true, foo: 'bar' }),
-    { type: 'ephemeral', ttl: '1h' },
+    { type: 'ephemeral', ttl: '1h', scope: 'org', evict_on_complete: true },
   )
   const cleaned = prepareCragRequest(
     {
@@ -210,7 +258,11 @@ test('CRAG whitelist strictly rebuilds cache_control, strips scope/evict_on_comp
   )
 
   assert.deepEqual(cleaned.system, [
-    { type: 'text', text: 'Be concise.', cache_control: { type: 'ephemeral', ttl: '1h' } },
+    {
+      type: 'text',
+      text: 'Be concise.',
+      cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global', evict_on_complete: true },
+    },
   ])
   assert.deepEqual(cleaned.tools, [
     {
@@ -218,7 +270,7 @@ test('CRAG whitelist strictly rebuilds cache_control, strips scope/evict_on_comp
       description: 'Read file',
       input_schema: { type: 'object', properties: { path: { type: 'string' } } },
       defer_loading: true,
-      cache_control: { type: 'ephemeral', ttl: '1h' },
+      cache_control: { type: 'ephemeral', ttl: '1h', scope: 'org' },
     },
   ])
   assert.deepEqual(cleaned.messages[0].content, [{ type: 'text', text: 'Read README' }])
@@ -229,7 +281,7 @@ test('CRAG whitelist strictly rebuilds cache_control, strips scope/evict_on_comp
     type: 'tool_result',
     tool_use_id: 'toolu_1',
     content: [{ type: 'text', text: '# ok' }],
-    cache_control: { type: 'ephemeral', ttl: '5m' },
+    cache_control: { type: 'ephemeral', ttl: '5m', scope: 'org' },
   })
 
   // Inverted TTL (5m before 1h) auto-repairs by downgrading trailing 1h to 5m instead of 400ing
@@ -322,7 +374,11 @@ test('CRAG whitelist strictly rebuilds cache_control, strips scope/evict_on_comp
     { capabilities: V3_CAPS },
   )
   assert.doesNotThrow(() => validateCacheBreakpoints(zeroPromptBudget))
-  assert.deepEqual(zeroPromptBudget.crag_prompt.blocks[0].cache_control, { type: 'ephemeral', ttl: '5m' })
+  assert.deepEqual(zeroPromptBudget.crag_prompt.blocks[0].cache_control, {
+    type: 'ephemeral',
+    ttl: '5m',
+    scope: 'global',
+  })
   assert.deepEqual(zeroPromptBudget.crag_prompt.blocks[1].cache_control, { type: 'ephemeral', ttl: '5m' })
   assert.equal(zeroPromptBudget.messages[0].content[0].cache_control, undefined)
   assert.deepEqual(zeroPromptBudget.messages[0].content[2].cache_control, { type: 'ephemeral', ttl: '5m' })
@@ -568,6 +624,31 @@ test('#2 CRAG whitelist lets tool_addition / tool_removal through and still rebu
     tool: { type: 'tool_reference', name: 'lookup' },
     cache_control: { type: 'ephemeral', ttl: '1h' },
   })
+
+  // tool_choice targeting an inline tool_definition declared in messages[] is accepted.
+  const inlineChoice = prepareCragRequest(
+    {
+      model: 'claude-opus-5-5',
+      tool_choice: { type: 'tool', name: 'inline_lookup' },
+      messages: [
+        {
+          role: 'system',
+          content: [
+            {
+              type: 'tool_addition',
+              tool: {
+                type: 'tool_definition',
+                definition: { name: 'inline_lookup', input_schema: { type: 'object' } },
+              },
+            },
+          ],
+        },
+        { role: 'user', content: 'hi' },
+      ],
+    },
+    { capabilities: V3_CAPS },
+  )
+  assert.deepEqual(inlineChoice.tool_choice, { type: 'tool', name: 'inline_lookup' })
 })
 
 test('third-party system relocation + prepareCragPrintBody omits redundant CLI identity placeholder (prevents Extra Usage)', () => {
@@ -798,15 +879,17 @@ test('handleProtocol CRAG V3 path skips pre-slot persona bloat and fake metadata
       workerStatus: health,
     }
     rememberRustHealth(exec, { ok: true, health })
-    const runner = new FailoverRunner({
-      scheduler: {
-        async selectAndReserve() {
-          return { ok: true, vmId: vm.id, accountId: vm.id, vm, exec, release() {} }
-        },
-        markSuccess() {},
-        markCooldown() {},
-        releaseAccountSessions() {},
+    const scheduler = {
+      async selectAndReserve() {
+        return { ok: true, vmId: vm.id, accountId: vm.id, vm, exec, release() {} }
       },
+      markSuccess() {},
+      markCooldown() {},
+      releaseAccountSessions() {},
+    }
+    const runner = new FailoverRunner({
+      scheduler,
+      schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
       config: { max_same_account_retries: 0 },
     })
     const logs = []

@@ -390,8 +390,25 @@ function normalizeMixedToolHistory(body) {
   return { ...body, messages: normalizeConvertedToolHistory(messages, origins, invalid) }
 }
 
+const STRICT_GATEWAY_PRIVATE_KEYS = new Set([
+  'gateway_policy',
+  'request_context',
+  'kin_outbound_shape',
+  'request_id',
+  'delivery_mode',
+  'caller_cwd',
+])
+
 export function toClaudeMessages(protocol, body, opts = { rewrite: false, model_map: true }) {
   if (protocol === 'anthropic.messages') {
+    if (opts.strict_passthrough === true && !opts.rewrite) {
+      const out = {}
+      for (const [key, value] of Object.entries(body || {})) {
+        if (value === undefined || STRICT_GATEWAY_PRIVATE_KEYS.has(key)) continue
+        out[key] = value
+      }
+      return { claude: withUpstreamStream(out), mode: 'passthrough' }
+    }
     const normalized = normalizeMixedToolHistory(normalizeOpenAIToolsOnMessages(body))
     if (opts.rewrite) {
       const model = mapModel(normalized.model || DEFAULT_MODEL, { allowMap: opts.model_map })
@@ -406,6 +423,7 @@ export function toClaudeMessages(protocol, body, opts = { rewrite: false, model_
     }
     const out = sanitizeAnthropicBody(normalized, {
       preserveContentShape: opts.preserve_content_shape === true,
+      preserveConsecutiveUser: opts.preserve_consecutive_user === true,
       onSystemBlock: opts.onSystemBlock,
     })
     if (!out.max_tokens) out.max_tokens = defaultMaxTokensForModel(out.model)
@@ -1218,11 +1236,15 @@ export function applyClaudeSSELineToMessage(line, state) {
   if (evt.type === 'content_block_stop') {
     const idx = Number.isInteger(evt.index) ? evt.index : 0
     const block = message.content[idx]
-    if (block && typeof block._inputJson === 'string' && block._inputJson) {
-      try {
-        block.input = JSON.parse(block._inputJson)
-      } catch {
-        block.input = block.input || {}
+    if (block && typeof block._inputJson === 'string') {
+      if (block._inputJson) {
+        try {
+          block.input = JSON.parse(block._inputJson)
+        } catch {
+          block.input = block.input || {}
+        }
+      } else if (!block.input || typeof block.input !== 'object' || Array.isArray(block.input)) {
+        block.input = {}
       }
       delete block._inputJson
     }

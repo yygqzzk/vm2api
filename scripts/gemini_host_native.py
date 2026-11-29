@@ -16,16 +16,20 @@ import time
 from http.client import HTTPException, HTTPResponse
 from pathlib import Path
 
-MAX_BODY = 12 * 1024 * 1024
+MAX_BODY = 64 * 1024 * 1024
 MAX_FRAME = 2 * 1024 * 1024
 MAX_SSE = 16 * 1024 * 1024
 MAX_TEXT = 16 * 1024
 MAX_RESULT = 64 * 1024
-TURN_TIMEOUT = 125
+TURN_TIMEOUT = 305
 TOKEN = re.compile(r"[!-~]{24,4096}\Z")
 MODEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}\Z")
 REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+CONV_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 ACCOUNT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+VALID_WIRE_PROTOCOLS = frozenset(
+    {"raw", "gemini", "anthropic", "openai-responses", "openai-chat"}
+)
 MAX_WORKER_STDERR = 4096
 LAUNCHER_EXIT_FILE = "launcher-exit"
 LAUNCHER_EXIT_REASONS = frozenset(
@@ -327,27 +331,74 @@ class _UnixHTTPConnection:
             self.sock = None
 
 
+CONTROL_CONN_POOL_MAX_PER_PATH = 8
+CONTROL_CONN_POOL_MAX_IDLE_GLOBAL = 128
+CONTROL_CONN_POOL_IDLE_TTL = 30.0
+
+
 class _UnixConnectionPool:
     """Thread-safe HTTP/1.1 keep-alive pool for short JSON control calls to craggemini."""
 
-    def __init__(self, max_per_path=8, idle_ttl=30.0):
+    def __init__(
+        self,
+        max_per_path=CONTROL_CONN_POOL_MAX_PER_PATH,
+        max_idle_global=CONTROL_CONN_POOL_MAX_IDLE_GLOBAL,
+        idle_ttl=CONTROL_CONN_POOL_IDLE_TTL,
+    ):
         self._lock = threading.Lock()
         self._idle = {}
         self._max_per_path = max_per_path
+        self._max_idle_global = max_idle_global
         self._idle_ttl = idle_ttl
+
+    def _close_sock(self, sock):
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _sweep_idle_locked(self, now_t):
+        for path, bucket in list(self._idle.items()):
+            kept = []
+            for sock, stored_at in bucket:
+                if now_t - stored_at <= self._idle_ttl:
+                    kept.append((sock, stored_at))
+                else:
+                    self._close_sock(sock)
+            if kept:
+                self._idle[path] = kept
+            else:
+                self._idle.pop(path, None)
+
+    def _enforce_global_cap_locked(self):
+        entries = []
+        for path, bucket in self._idle.items():
+            for sock, stored_at in bucket:
+                entries.append((stored_at, path, sock))
+        excess = len(entries) - self._max_idle_global
+        if excess <= 0:
+            return
+        entries.sort(key=lambda item: item[0])
+        for _, _, sock in entries[:excess]:
+            self._close_sock(sock)
+        kept = entries[excess:]
+        rebuilt = {}
+        for stored_at, path, sock in kept:
+            rebuilt.setdefault(path, []).append((sock, stored_at))
+        self._idle = rebuilt
 
     def acquire(self, path):
         now_t = time.monotonic()
         with self._lock:
+            self._sweep_idle_locked(now_t)
             bucket = self._idle.get(path)
             while bucket:
                 sock, stored_at = bucket.pop()
                 if now_t - stored_at <= self._idle_ttl:
+                    if not bucket:
+                        self._idle.pop(path, None)
                     return sock
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+                self._close_sock(sock)
             if bucket is not None and not bucket:
                 self._idle.pop(path, None)
         return None
@@ -355,15 +406,15 @@ class _UnixConnectionPool:
     def release(self, path, sock):
         if sock is None:
             return
+        now_t = time.monotonic()
         with self._lock:
+            self._sweep_idle_locked(now_t)
             bucket = self._idle.setdefault(path, [])
             if len(bucket) >= self._max_per_path:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+                self._close_sock(sock)
                 return
-            bucket.append((sock, time.monotonic()))
+            bucket.append((sock, now_t))
+            self._enforce_global_cap_locked()
 
 
 _CONTROL_CONN_POOL = _UnixConnectionPool()
@@ -478,18 +529,245 @@ LICENSE_ERROR_CODES = frozenset(
     }
 )
 
+_UPSTREAM_403_REASON_TOKENS = (
+    "TOS_VIOLATION",
+    "ACCOUNT_SUSPENDED",
+    "ACCOUNT_INELIGIBLE",
+    "SUBSCRIPTION_REQUIRED",
+    "INSUFFICIENT_TIER",
+    "VALIDATION_REQUIRED",
+    "UNSUPPORTED_CLIENT",
+    "CLIENT_NOT_ALLOWED",
+    "APP_VERSION_OUTDATED",
+    "UNSUPPORTED_REGION",
+    "LOCATION_NOT_SUPPORTED",
+    "USER_LOCATION_UNSUPPORTED",
+)
+
+_GRPC_STATUS_TO_HTTP = {
+    "INVALID_ARGUMENT": 400,
+    "FAILED_PRECONDITION": 400,
+    "OUT_OF_RANGE": 400,
+    "UNAUTHENTICATED": 401,
+    "PERMISSION_DENIED": 403,
+    "NOT_FOUND": 404,
+    "ALREADY_EXISTS": 409,
+    "ABORTED": 409,
+    "RESOURCE_EXHAUSTED": 429,
+    "CANCELLED": 499,
+    "INTERNAL": 500,
+    "DATA_LOSS": 500,
+    "UNIMPLEMENTED": 501,
+    "UNAVAILABLE": 503,
+    "DEADLINE_EXCEEDED": 504,
+}
+
+_ERROR_TYPE_TO_HTTP = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "conflict_error": 409,
+    "request_too_large": 413,
+    "rate_limit_error": 429,
+    "insufficient_quota": 429,
+    "quota_error": 429,
+    "overloaded_error": 503,
+    "timeout_error": 504,
+}
+
+_SESSION_CONFLICT_WORKER_CODES = frozenset(
+    {
+        "tool_continuation_aborted",
+        "gemini_session_conflict",
+        "session_conflict",
+        "tool_continuation_already_settled",
+        "tool_continuation_in_flight",
+        "partial_output_nonretryable",
+        "no_suspended_turn",
+        "duplicate_request",
+        "session_busy",
+    }
+)
+
+
+def _valid_http_status(val):
+    return val if type(val) is int and 400 <= val <= 599 else None
+
+
+def _extract_crag_error_fields(payload):
+    obj = payload if isinstance(payload, dict) else {}
+    nested = obj.get("error") if isinstance(obj.get("error"), dict) else None
+    if nested is None and isinstance(obj.get("response"), dict) and isinstance(obj["response"].get("error"), dict):
+        nested = obj["response"]["error"]
+    raw_details = nested.get("details") if isinstance(nested, dict) and isinstance(nested.get("details"), list) else obj.get("details")
+    detail_reasons = []
+    if isinstance(raw_details, list):
+        for item in raw_details:
+            if isinstance(item, dict) and isinstance(item.get("reason"), str) and item["reason"].strip():
+                detail_reasons.append(item["reason"].strip())
+
+    code = None
+    if isinstance(obj.get("code"), str) and obj["code"].strip():
+        code = obj["code"].strip()
+    elif isinstance(nested, dict) and isinstance(nested.get("code"), str) and nested["code"].strip():
+        code = nested["code"].strip()
+    elif detail_reasons:
+        code = detail_reasons[0]
+
+    message = None
+    if isinstance(obj.get("error"), str) and obj["error"].strip():
+        message = obj["error"].strip()
+    elif isinstance(nested, dict) and isinstance(nested.get("message"), str) and nested["message"].strip():
+        message = nested["message"].strip()
+    elif isinstance(obj.get("message"), str) and obj["message"].strip():
+        message = obj["message"].strip()
+    elif isinstance(nested, dict) and isinstance(nested.get("error"), str) and nested["error"].strip():
+        message = nested["error"].strip()
+
+    grpc_status = None
+    if isinstance(nested, dict) and isinstance(nested.get("status"), str) and nested["status"].strip():
+        grpc_status = nested["status"].strip().upper()
+    elif isinstance(obj.get("status"), str) and obj["status"].strip():
+        grpc_status = obj["status"].strip().upper()
+
+    error_type = None
+    if isinstance(nested, dict) and isinstance(nested.get("type"), str) and nested["type"].strip():
+        error_type = nested["type"].strip().lower()
+    elif isinstance(obj.get("type"), str) and obj["type"].strip():
+        error_type = obj["type"].strip().lower()
+
+    upstream_status = (
+        _valid_http_status(obj.get("upstream_status"))
+        or (isinstance(nested, dict) and _valid_http_status(nested.get("upstream_status")))
+        or (isinstance(nested, dict) and _valid_http_status(nested.get("code")))
+        or _valid_http_status(obj.get("status"))
+        or (_GRPC_STATUS_TO_HTTP.get(grpc_status) if grpc_status else None)
+        or (_ERROR_TYPE_TO_HTTP.get(error_type) if error_type else None)
+        or None
+    )
+
+    upstream_reason = None
+    if isinstance(obj.get("upstream_reason"), str) and obj["upstream_reason"].strip():
+        upstream_reason = obj["upstream_reason"].strip()
+    elif isinstance(nested, dict) and isinstance(nested.get("upstream_reason"), str) and nested["upstream_reason"].strip():
+        upstream_reason = nested["upstream_reason"].strip()
+    elif detail_reasons:
+        upstream_reason = detail_reasons[0]
+    elif isinstance(nested, dict) and isinstance(nested.get("code"), str) and nested["code"].strip():
+        upstream_reason = nested["code"].strip()
+
+    raw_retry = obj.get("retry_after_ms")
+    if raw_retry is None and isinstance(nested, dict):
+        raw_retry = nested.get("retry_after_ms")
+    retry_after_ms = raw_retry if type(raw_retry) is int and 1 <= raw_retry <= 3_600_000 else None
+
+    content_rejected = bool(
+        obj.get("content_rejected") is True
+        or (isinstance(nested, dict) and nested.get("content_rejected") is True)
+        or code == "gemini_content_rejected"
+        or "gemini_content_rejected" in detail_reasons
+    )
+
+    return {
+        "code": code,
+        "message": message,
+        "upstream_status": upstream_status,
+        "upstream_reason": upstream_reason,
+        "detail_reasons": detail_reasons,
+        "grpc_status": grpc_status,
+        "retry_after_ms": retry_after_ms,
+        "content_rejected": content_rejected,
+    }
+
+
+def _payload_upstream_reason(payload, extracted=None):
+    if not isinstance(payload, dict):
+        return None
+    info = extracted or _extract_crag_error_fields(payload)
+    for cand in [info["upstream_reason"], *info["detail_reasons"], info["code"]]:
+        if isinstance(cand, str) and cand.strip():
+            upper = cand.strip().upper()
+            if upper in _UPSTREAM_403_REASON_TOKENS:
+                return upper
+    if isinstance(info["upstream_reason"], str) and info["upstream_reason"].strip():
+        return info["upstream_reason"].strip().upper()
+    for val in (payload.get("message"), payload.get("error"), info["message"]):
+        if not isinstance(val, str):
+            continue
+        text = val.strip()
+        if len(text) == 0:
+            continue
+        upper = text.upper()
+        for token in _UPSTREAM_403_REASON_TOKENS:
+            if token in upper:
+                return token
+    return None
+
+
+_PROXY_EDGE_403_RE = re.compile(r"<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b", re.IGNORECASE)
+_EMBEDDED_UPSTREAM_5XX_RE = re.compile(r"\b(?:http|status)[\s:=]+(520|521|522|523|524|529|503|504)\b", re.IGNORECASE)
+_TOS_DISABLED_TEXT_RE = re.compile(r"terms of service|service has been disabled in this account", re.IGNORECASE)
+_ACCOUNT_SUSPENDED_TEXT_RE = re.compile(r"\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b", re.IGNORECASE)
+
+
+def _map_effective_403(payload, message, extracted=None):
+    info = extracted or _extract_crag_error_fields(payload)
+    code = info["code"]
+    reason = _payload_upstream_reason(payload, info)
+    parts = [message or info["message"] or ""]
+    if isinstance(payload, dict):
+        for key in ("error", "message"):
+            val = payload.get(key)
+            if isinstance(val, str):
+                parts.append(val)
+    hay = " ".join(parts)
+    if code == "gemini_auth_failed" or reason in ("AUTH_FAILED", "GEMINI_AUTH_FAILED"):
+        return NativeFailure("gemini_auth_failed", 403, message, upstream_reason=reason or "AUTH_FAILED")
+    if code == "gemini_account_suspended" or reason in ("ACCOUNT_SUSPENDED", "GEMINI_ACCOUNT_SUSPENDED"):
+        return NativeFailure("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
+    if (
+        code == "gemini_account_ineligible"
+        or reason in ("TOS_VIOLATION", "ACCOUNT_INELIGIBLE", "SUBSCRIPTION_REQUIRED", "INSUFFICIENT_TIER")
+        or _TOS_DISABLED_TEXT_RE.search(hay)
+    ):
+        return NativeFailure(
+            "gemini_account_ineligible",
+            403,
+            message,
+            upstream_reason=reason or ("TOS_VIOLATION" if _TOS_DISABLED_TEXT_RE.search(hay) else "ACCOUNT_INELIGIBLE"),
+        )
+    if code == "gemini_account_verification_required" or reason == "VALIDATION_REQUIRED":
+        return NativeFailure("gemini_account_verification_required", 403, message, upstream_reason=reason or "VALIDATION_REQUIRED")
+    if code == "gemini_client_unsupported" or reason in ("UNSUPPORTED_CLIENT", "CLIENT_NOT_ALLOWED", "APP_VERSION_OUTDATED"):
+        return NativeFailure("gemini_client_unsupported", 403, message, upstream_reason=reason or "UNSUPPORTED_CLIENT")
+    if code == "gemini_location_unsupported" or reason in ("UNSUPPORTED_REGION", "LOCATION_NOT_SUPPORTED", "USER_LOCATION_UNSUPPORTED"):
+        return NativeFailure("gemini_location_unsupported", 403, message, upstream_reason=reason or "UNSUPPORTED_REGION")
+    if _ACCOUNT_SUSPENDED_TEXT_RE.search(hay):
+        return NativeFailure("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
+    if _PROXY_EDGE_403_RE.search(hay):
+        return NativeFailure("gemini_proxy_error", 502, message or "Upstream proxy or edge rejected request (HTTP 403)")
+    return NativeFailure("gemini_location_unsupported", 403, message, upstream_reason=reason or info["grpc_status"])
+
 
 def _map_worker_error(http_status, payload):
-    code = payload.get("code") if isinstance(payload, dict) else None
-    upstream = payload.get("upstream_status") if isinstance(payload, dict) else None
-    message = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), str) else None
+    extracted = _extract_crag_error_fields(payload)
+    code = extracted["code"]
+    upstream = extracted["upstream_status"]
+    message = extracted["message"]
     if isinstance(code, str) and code in LICENSE_ERROR_CODES:
         return NativeFailure(code, 503 if code == "gemini_subscription_sync_pending" else 403, message)
+    if not (isinstance(upstream, int) and 400 <= upstream <= 599) and http_status == 502 and message:
+        embedded = _EMBEDDED_UPSTREAM_5XX_RE.search(message)
+        if embedded:
+            upstream = int(embedded.group(1))
     effective_status = upstream if isinstance(upstream, int) and 400 <= upstream <= 599 else http_status
     if code == "unsupported_turn":
         return NativeFailure("gemini_unsupported_turn", 400, message)
-    if code in ("invalid_envelope", "invalid_json"):
+    if code in ("invalid_envelope", "invalid_json", "invalid_wire_protocol", "invalid_conversation"):
         return NativeFailure("gemini_invalid_request", 400, message)
+    if code in ("empty_upstream_stream", "acp_executor_error", "acp_model_unspecified"):
+        return NativeFailure("gemini_inference_invalid_output", 502, message)
     if code in ("queue_full", "native_unavailable", "kernel_stopping", "slot_shm_required", "account_circuit_open"):
         return NativeFailure(
             "gemini_operation_busy"
@@ -498,38 +776,48 @@ def _map_worker_error(http_status, payload):
             503,
             message,
         )
-    if code in ("first_byte_timeout", "turn_timeout", "idle_timeout", "queue_timeout"):
+    if code in ("first_byte_timeout", "turn_timeout", "idle_timeout", "queue_timeout") or effective_status in (504, 408):
         return NativeFailure("gemini_inference_timeout", 504, message)
-    if code == "cancelled":
+    if code == "cancelled" or "cancelled" in extracted["detail_reasons"]:
         return NativeFailure("gemini_inference_cancelled", 499, message)
     if effective_status == 429:
-        raw_retry = payload.get("retry_after_ms") if isinstance(payload, dict) else None
-        retry_after_ms = (
-            raw_retry
-            if type(raw_retry) is int and 1 <= raw_retry <= 3_600_000
-            else None
-        )
-        raw_reason = payload.get("upstream_reason") if isinstance(payload, dict) else None
-        upstream_reason = raw_reason if isinstance(raw_reason, str) and raw_reason else None
-        content_rejected = bool(
-            isinstance(payload, dict)
-            and (payload.get("content_rejected") is True or code == "gemini_content_rejected")
-        )
         return NativeFailure(
-            "gemini_content_rejected" if content_rejected else "gemini_quota_exhausted",
+            "gemini_content_rejected" if extracted["content_rejected"] else "gemini_quota_exhausted",
             429,
             message,
-            retry_after_ms=retry_after_ms,
-            upstream_reason=upstream_reason,
-            content_rejected=content_rejected,
+            retry_after_ms=extracted["retry_after_ms"],
+            upstream_reason=extracted["upstream_reason"],
+            content_rejected=extracted["content_rejected"],
         )
-    if effective_status == 401:
+    if (
+        (isinstance(code, str) and code in _SESSION_CONFLICT_WORKER_CODES)
+        or (effective_status == 409 and (not code or code in ("ABORTED", "ALREADY_EXISTS", "conflict_error")))
+    ):
+        return NativeFailure("gemini_session_conflict", 409, message)
+    if effective_status == 409:
+        return NativeFailure("gemini_inference_failed", 409, message or f"Upstream HTTP 409 ({code})")
+    if effective_status == 401 or code == "gemini_oauth_required":
         return NativeFailure("gemini_oauth_required", 401, message)
-    if effective_status == 403:
-        return NativeFailure("gemini_location_unsupported", 403, message)
-    if effective_status == 404:
+    if effective_status == 403 or code in ("gemini_auth_failed", "gemini_account_suspended"):
+        return _map_effective_403(payload, message, extracted)
+    if effective_status == 404 or code in ("model_not_found", "gemini_model_unavailable"):
         return NativeFailure("gemini_model_unavailable", 404, message)
-    return NativeFailure("gemini_inference_failed", effective_status if 400 <= effective_status <= 599 else 502, message)
+    if code in ("upstream_overloaded", "overloaded") or effective_status == 529:
+        return NativeFailure(
+            "gemini_upstream_unavailable",
+            529,
+            message or "Upstream overloaded. Please retry shortly.",
+            retry_after_ms=extracted["retry_after_ms"],
+        )
+    if code == "upstream_unavailable" or effective_status == 503:
+        return NativeFailure(
+            "gemini_upstream_unavailable",
+            503,
+            message or "Gemini upstream service temporarily unavailable",
+            retry_after_ms=extracted["retry_after_ms"],
+        )
+    final_status = effective_status if 400 <= effective_status <= 599 else 502
+    return NativeFailure("gemini_inference_failed", final_status, message or f"Upstream HTTP {final_status}")
 
 
 def _worker_ready(status):
@@ -552,6 +840,11 @@ def open_worker_stream(
     startup_timeout=45,
     turn_timeout=TURN_TIMEOUT,
     gateway_policy=None,
+    restart_resume=False,
+    wire_protocol=None,
+    provider_result=False,
+    session_reset=False,
+    conversation_id=None,
     diagnostic=None,
     account_id=None,
     is_alive=None,
@@ -622,10 +915,14 @@ def open_worker_stream(
         "stream": True,
         "body": wire_body,
     }
+    if restart_resume is True:
+        envelope["restart_resume"] = True
     if system_prompt_mode == "zero":
         envelope["system_prompt_mode"] = "zero"
-    conv_id = wire_body.get("conversation_id") or wire_body.get("conversationId")
-    if isinstance(conv_id, str) and REQUEST_ID.fullmatch(conv_id):
+    if wire_protocol is not None and wire_protocol not in VALID_WIRE_PROTOCOLS:
+        raise NativeFailure("gemini_inference_bad_input", 400)
+    conv_id = conversation_id or wire_body.get("conversation_id") or wire_body.get("conversationId")
+    if isinstance(conv_id, str) and CONV_ID.fullmatch(conv_id):
         envelope["conversation_id"] = conv_id
     if isinstance(gateway_policy, dict) and gateway_policy:
         envelope["gateway_policy"] = gateway_policy
@@ -637,6 +934,17 @@ def open_worker_stream(
         if account_id is not None
         else "/internal/v1/messages"
     )
+    req_headers = {
+        "Content-Type": "application/json",
+        "Content-Length": str(len(payload)),
+        "X-Kin-Internal-Token": token,
+    }
+    if wire_protocol is not None:
+        req_headers["X-Craggemini-Wire-Protocol"] = wire_protocol
+    if provider_result is True:
+        req_headers["X-Craggemini-Provider-Result"] = "1"
+    if session_reset is True:
+        req_headers["X-Craggemini-Session-Reset"] = "1"
 
     if not skip_ready_probe:
         _wait_worker_ready()
@@ -670,11 +978,7 @@ def open_worker_stream(
             response = connection.request(
                 "POST",
                 message_path,
-                {
-                    "Content-Type": "application/json",
-                    "Content-Length": str(len(payload)),
-                    "X-Kin-Internal-Token": token,
-                },
+                req_headers,
                 payload,
             )
             if diagnostic is not None and connection.sock is not None:

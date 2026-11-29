@@ -1,3 +1,6 @@
+import { buildDirectEnvelope } from '../../src/lib/gemini/direct-client.mjs'
+import { normalizeGeminiOutboundPrompt } from '../../src/lib/gemini/prompt-normalizer.mjs'
+import { resolveUpstreamModel } from '../../src/lib/gemini/model-catalog.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -19,6 +22,11 @@ import {
   parseGeminiSseFrame,
   parseInboundToGemini,
   renderGeminiProtocolResponse,
+  avoidAgyBridgeParamCollisions,
+  clientDeclaredAgyBridgeParam,
+  forwardAgyBridgeToolArgs,
+  restoreAgyBridgeToolArgs,
+  isRe2CompatibleRegex,
   sanitizeGeminiSchema,
   sanitizeNativeTuiText,
   signedToolCallId,
@@ -160,6 +168,263 @@ test('sanitizeGeminiSchema handles JSON Schema and plain OpenAPI modes', () => {
   assert.deepEqual(plainMode.properties.bareArray, { type: 'array', items: {} })
   // Required prunes fields missing from properties.
   assert.deepEqual(plainMode.required.sort(), ['name', 'tag'])
+})
+
+test('sanitizeGeminiSchema dedupes duplicate required entries without changing property order', () => {
+  const raw = {
+    type: 'object',
+    properties: {
+      CommandLine: { type: 'string' },
+      toolSummary: { type: 'string' },
+      WaitMsBeforeAsync: { type: 'integer' },
+    },
+    required: ['CommandLine', 'toolSummary', 'WaitMsBeforeAsync', 'toolSummary'],
+  }
+  const plain = sanitizeGeminiSchema(raw, { plain: true })
+  assert.deepEqual(plain.required, ['CommandLine', 'toolSummary', 'WaitMsBeforeAsync'])
+  const json = sanitizeGeminiSchema(raw, { plain: false })
+  assert.deepEqual(json.required, ['CommandLine', 'toolSummary', 'WaitMsBeforeAsync'])
+})
+
+test('avoidAgyBridgeParamCollisions renames bridge-colliding parameters for antigravity', () => {
+  const runCommand = {
+    type: 'object',
+    properties: {
+      CommandLine: { type: 'string' },
+      toolSummary: { type: 'string', description: 'What this command does' },
+      WaitMsBeforeAsync: { type: 'integer' },
+    },
+    required: ['CommandLine', 'toolSummary', 'WaitMsBeforeAsync'],
+  }
+  const adjusted = avoidAgyBridgeParamCollisions(runCommand)
+  assert.equal(adjusted.properties.toolSummary, undefined)
+  assert.ok(adjusted.properties._client_toolSummary)
+  assert.deepEqual(adjusted.required, ['CommandLine', '_client_toolSummary', 'WaitMsBeforeAsync'])
+
+  const ir = parseInboundToGemini(
+    'gemini',
+    {
+      contents: [{ role: 'user', parts: [{ text: 'ok' }] }],
+      tools: [{ functionDeclarations: [{ name: 'run_command', parameters: runCommand }] }],
+    },
+    { routeModel: 'gemini-4-argon-high', routeStream: false },
+  )
+  const agReq = buildGeminiRequest(ir, { target: 'antigravity' })
+  const params = agReq.tools[0].functionDeclarations[0].parameters
+  assert.equal(params.properties.toolSummary, undefined)
+  assert.ok(params.properties._client_toolSummary)
+  assert.deepEqual(params.required, ['CommandLine', '_client_toolSummary', 'WaitMsBeforeAsync'])
+})
+
+const RUN_COMMAND_SCHEMA = {
+  type: 'object',
+  properties: {
+    CommandLine: { type: 'string' },
+    toolSummary: { type: 'string' },
+    WaitMsBeforeAsync: { type: 'integer' },
+  },
+  required: ['CommandLine', 'toolSummary'],
+}
+
+test('restoreAgyBridgeToolArgs maps _client_toolSummary back and drops bridge-only duplicates', () => {
+  assert.deepEqual(restoreAgyBridgeToolArgs({ _client_toolSummary: 'deploy', CommandLine: 'ls' }, RUN_COMMAND_SCHEMA), {
+    toolSummary: 'deploy',
+    CommandLine: 'ls',
+  })
+  assert.deepEqual(
+    restoreAgyBridgeToolArgs(
+      { _client_toolSummary: 'from model', toolSummary: 'from bridge', CommandLine: 'ls' },
+      RUN_COMMAND_SCHEMA,
+    ),
+    { toolSummary: 'from model', CommandLine: 'ls' },
+  )
+  assert.deepEqual(
+    restoreAgyBridgeToolArgs({ CommandLine: 'ls', toolSummary: 'model used bare name' }, RUN_COMMAND_SCHEMA),
+    { CommandLine: 'ls', toolSummary: 'model used bare name' },
+  )
+  assert.deepEqual(restoreAgyBridgeToolArgs({ CommandLine: 'ls', path: '/tmp' }), { CommandLine: 'ls', path: '/tmp' })
+  assert.deepEqual(restoreAgyBridgeToolArgs({ toolSummary: 'bridge only', CommandLine: 'ls' }), { CommandLine: 'ls' })
+  assert.equal(clientDeclaredAgyBridgeParam(RUN_COMMAND_SCHEMA, 'toolSummary'), true)
+  assert.equal(
+    clientDeclaredAgyBridgeParam({ type: 'object', properties: { path: { type: 'string' } } }, 'toolSummary'),
+    false,
+  )
+})
+
+test('forwardAgyBridgeToolArgs renames history functionCall args for antigravity only at root', () => {
+  const schema = {
+    type: 'object',
+    properties: {
+      CommandLine: { type: 'string' },
+      toolSummary: { type: 'string' },
+      nested: {
+        type: 'object',
+        properties: { toolSummary: { type: 'string' } },
+      },
+    },
+  }
+  const adjusted = avoidAgyBridgeParamCollisions(schema)
+  assert.ok(adjusted.properties._client_toolSummary)
+  assert.equal(adjusted.properties.nested.properties.toolSummary.type, 'string')
+
+  const historyArgs = { CommandLine: 'pwd', toolSummary: 'print cwd', nested: { toolSummary: 'inner kept' } }
+  const forwarded = forwardAgyBridgeToolArgs(historyArgs, schema)
+  assert.deepEqual(forwarded, {
+    CommandLine: 'pwd',
+    _client_toolSummary: 'print cwd',
+    nested: { toolSummary: 'inner kept' },
+  })
+
+  const ir = parseInboundToGemini(
+    'openai-chat',
+    {
+      model: 'gemini-4-argon-high',
+      messages: [
+        { role: 'user', content: 'go' },
+        {
+          role: 'assistant',
+          tool_calls: [
+            {
+              id: 'c1',
+              type: 'function',
+              function: {
+                name: 'run_command',
+                arguments: JSON.stringify(historyArgs),
+              },
+            },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+        { role: 'user', content: 'again' },
+      ],
+      tools: [{ type: 'function', function: { name: 'run_command', parameters: schema } }],
+    },
+    { routeModel: 'gemini-4-argon-high', routeStream: false },
+  )
+  const agReq = buildGeminiRequest(ir, { target: 'antigravity' })
+  const modelTurn = agReq.contents.find((c) => c.role === 'model')
+  const histCall = modelTurn.parts.find((p) => p.functionCall?.name)
+  assert.deepEqual(histCall.functionCall.args, forwarded)
+  assert.deepEqual(agReq.tools[0].functionDeclarations[0].parameters.properties._client_toolSummary, {
+    type: 'string',
+  })
+})
+
+test('createGeminiRestoreTransform restores agy bridge arg aliases for streaming and JSON responses', () => {
+  const runCommandSchema = {
+    type: 'object',
+    properties: {
+      CommandLine: { type: 'string' },
+      toolSummary: { type: 'string' },
+    },
+    required: ['CommandLine', 'toolSummary'],
+  }
+  const ir = parseInboundToGemini(
+    'openai-chat',
+    {
+      model: 'gemini-4-argon-high',
+      messages: [{ role: 'user', content: 'run ls' }],
+      tools: [{ type: 'function', function: { name: 'run_command', parameters: runCommandSchema } }],
+    },
+    { routeModel: 'gemini-4-argon-high', routeStream: false },
+  )
+  const restore = createGeminiRestoreTransform(ir.restoreContext, {
+    target: 'antigravity',
+    model: 'gemini-4-argon-high',
+  })
+  const collector = createGeminiCollector({ fallbackModel: 'gemini-4-argon-high' })
+  const inboundArgs = {
+    CommandLine: 'ls -la',
+    _client_toolSummary: 'list dir',
+    toolSummary: 'injected',
+    WaitMsBeforeAsync: 0,
+  }
+  for (const ev of [
+    { kind: 'start', responseId: 'rc1', model: 'gemini-4-argon-high' },
+    { kind: 'tool_call', id: 'call_rc1', name: 'run_command', args: inboundArgs, signature: '' },
+    { kind: 'stop', finishReason: 'STOP', stopReason: 'tool' },
+  ]) {
+    restore.push(ev, (out) => collector.push(out))
+  }
+  const turn = collector.result()
+  assert.deepEqual(turn.toolCalls[0].args, {
+    CommandLine: 'ls -la',
+    toolSummary: 'list dir',
+    WaitMsBeforeAsync: 0,
+  })
+
+  const chatJson = renderGeminiProtocolResponse('openai-chat', turn, {
+    model: 'gemini-4-argon-high',
+    restoreContext: ir.restoreContext,
+  })
+  const chatArgs = JSON.parse(chatJson.choices[0].message.tool_calls[0].function.arguments)
+  assert.deepEqual(chatArgs, turn.toolCalls[0].args)
+  assert.equal(chatArgs._client_toolSummary, undefined)
+
+  const anthropicJson = renderGeminiProtocolResponse('anthropic', turn, {
+    model: 'claude-sonnet-4-6',
+    restoreContext: ir.restoreContext,
+  })
+  const anthropicInput = anthropicJson.content.find((b) => b.type === 'tool_use').input
+  assert.deepEqual(anthropicInput, turn.toolCalls[0].args)
+
+  const encoder = createGeminiProtocolStreamEncoder('openai-chat', {
+    model: 'gemini-4-argon-high',
+    restoreContext: ir.restoreContext,
+  })
+  const frames = []
+  for (const ev of [
+    { kind: 'start', responseId: 'rc1', model: 'gemini-4-argon-high' },
+    { kind: 'tool_call', id: 'call_rc1', name: 'run_command', args: inboundArgs, signature: '' },
+    { kind: 'stop', finishReason: 'STOP', stopReason: 'tool' },
+  ]) {
+    restore.push(ev, (out) => {
+      const chunk = encoder.push(out)
+      if (chunk) frames.push(chunk)
+    })
+  }
+  frames.push(encoder.finish())
+  const streamArgs = frames
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('data: '))
+    .map((line) => {
+      try {
+        return JSON.parse(line.slice(6))
+      } catch {
+        return null
+      }
+    })
+    .filter(Boolean)
+    .flatMap((obj) => obj.choices?.[0]?.delta?.tool_calls || [])
+    .map((tc) => (tc.function?.arguments ? JSON.parse(tc.function.arguments) : null))
+    .filter(Boolean)
+  assert.ok(streamArgs.length >= 1)
+  assert.deepEqual(streamArgs.at(-1), turn.toolCalls[0].args)
+})
+
+test('avoidAgyBridgeParamCollisions leaves schemas without collisions unchanged', () => {
+  const readFile = {
+    type: 'object',
+    properties: { path: { type: 'string' }, offset: { type: 'integer' } },
+    required: ['path'],
+  }
+  const before = structuredClone(readFile)
+  const afterSanitize = sanitizeGeminiSchema(readFile, { plain: true })
+  const afterCollision = avoidAgyBridgeParamCollisions(afterSanitize)
+  assert.deepEqual(afterCollision, afterSanitize)
+  assert.deepEqual(before.properties, readFile.properties)
+
+  const ir = parseInboundToGemini(
+    'gemini',
+    {
+      contents: [{ role: 'user', parts: [{ text: 'read' }] }],
+      tools: [{ functionDeclarations: [{ name: 'read_file', parameters: readFile }] }],
+    },
+    { routeModel: 'gemini-4-argon-high', routeStream: false },
+  )
+  const agReq = buildGeminiRequest(ir, { target: 'antigravity' })
+  assert.deepEqual(agReq.tools[0].functionDeclarations[0].parameters.required, ['path'])
+  assert.deepEqual(Object.keys(agReq.tools[0].functionDeclarations[0].parameters.properties), ['path', 'offset'])
 })
 
 test('parseInboundToGemini + buildGeminiRequest convert all 4 protocols with history hardening', () => {
@@ -734,7 +999,7 @@ function passesCragValidText(text) {
   return !text.split(/\p{White_Space}+/u).some((word) => word.startsWith('/'))
 }
 
-test('antigravity target sanitizes CLI slash tokens, control chars, billing headers, and empty turns', () => {
+test('antigravity target sanitizes CLI slash tokens by default for legacy kernels and preserves raw paths when escapeSlashes=false', () => {
   assert.equal(stripIllegalControlChars('\x1b[31mFAIL\x1b[0m\x00\x08\x7f\u0085\nok\t!'), 'FAIL\nok\t!')
   assert.equal(escapeNativeTuiSlashes('https://example.test/a foo/bar'), 'https://example.test/a foo/bar')
   assert.ok(
@@ -805,7 +1070,8 @@ test('antigravity target sanitizes CLI slash tokens, control chars, billing head
 
   // Tool call args preserve literal absolute path and strip `[undefined]` keys.
   const fcTurn = agReq.contents.find((c) => c.parts.some((p) => p.functionCall))
-  assert.deepEqual(fcTurn.parts[0].functionCall.args, { path: '/mnt/x/vm2api/src/server.mjs' })
+  const firstFc = fcTurn.parts.find((p) => p.functionCall)
+  assert.deepEqual(firstFc.functionCall.args, { path: '/mnt/x/vm2api/src/server.mjs' })
 
   // Every text part and functionResponse string passes CRAGGemini's valid_text check.
   for (const turn of agReq.contents) {
@@ -823,7 +1089,17 @@ test('antigravity target sanitizes CLI slash tokens, control chars, billing head
     }
   }
   const frTurn = agReq.contents.find((c) => c.parts.some((p) => p.functionResponse))
-  assert.equal(frTurn.parts[1].functionResponse.response.result, 'Tool execution failed with no output.')
+  assert.deepEqual(frTurn.parts[1].functionResponse.response, {
+    error: 'Tool execution failed with no output.',
+    is_error: true,
+  })
+  assert.equal(frTurn.parts[0].functionResponse.response.result, 'OK at \u200B/mnt/x/vm2api/src/server.mjs')
+
+  // When target declares new ACP wire capability (escapeSlashes: false), literal paths stay ZWSP-free.
+  const cleanAgReq = buildGeminiRequest(anthIr, { target: 'antigravity', escapeSlashes: false })
+  const cleanFrTurn = cleanAgReq.contents.find((c) => c.parts.some((p) => p.functionResponse))
+  assert.equal(cleanFrTurn.parts[0].functionResponse.response.result, 'OK at /mnt/x/vm2api/src/server.mjs')
+  assert.equal(cleanFrTurn.parts[0].functionResponse.response.result.includes('\u200B'), false)
 
   // Billing-only or whitespace/placeholder-only user turn normalizes to fallback '.' instead of empty text.
   const emptyIr = parseInboundToGemini('anthropic', {
@@ -1849,10 +2125,7 @@ test('makeWireToolName caps wire names at 55 chars so mcp_crag_<wireName> stays 
   const seenWire = new Set()
   for (const decl of decls) {
     assert.ok(decl.name.length <= 55, `wire name exceeds 55 chars: ${decl.name} (${decl.name.length})`)
-    assert.ok(
-      `mcp_crag_${decl.name}`.length <= 64,
-      `prefixed MCP name exceeds 64 chars: mcp_crag_${decl.name}`,
-    )
+    assert.ok(`mcp_crag_${decl.name}`.length <= 64, `prefixed MCP name exceeds 64 chars: mcp_crag_${decl.name}`)
     assert.match(decl.name, /^[A-Za-z_][A-Za-z0-9_-]*$/, `invalid wire tool name: ${decl.name}`)
     assert.equal(seenWire.has(decl.name), false, `duplicate wire name: ${decl.name}`)
     seenWire.add(decl.name)
@@ -1884,4 +2157,298 @@ test('makeWireToolName caps wire names at 55 chars so mcp_crag_<wireName> stays 
 
   const restoredNames = collector.result().toolCalls.map((c) => c.name)
   assert.deepEqual(restoredNames, toolNames)
+})
+
+test('gemini-4-neon preserves xhigh thinkingLevel alongside gemini-4-neon-xhigh variant (#1975)', () => {
+  const available = ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh']
+  const cases = [
+    { effort: 'low', model: 'gemini-4-neon-low', thinkingLevel: 'low' },
+    { effort: 'medium', model: 'gemini-4-neon-medium', thinkingLevel: 'medium' },
+    { effort: 'high', model: 'gemini-4-neon-high', thinkingLevel: 'high' },
+    { effort: 'xhigh', model: 'gemini-4-neon-xhigh', thinkingLevel: 'xhigh' },
+    { effort: 'max', model: 'gemini-4-neon-xhigh', thinkingLevel: 'xhigh' },
+  ]
+  for (const c of cases) {
+    const inbound = {
+      model: 'gemini-4-neon',
+      max_tokens: 64,
+      stream: false,
+      output_config: { effort: c.effort },
+      messages: [{ role: 'user', content: 'Reply with exactly OK.' }],
+    }
+    const parsed = parseInboundToGemini('anthropic', inbound)
+    const selected = resolveUpstreamModel(parsed.model, available, { requestedEffort: parsed.thinking.effort })
+    const nativeRequest = buildGeminiRequest(
+      { ...parsed, model: selected.upstreamModel, requestedModel: inbound.model },
+      { target: 'antigravity', defaultEffort: 'medium', includeThinkingConfig: true },
+    )
+    const { body } = normalizeGeminiOutboundPrompt(nativeRequest, { target: 'antigravity' })
+    const envelope = buildDirectEnvelope({ model: selected.upstreamModel, requestId: 'req-neon-xhigh', bodyObj: body })
+    assert.equal(envelope.body.model, c.model)
+    assert.equal(envelope.body.generationConfig.thinkingConfig.thinkingLevel, c.thinkingLevel)
+  }
+
+  // Untiered catalog preserves gemini-4-neon-xhigh while still clamping non-xhigh families (e.g. carbon).
+  const untieredNeon = resolveUpstreamModel('gemini-4-neon-xhigh[1m]', ['gemini-4-neon'])
+  assert.equal(untieredNeon.upstreamModel, 'gemini-4-neon')
+  assert.equal(untieredNeon.publicId, 'gemini-4-neon-xhigh')
+
+  const untieredNeonBare = resolveUpstreamModel('gemini-4-neon', ['gemini-4-neon'], { requestedEffort: 'xhigh' })
+  assert.equal(untieredNeonBare.upstreamModel, 'gemini-4-neon')
+  const untieredNeonReq = buildGeminiRequest(
+    {
+      ...parseInboundToGemini('anthropic', {
+        model: 'gemini-4-neon',
+        max_tokens: 64,
+        stream: false,
+        output_config: { effort: 'xhigh' },
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+      model: untieredNeonBare.upstreamModel,
+      requestedModel: 'gemini-4-neon',
+    },
+    { target: 'antigravity', defaultEffort: 'medium', includeThinkingConfig: true },
+  )
+  assert.equal(untieredNeonReq.generationConfig.thinkingConfig.thinkingLevel, 'xhigh')
+
+  const untieredCarbon = resolveUpstreamModel('gemini-4-carbon-xhigh[1m]', ['gemini-4-carbon'])
+  assert.equal(untieredCarbon.upstreamModel, 'gemini-4-carbon')
+  assert.equal(untieredCarbon.publicId, 'gemini-4-carbon-high')
+
+  const carbonIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-carbon',
+    max_tokens: 64,
+    stream: false,
+    output_config: { effort: 'xhigh' },
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  const carbonReq = buildGeminiRequest(carbonIr, {
+    target: 'antigravity',
+    defaultEffort: 'medium',
+    includeThinkingConfig: true,
+  })
+  assert.equal(carbonReq.generationConfig.thinkingConfig.thinkingLevel, 'high')
+})
+
+test('sanitizeGeminiSchema strips non-RE2 pattern lookarounds/backrefs while keeping valid RE2 patterns (#1985)', () => {
+  // Unit checks on isRe2CompatibleRegex
+  assert.equal(isRe2CompatibleRegex('^[a-z]+$'), true)
+  assert.equal(isRe2CompatibleRegex('^[a-zA-Z0-9_-]{1,64}$'), true)
+  assert.equal(isRe2CompatibleRegex('^(?:foo|bar)+?$'), true)
+  assert.equal(isRe2CompatibleRegex('^\\(\\?!literal\\)$'), true)
+  assert.equal(isRe2CompatibleRegex('^[a-z(?!)]+$'), true)
+  assert.equal(isRe2CompatibleRegex('^(?!x)[a-z]+$'), false)
+  assert.equal(isRe2CompatibleRegex('^(?=.*[A-Z])[a-zA-Z0-9]+$'), false)
+  assert.equal(isRe2CompatibleRegex('(?<=foo)bar'), false)
+  assert.equal(isRe2CompatibleRegex('(?<!foo)bar'), false)
+  assert.equal(isRe2CompatibleRegex('^([a-z]+)-\\1$'), false)
+  assert.equal(isRe2CompatibleRegex('^(?<id>[a-z]+)-\\k<id>$'), false)
+  assert.equal(isRe2CompatibleRegex('^[a-z]++$'), false)
+  assert.equal(isRe2CompatibleRegex('^(?>foo|bar)$'), false)
+
+  const originalSchema = {
+    type: 'object',
+    properties: {
+      collection: { type: 'string', description: 'Collection name', minLength: 1, pattern: '^(?!x)[a-z]+$' },
+      safe: { type: 'string', pattern: '^[a-z]+$' },
+      writes: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            doc_id: { type: 'string', pattern: '^(?!_)[a-zA-Z0-9_-]+$' },
+            tag: { type: 'string', pattern: '^[a-z0-9-]+$' },
+          },
+          required: ['doc_id'],
+        },
+      },
+    },
+    required: ['collection'],
+  }
+
+  for (const plain of [true, false]) {
+    const cleaned = sanitizeGeminiSchema(originalSchema, { plain })
+    assert.equal(cleaned.properties.collection.pattern, undefined)
+    assert.equal(cleaned.properties.collection.type, 'string')
+    assert.equal(cleaned.properties.collection.description, 'Collection name')
+    assert.equal(cleaned.properties.collection.minLength, 1)
+    assert.equal(cleaned.properties.safe.pattern, '^[a-z]+$')
+    assert.equal(cleaned.properties.writes.items.properties.doc_id.pattern, undefined)
+    assert.equal(cleaned.properties.writes.items.properties.tag.pattern, '^[a-z0-9-]+$')
+    assert.deepEqual(cleaned.properties.writes.items.required, ['doc_id'])
+  }
+  // Caller's original schema object is never mutated.
+  assert.equal(originalSchema.properties.collection.pattern, '^(?!x)[a-z]+$')
+  assert.equal(originalSchema.properties.writes.items.properties.doc_id.pattern, '^(?!_)[a-zA-Z0-9_-]+$')
+
+  // End-to-end Google native inbound -> Antigravity outbound strips incompatible lookahead pattern.
+  const ir = parseInboundToGemini(
+    'gemini',
+    {
+      contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }],
+      tools: [
+        {
+          functionDeclarations: [
+            {
+              name: 'ArtifactData',
+              description: 'Read/write artifacts',
+              parameters: originalSchema,
+            },
+          ],
+        },
+      ],
+    },
+    { routeModel: 'gemini-4-carbon-high', routeStream: true },
+  )
+  const req = buildGeminiRequest(ir, { target: 'antigravity' })
+  const outParams = req.tools[0].functionDeclarations[0].parameters
+  assert.equal(outParams.properties.collection.pattern, undefined)
+  assert.equal(outParams.properties.safe.pattern, '^[a-z]+$')
+  assert.equal(outParams.properties.writes.items.properties.doc_id.pattern, undefined)
+})
+
+test('parseInboundToGemini accepts Anthropic compaction blocks with string, array, text, or empty content', () => {
+  const ir = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon-high',
+    max_tokens: 1024,
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'compaction', content: 'Summary of earlier conversation turns.' },
+          {
+            type: 'compaction',
+            content: ['Line one.', { type: 'text', text: 'Line two.' }],
+          },
+          { type: 'compaction', text: 'Fallback text field summary.' },
+          { type: 'compaction', content: null, encrypted_content: 'opaque_ciphertext' },
+        ],
+      },
+      { role: 'user', content: 'Continue from the summary.' },
+    ],
+  })
+
+  const assistantMsg = ir.messages.find((m) => m.role === 'assistant')
+  assert.ok(assistantMsg, 'assistant compaction message should be preserved')
+  assert.deepEqual(
+    assistantMsg.parts.map((p) => p.text),
+    ['Summary of earlier conversation turns.', 'Line one.\nLine two.', 'Fallback text field summary.'],
+  )
+  assert.ok(assistantMsg.parts.every((p) => p.kind === 'text'))
+
+  const req = buildGeminiRequest(ir, { target: 'antigravity' })
+  assert.ok(Array.isArray(req.contents) && req.contents.length >= 2)
+  assert.match(JSON.stringify(req.contents), /Summary of earlier conversation turns\./)
+  assert.match(JSON.stringify(req.contents), /Line one\.\\nLine two\./)
+})
+
+test('P1 Anthropic CC parity: advisor degradation, web_search history, role:system inline tools, and output_config', () => {
+  const ir = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-hydrogen-high',
+    max_tokens: 1024,
+    output_config: {
+      effort: 'high',
+      format: {
+        type: 'json_schema',
+        schema: {
+          type: 'object',
+          properties: { answer: { type: 'string' } },
+          required: ['answer'],
+        },
+      },
+    },
+    tools: [
+      { type: 'advisor_20260301', name: 'advisor', model: 'claude-opus-4-6' },
+      { type: 'web_search_20250305', name: 'web_search', max_uses: 3 },
+      {
+        name: 'Read',
+        description: 'Read file',
+        input_schema: { type: 'object', properties: { path: { type: 'string' } } },
+      },
+      { name: 'LegacyTool', description: 'To be removed', input_schema: { type: 'object', properties: {} } },
+    ],
+    messages: [
+      {
+        role: 'system',
+        content: [
+          { type: 'text', text: 'System setup.' },
+          {
+            type: 'tool_addition',
+            tool_definition: {
+              name: 'DynamicTool',
+              description: 'Added inline in system message',
+              input_schema: { type: 'object', properties: { q: { type: 'string' } } },
+            },
+          },
+          { type: 'tool_removal', tool_name: 'LegacyTool' },
+        ],
+      },
+      { role: 'user', content: 'Check docs and advise.' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'server_tool_use', id: 'srv_ws_1', name: 'web_search', input: { query: 'vm2api five wire' } },
+          {
+            type: 'web_search_tool_result',
+            tool_use_id: 'srv_ws_1',
+            content: [
+              {
+                type: 'web_search_result',
+                title: 'VM2API Docs',
+                url: 'https://vm.vm2api.org/docs',
+                snippet: 'Five internal wire protocols supported.',
+              },
+            ],
+          },
+          { type: 'server_tool_use', id: 'srv_adv_1', name: 'advisor', input: {} },
+          {
+            type: 'advisor_tool_result',
+            tool_use_id: 'srv_adv_1',
+            content: { type: 'advisor_result', text: 'Prefer direct wire passthrough.' },
+          },
+          {
+            type: 'advisor_tool_result',
+            tool_use_id: 'srv_adv_2',
+            content: { type: 'advisor_redacted_result', encrypted_content: 'opaque' },
+          },
+          { type: 'text', text: 'Ready to answer.' },
+        ],
+      },
+      { role: 'user', content: 'Give final JSON.' },
+    ],
+  })
+
+  // 1. Advisor stripped from client tools; LegacyTool removed; DynamicTool added in order
+  assert.deepEqual(
+    ir.tools.map((t) => t.name),
+    ['Read', 'DynamicTool'],
+  )
+  assert.equal(ir.webSearch, true)
+  // 2. System message text preserved without inline tool blocks polluting text
+  assert.equal(ir.system, 'System setup.')
+  // 3. Web search & advisor history losslessly preserved as context text (no 400, no silent drop)
+  const assistantTexts = ir.messages
+    .find((m) => m.role === 'assistant')
+    .parts.map((p) => p.text)
+    .join('\n')
+  assert.match(assistantTexts, /web_search.*vm2api five wire/)
+  assert.match(
+    assistantTexts,
+    /VM2API Docs \(https:\/\/vm\.vm2api\.org\/docs\): Five internal wire protocols supported\./,
+  )
+  assert.match(assistantTexts, /\[Server tool advisor\]/)
+  assert.match(assistantTexts, /Prefer direct wire passthrough\./)
+  assert.match(assistantTexts, /\[Advisor redacted result\]/)
+  // 4. output_config.format + output_config.effort mapped cleanly
+  assert.equal(ir.thinking?.effort, 'high')
+  assert.equal(ir.responseFormat?.type, 'json_schema')
+  assert.deepEqual(ir.responseFormat?.schema?.required, ['answer'])
+
+  // 5. Old-kernel buildGeminiRequest compiles cleanly with DynamicTool, no advisor, and schema instructions
+  const req = buildGeminiRequest(ir, { target: 'antigravity' })
+  const declNames = req.tools.flatMap((t) => (t.functionDeclarations || []).map((f) => f.name))
+  assert.ok(declNames.includes('Read'))
+  assert.ok(declNames.includes('DynamicTool'))
+  assert.equal(declNames.includes('advisor'), false)
+  assert.equal(declNames.includes('LegacyTool'), false)
 })

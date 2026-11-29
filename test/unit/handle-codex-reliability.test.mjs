@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
+import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
 beforeEach(() => resetOpenAIAccountRuntime())
 
@@ -201,6 +202,28 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     },
     end() {},
   }
+  let leaseSeq = 0
+  const slotIds = ['gpt-a', 'gpt-b']
+  const mockSchedulerRuntime = {
+    async acquireNode(params) {
+      const excluded = new Set(params.excludeNodes || [])
+      const picked = slotIds.find((id) => !excluded.has(`codex_vm:${id}`) && !excluded.has(id))
+      if (!picked) {
+        throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'No codex slot available' })
+      }
+      return {
+        lease_id: `codex-lease-${++leaseSeq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: params.originPoolId || '__default_codex__',
+        selected_node: { node_type: 'codex_vm', node_id: picked, node_key: `codex_vm:${picked}` },
+      }
+    },
+    async switchNode(body) {
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
   const args = {
     req: { headers, apiKeyKind: 'user' },
     res,
@@ -219,6 +242,7 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     },
     projectRoot: root,
     routing: {},
+    schedulerRuntime: mockSchedulerRuntime,
     ops: {
       writeCodexKernelConfig() {},
       ensureCodexKernel: async () => ({ ok: true }),
@@ -255,7 +279,11 @@ test('account-bound turn-state forbids outer retry on both admission and kernel 
       hop: async () => ({ ok: false, status: 503, body: { error: { code: 'server_error' } } }),
     })
     fx.args.routing = { failover: { max_total_attempts: 1, max_same_account_retries: 0 } }
-    if (admission) fs.rmSync(path.join(fx.args.projectRoot, 'vms'), { recursive: true })
+    if (admission) {
+      fx.args.schedulerRuntime.acquireNode = async () => {
+        throw new SchedulerApiError({ status: 503, code: 'pool_exhausted' })
+      }
+    }
     await handleCodexProtocol(fx.args)
     assert.equal(fx.res.statusCode, 503)
     assert.equal(fx.res._kinGatewayRetry, 'never')
@@ -468,3 +496,77 @@ for (const [name, cfg, routing, expected] of [
     assert.equal(fx.res.statusCode, 200)
   })
 }
+
+test('upstream_sent=unknown halts both same-account retry and cross-slot failover', async (t) => {
+  let hops = 0
+  const fx = fixture(t, {
+    body: { stream: false },
+    hop: async () => {
+      hops++
+      return {
+        ok: false,
+        status: 502,
+        committed: false,
+        transportError: true,
+        upstreamSent: 'unknown',
+        hopRequestId: 'kreq-unknown-1',
+        turnTiming: { transport: 'http', setup_ms: 3 },
+        body: { error: { type: 'api_error', code: 'upstream_transport', message: 'broken pipe' } },
+      }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(hops, 1)
+  assert.equal(fx.args.logBag.attempt_count, 1)
+  assert.equal(fx.res.statusCode, 502)
+  assert.equal(fx.args.logBag.hop_meta?.codex_vm_timing?.attempts?.length, 1)
+  assert.equal(fx.args.logBag.hop_meta.codex_vm_timing.attempts[0].upstream_sent, 'unknown')
+})
+
+test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, and records codex_vm_timing attempts', async (t) => {
+  let captured = null
+  const readyPayloads = []
+  const fx = fixture(t, {
+    body: { stream: true },
+    hop: async (args) => {
+      captured = args
+      args.onInterruptReady?.({
+        requestId: 'kreq-ws-1',
+        interruptMode: 'websocket',
+        interrupt: async () => ({ ok: true, accepted: true, status: 204 }),
+      })
+      await args.onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return {
+        ok: true,
+        status: 200,
+        body: response,
+        usage: response.usage,
+        terminalState: 'verified',
+        hopRequestId: 'kreq-ws-1',
+        upstreamSent: '1',
+        turnTiming: { transport: 'websocket', setup_ms: 2, first_byte_ms: 9, first_text_ms: 12 },
+        udsPacked: { used: true, delta: true, retriedFull: false },
+        nodeTiming: {
+          firstGeneratedEventType: 'response.completed',
+          firstReleaseType: 'response.completed',
+          clientFirstWriteSourceType: 'response.completed',
+        },
+      }
+    },
+  })
+  fx.args.ops.ensureCodexKernel = async () => ({ ok: true, health: { ok: true, uds_packed_v1: true } })
+  fx.args.req._responsesWsReplay = { previous_response_id: 'resp_prev_9' }
+  fx.args.req._onCodexInterruptReady = (info) => readyPayloads.push(info)
+
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.deepEqual(captured?.exec?.workerStatus, { ok: true, uds_packed_v1: true })
+  assert.deepEqual(captured?.envelope?.options?.ws_replay, { previous_response_id: 'resp_prev_9' })
+  assert.equal(readyPayloads.length, 1)
+  assert.equal(readyPayloads[0].interruptMode, 'websocket')
+  const attempt = fx.args.logBag.hop_meta?.codex_vm_timing?.attempts?.[0]
+  assert.equal(attempt?.kernel_request_id, 'kreq-ws-1')
+  assert.equal(attempt?.upstream?.first_text_ms, 12)
+  assert.deepEqual(attempt?.uds_packed, { used: true, delta: true, retriedFull: false })
+  assert.equal(attempt?.node?.first_generated_event_type, 'response.completed')
+})

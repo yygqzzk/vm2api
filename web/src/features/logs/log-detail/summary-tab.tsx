@@ -10,8 +10,10 @@ import {
   DollarSign,
   Globe,
   InfoIcon,
+  Loader2,
   Monitor,
   Settings2,
+  ShieldAlert,
   Zap,
 } from 'lucide-react'
 import {
@@ -27,6 +29,10 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import {
+  UPSTREAM_400_ACTION_LABELS,
+  upstream400CategoryLabel,
+} from '@/features/risk/upstream-400'
 import { ThinkingEffortBadge } from '../log-cells'
 import {
   actualCacheRate,
@@ -35,7 +41,10 @@ import {
   copyText,
   effectiveMultiplier,
   hasFastMode,
+  isInFlightLog,
   isSuccessStatus,
+  livePhaseLabel,
+  resolveLiveMeta,
   resolveModelAuditDisplay,
 } from '../log-display'
 
@@ -113,6 +122,200 @@ function Cost({ value }: { value: number | null | undefined }) {
   )
 }
 
+const JEV_QUESTION_LABELS: Record<string, string> = {
+  usage_policy: '使用政策',
+  nsfw: '色情',
+  abuse: '破限与攻击',
+  custom: '自定义',
+  safety: '综合',
+}
+
+const RISK_BUCKET_LABELS: Record<string, string> = {
+  policy: '上游政策拒答',
+  policy_suspect: '疑似上游误拒（仅精确指纹）',
+  third_party: '第三方客户端拒绝',
+  protocol: '协议参数错误',
+  auth_suspect: '高危账号 401/403 待复核',
+}
+
+function extractJevScores(details: UsageLogRow['errorDetails']) {
+  if (!details) return []
+  const items: { id: string; label: string; score: number }[] = []
+  for (const [key, value] of Object.entries(details)) {
+    if (!key.startsWith('jev_score_')) continue
+    const num = Number(value)
+    if (!Number.isFinite(num)) continue
+    const id = key.slice('jev_score_'.length)
+    items.push({ id, label: JEV_QUESTION_LABELS[id] || id, score: num })
+  }
+  return items
+}
+
+function RiskAuditCard({ row }: { row: UsageLogRow }) {
+  const details = row.errorDetails || {}
+  const jevScores = extractJevScores(details)
+  const riskVia = [
+    'jev',
+    'hard-regex',
+    'distill-detect',
+    'refusal-guard',
+  ].includes(row.via || '')
+  const riskBucket =
+    typeof details.risk_bucket === 'string' ? details.risk_bucket : null
+  const u400Category =
+    typeof details.upstream_400_category === 'string'
+      ? details.upstream_400_category
+      : null
+  const u400Action =
+    typeof details.upstream_400_action === 'string'
+      ? details.upstream_400_action
+      : null
+  const gateMiss = details.gate_miss === true
+  const hasRisk =
+    riskVia ||
+    !!row.jevState ||
+    row.intercept?.kind === 'block' ||
+    gateMiss ||
+    !!riskBucket ||
+    !!u400Category ||
+    jevScores.length > 0
+  if (!hasRisk) return null
+  const disguised429 =
+    row.statusCode === 429 && (row.via === 'jev' || row.via === 'refusal-guard')
+
+  return (
+    <div className='space-y-2'>
+      <SectionTitle icon={ShieldAlert} color='text-[var(--status-warn)]'>
+        风控与审核裁决
+      </SectionTitle>
+      <div className='space-y-3 rounded-lg border border-[var(--hairline)] bg-card p-3.5 text-xs'>
+        <div className='flex flex-wrap items-center gap-1.5'>
+          <span
+            className={cn(
+              'rounded-md px-2 py-0.5 font-mono text-[11px] font-medium',
+              disguised429
+                ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
+                : 'bg-muted text-foreground'
+            )}
+          >
+            对外状态{' '}
+            {disguised429
+              ? '429（伪装负载）'
+              : row.statusCode != null
+                ? `HTTP ${row.statusCode}`
+                : '—'}
+          </span>
+          {row.via ? (
+            <Badge variant='outline' className='font-mono text-[11px]'>
+              内部裁决 {row.via}
+            </Badge>
+          ) : null}
+          {row.finalState ? (
+            <Badge variant='outline' className='font-mono text-[11px]'>
+              终态 {row.finalState}
+            </Badge>
+          ) : null}
+          {gateMiss ? (
+            <span className='rounded-md bg-[var(--status-bad-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-bad)]'>
+              前置放行后上游拒答（漏放）
+            </span>
+          ) : null}
+          {riskBucket ? (
+            <span className='rounded-md bg-[var(--status-caution-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-caution)]'>
+              {RISK_BUCKET_LABELS[riskBucket] || riskBucket}
+            </span>
+          ) : null}
+          {u400Category ? (
+            <span className='rounded-md bg-[var(--status-warn-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-warn)]'>
+              400 分类：{upstream400CategoryLabel(u400Category)}
+            </span>
+          ) : null}
+          {u400Action ? (
+            <span
+              className={cn(
+                'rounded-md px-2 py-0.5 text-[11px] font-medium',
+                u400Action === 'session_10m' || u400Action === 'permanent_kept'
+                  ? 'bg-[var(--status-bad-bg)] text-[var(--status-bad)]'
+                  : 'bg-[var(--status-none-bg)] text-[var(--status-none)]'
+              )}
+            >
+              {UPSTREAM_400_ACTION_LABELS[u400Action] || u400Action}
+            </span>
+          ) : null}
+        </div>
+        {jevScores.length > 0 ? (
+          <div className='space-y-2'>
+            <p className='text-[11px] text-[var(--text-tertiary)]'>
+              JEV 题目安全分（0–1，低于 0.50 拦截）
+            </p>
+            <div className='grid gap-2 sm:grid-cols-3'>
+              {jevScores.map((item) => {
+                const pct = Math.max(0, Math.min(100, item.score * 100))
+                const tone =
+                  item.score < 0.5
+                    ? {
+                        fg: 'text-[var(--status-bad)]',
+                        bar: 'bg-[var(--status-bad-solid)]',
+                      }
+                    : item.score < 0.85
+                      ? {
+                          fg: 'text-[var(--status-caution)]',
+                          bar: 'bg-[var(--status-caution-solid)]',
+                        }
+                      : {
+                          fg: 'text-[var(--status-ok)]',
+                          bar: 'bg-[var(--status-ok-solid)]',
+                        }
+                return (
+                  <div
+                    key={item.id}
+                    className='space-y-1 rounded-md border border-[var(--hairline)] bg-muted/20 px-2.5 py-2'
+                  >
+                    <div className='flex items-baseline justify-between gap-2 font-mono text-[11px] tabular-nums'>
+                      <span className='font-sans font-medium text-foreground'>
+                        {item.label}: {item.score.toFixed(2)}
+                      </span>
+                      <span className={cn('font-semibold', tone.fg)}>
+                        {Math.round(pct)}%
+                      </span>
+                    </div>
+                    <div className='relative h-1.5 w-full overflow-hidden rounded-full bg-[var(--track)]'>
+                      <div
+                        className={cn('h-full rounded-full', tone.bar)}
+                        style={{ width: `${Math.max(2, pct)}%` }}
+                      />
+                      <span
+                        aria-hidden='true'
+                        className='absolute inset-y-0 left-1/2 w-px bg-foreground/30'
+                      />
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        ) : null}
+        {row.inboundDeviceId || row.clientSessionId ? (
+          <div className='grid gap-1.5 border-t border-[var(--hairline)] pt-2.5 text-[11px] text-[var(--text-tertiary)] sm:grid-cols-2'>
+            <div className='min-w-0 break-all'>
+              入站设备：
+              <code className='font-mono text-foreground'>
+                {row.inboundDeviceId || '未提供'}
+              </code>
+            </div>
+            <div className='min-w-0 break-all'>
+              入站会话：
+              <code className='font-mono text-foreground'>
+                {row.clientSessionId || '未提供'}
+              </code>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
 /** 「概览」：hub SummaryTab 的各区块，按 vm2api 实有字段取舍。 */
 export function SummaryTab({
   row,
@@ -122,6 +325,8 @@ export function SummaryTab({
   scrollToRedirect: boolean
 }) {
   const audit = resolveModelAuditDisplay(row)
+  const inFlight = isInFlightLog(row)
+  const live = inFlight ? resolveLiveMeta(row) : null
   const success = isSuccessStatus(row.statusCode)
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
   const totalTokens = row.totalTokens
@@ -158,20 +363,26 @@ export function SummaryTab({
       <div
         className={cn(
           'flex items-center gap-4 rounded-lg border p-4',
-          success
-            ? 'border-emerald-200 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/20'
-            : 'border-rose-200 bg-rose-50 dark:border-rose-800 dark:bg-rose-950/20'
+          inFlight
+            ? 'border-sky-200 bg-sky-50 dark:border-sky-800 dark:bg-sky-950/20'
+            : success
+              ? 'border-emerald-200 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/20'
+              : 'border-rose-200 bg-rose-50 dark:border-rose-800 dark:bg-rose-950/20'
         )}
       >
         <div
           className={cn(
             'flex h-12 w-12 items-center justify-center rounded-full',
-            success
-              ? 'bg-emerald-100 dark:bg-emerald-900/30'
-              : 'bg-rose-100 dark:bg-rose-900/30'
+            inFlight
+              ? 'bg-sky-100 dark:bg-sky-900/30'
+              : success
+                ? 'bg-emerald-100 dark:bg-emerald-900/30'
+                : 'bg-rose-100 dark:bg-rose-900/30'
           )}
         >
-          {success ? (
+          {inFlight ? (
+            <Loader2 className='h-6 w-6 animate-spin text-sky-600' />
+          ) : success ? (
             <CheckCircle className='h-6 w-6 text-emerald-600' />
           ) : (
             <AlertCircle className='h-6 w-6 text-rose-600' />
@@ -180,9 +391,13 @@ export function SummaryTab({
         <div>
           <div className='flex items-center gap-2'>
             <span className='text-lg font-semibold'>
-              {row.statusCode ?? '未知'}
+              {inFlight ? livePhaseLabel(live?.phase) : (row.statusCode ?? '未知')}
             </span>
-            {row.statusCode != null ? (
+            {inFlight ? (
+              <Badge variant='outline' className='text-xs'>
+                进行中
+              </Badge>
+            ) : row.statusCode != null ? (
               <Badge
                 variant={success ? 'default' : 'destructive'}
                 className='text-xs'
@@ -197,9 +412,11 @@ export function SummaryTab({
             ) : null}
           </div>
           <p className='text-sm text-muted-foreground'>
-            {success
-              ? '请求成功完成'
-              : '请求失败，以下是详细的错误信息和虚拟机决策链'}
+            {inFlight
+              ? '请求仍在处理中，完成后将自动更新最终状态与用量'
+              : success
+                ? '请求成功完成'
+                : '请求失败，以下是详细的错误信息和虚拟机决策链'}
           </p>
         </div>
       </div>
@@ -541,13 +758,13 @@ export function SummaryTab({
         </div>
       ) : null}
 
-      {row.specialSettings.length ? (
+      {(row.specialSettings ?? []).length ? (
         <div className='space-y-2'>
           <SectionTitle icon={Settings2} color='text-purple-600'>
             特殊设置
           </SectionTitle>
           <div className='flex flex-wrap gap-2 rounded-lg border bg-card p-4'>
-            {row.specialSettings.map((setting) => (
+            {(row.specialSettings ?? []).map((setting) => (
               <Badge
                 key={setting.key}
                 variant='outline'
@@ -685,6 +902,7 @@ export function SummaryTab({
           </div>
         </div>
       ) : null}
+      <RiskAuditCard row={row} />
       {row.jevState ? (
         <div className='space-y-2'>
           <SectionTitle icon={AlertCircle} color='text-amber-600'>

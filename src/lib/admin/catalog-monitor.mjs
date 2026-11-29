@@ -15,7 +15,11 @@ import { vmHasProxyPath } from '../oauth/credential-refresh-monitor.mjs'
 import { seedModelCatalog } from '../protocol/models.mjs'
 import { syncWorkerModelsIntoPolicy } from '../protocol/model-policy.mjs'
 import { isSyncableGeminiCatalogId, syncGeminiIdsIntoPolicy } from '../protocol/gemini-model-policy.mjs'
-import { classifyAntigravityModel, indexAccountModelCatalog } from '../gemini/model-catalog.mjs'
+import {
+  classifyAntigravityModel,
+  indexAccountModelCatalog,
+  isBlockedUpstreamGeminiModel,
+} from '../gemini/model-catalog.mjs'
 import { fetchUpstreamModels } from './api-endpoints.mjs'
 import { listModelsDevModels, modelsDevMeta, syncModelsDev } from './price-catalog.mjs'
 import { syncCodexCatalog } from './vm-test-chat.mjs'
@@ -104,10 +108,11 @@ function collectGeminiSlotModels(env, out) {
   const catalogIndex = indexAccountModelCatalog(env.account)
   for (const rawId of Array.isArray(env.models) ? env.models : []) {
     if (typeof rawId !== 'string' || !rawId.trim()) continue
+    if (isBlockedUpstreamGeminiModel(rawId)) continue
     const hint = catalogIndex.get(rawId) || null
     const classified = classifyAntigravityModel(rawId, hint?.provider, hint?.quota_group)
     if (classified.provider !== 'google') continue
-    if (!isSyncableGeminiCatalogId(classified.public_id)) continue
+    if (isBlockedUpstreamGeminiModel(classified.public_id) || !isSyncableGeminiCatalogId(classified.public_id)) continue
     out.set(classified.public_id.toLowerCase(), {
       id: classified.public_id,
       display_name: modelsDevMeta('google', classified.public_id)?.name || '',
@@ -126,6 +131,7 @@ function collectGeminiSlotModels(env, out) {
 export async function syncGeminiCatalog({
   callGeminiHost = null,
   resolveGeminiProxy = null,
+  resolveGeminiProxyEgressOptions = null,
   apiEndpointStore = null,
   cfg = null,
   refreshModelsDev = false,
@@ -155,11 +161,21 @@ export async function syncGeminiCatalog({
           proxyUrl = null
         }
         if (!proxyUrl) continue
+        let egressOptions = null
+        try {
+          egressOptions =
+            typeof resolveGeminiProxyEgressOptions === 'function'
+              ? resolveGeminiProxyEgressOptions(env.proxy_id, env.id)
+              : null
+        } catch {
+          egressOptions = null
+        }
         try {
           const refreshed = await callGeminiHost('models', {
             id: env.id,
             proxy_id: env.proxy_id,
             proxy_url: proxyUrl,
+            ...(egressOptions ? { egress_options: egressOptions } : {}),
           })
           collectGeminiSlotModels(refreshed, discovered)
           liveFetched += 1
@@ -199,7 +215,7 @@ export async function syncGeminiCatalog({
           })
           for (const row of res?.models || []) {
             const id = String(typeof row === 'string' ? row : row?.id || row?.name || '').trim()
-            if (!isSyncableGeminiCatalogId(id)) continue
+            if (isBlockedUpstreamGeminiModel(id) || !isSyncableGeminiCatalogId(id)) continue
             const key = id.toLowerCase()
             if (!discovered.has(key)) {
               discovered.set(key, {
@@ -230,7 +246,7 @@ export async function syncGeminiCatalog({
   }
   if (mdGoogle.length) {
     for (const row of mdGoogle) {
-      if (!isSyncableGeminiCatalogId(row.id)) continue
+      if (isBlockedUpstreamGeminiModel(row.id) || !isSyncableGeminiCatalogId(row.id)) continue
       const key = row.id.toLowerCase()
       const existing = discovered.get(key)
       discovered.set(key, {
@@ -269,13 +285,14 @@ export async function syncGeminiCatalog({
 }
 
 /**
- * @param {{ projectRoot: string, codexCatalogVersion?: () => string, callGeminiHost?: Function | null, resolveGeminiProxy?: Function | null, getApiEndpointStore?: () => any, cfg?: any, log?: (event: object) => void }} opts
+ * @param {{ projectRoot: string, codexCatalogVersion?: () => string, callGeminiHost?: Function | null, resolveGeminiProxy?: Function | null, resolveGeminiProxyEgressOptions?: Function | null, getApiEndpointStore?: () => any, cfg?: any, log?: (event: object) => void }} opts
  */
 export function createCatalogMonitor({
   projectRoot,
   codexCatalogVersion = () => 'auto',
   callGeminiHost = null,
   resolveGeminiProxy = null,
+  resolveGeminiProxyEgressOptions = null,
   getApiEndpointStore = null,
   cfg = null,
   log = () => {},
@@ -297,6 +314,7 @@ export function createCatalogMonitor({
     await syncGeminiCatalog({
       callGeminiHost,
       resolveGeminiProxy,
+      resolveGeminiProxyEgressOptions,
       apiEndpointStore: typeof getApiEndpointStore === 'function' ? getApiEndpointStore() : null,
       cfg,
     })

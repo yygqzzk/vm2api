@@ -100,6 +100,54 @@ class Cutover:
         self.api_key = env.get("VM2API_API_KEY") or env.get("KIN_API_KEY") or ""
         require(bool(self.api_key), "Current API credential missing")
         self.port = env.get("PORT", "8787")
+        self.postgres = self.find_postgres(env)
+
+    def find_postgres(self, env):
+        driver = (env.get("VM2API_DB_DRIVER") or env.get("DB_DRIVER") or "auto").strip().lower()
+        host = env.get("VM2API_PG_HOST") or env.get("DATABASE_HOST") or env.get("PGHOST")
+        url = env.get("VM2API_DATABASE_URL") or env.get("DATABASE_URL")
+        if driver == "sqlite" or (driver == "auto" and not host and not url):
+            return None
+        port = env.get("VM2API_PG_PORT") or env.get("DATABASE_PORT") or env.get("PGPORT") or "5432"
+        require(not url and host, "Cutover requires a host for the Compose PostgreSQL service")
+        project = self.labels["com.docker.compose.project"]
+        containers = output(["docker", "ps", "--filter", f"label=com.docker.compose.project={project}",
+                             "--filter", "label=com.docker.compose.service=postgres", "-q"]).splitlines()
+        require(len(containers) == 1, "Expected one running Compose PostgreSQL service")
+        pg = inspect_container(containers[0])
+        app_networks = self.control["NetworkSettings"]["Networks"]
+        pg_networks = pg["NetworkSettings"]["Networks"]
+        addresses = set()
+        for network in app_networks.keys() & pg_networks.keys():
+            spec = pg_networks[network]
+            addresses.update(spec.get("Aliases") or [])
+            addresses.update(spec.get("DNSNames") or [])
+            addresses.update((spec.get("IPAddress"), pg["Name"].lstrip("/")))
+        bridge_match = host in addresses and port == "5432"
+        loopback = {"127.0.0.1", "::1"}
+        loopback_hosts = loopback if host == "localhost" else loopback & {host}
+        published = (pg["NetworkSettings"].get("Ports") or {}).get("5432/tcp") or []
+        host_match = self.control["HostConfig"]["NetworkMode"] == "host" and any(
+            item["HostPort"] == port and item["HostIp"] in loopback_hosts for item in published
+        )
+        require(bridge_match or host_match, "The configured database host does not match the Compose PostgreSQL service")
+        user = env.get("VM2API_PG_USER") or env.get("DATABASE_USER") or env.get("PGUSER") or "vm2api"
+        database = env.get("VM2API_PG_DATABASE") or env.get("DATABASE_DBNAME") or env.get("PGDATABASE") or "vm2api"
+        return (containers[0], user, database)
+
+    def pg_rows(self, query):
+        container, user, database = self.postgres
+        sql = "SELECT COALESCE(json_agg(row_to_json(q)), '[]') FROM (" + query + ") AS q"
+        serialized = output(["docker", "exec", "-i", container, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                             "-U", user, "-d", database], input="BEGIN READ ONLY;\n" + sql + ";\nCOMMIT;\n")
+        return [list(row.values()) for row in json.loads(serialized)]
+
+    def database_state(self):
+        if self.postgres:
+            return db_state(self.pg_rows)
+        dbfile = self.mounts["/opt/vm2api/data"] / "kin.db"
+        with sqlite3.connect(dbfile.as_uri() + "?mode=ro", uri=True) as db:
+            return db_state(lambda query: db.execute(query).fetchall())
 
     # ---------- live state ----------
 
@@ -188,8 +236,7 @@ class Cutover:
         paths = [self.root / ".env", *[Path(f) for f in self.compose_files]]
         paths.extend(f for f in self.mounts["/opt/vm2api/src/config"].rglob("*") if f.is_file())
         paths.extend(f for f in self.protected_vm_files())
-        with sqlite3.connect("file:" + str(self.mounts["/opt/vm2api/data"] / "kin.db") + "?mode=ro", uri=True) as db:
-            database = db_state(db)
+        database = self.database_state()
         control = inspect_container(self.control["Name"].lstrip("/"))
         return {"control": control, "slots": slots, "files": {str(f): file_hash(f) for f in paths}, "database": database}
 
@@ -254,29 +301,13 @@ class Cutover:
         before = self.snapshot()
         summary = self.fleet_summary(before)
         require(summary["healthy"] == summary["slots"] and summary["slots"] > 0, "Fleet not fully healthy")
-        folder = self.root / "backups" / ("cutover-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+        parent = self.root / "backups"
+        parent.mkdir(mode=0o700, exist_ok=True)
+        folder = parent / ("cutover-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
         folder.mkdir(mode=0o700)
         save(folder / "before.json", before)
         save(folder / "compose-environment.json", self.validate_compose(folder) if self.candidate_file(folder).exists() else {})
-        dbfile = self.mounts["/opt/vm2api/data"] / "kin.db"
-        require(shutil.disk_usage(self.root).free > dbfile.stat().st_size + 512 * 1024**2, "Insufficient space for a fresh backup")
-        source = sqlite3.connect("file:" + str(dbfile) + "?mode=ro", uri=True)
-        target = sqlite3.connect(folder / "kin.db")
-        source.backup(target, pages=2048, sleep=0.01)
-        source.close()
-        require(target.execute("PRAGMA quick_check").fetchone()[0] == "ok", "Fresh SQLite backup failed quick_check")
-        save(folder / "database.json", db_state(target))
-        target.close()
-        raw = folder / "kin.db"
-        raw_hash = file_hash(raw)
-        with raw.open("rb") as src, gzip.open(folder / "kin.db.gz", "xb", compresslevel=6) as dst:
-            shutil.copyfileobj(src, dst, length=1024 * 1024)
-        h = hashlib.sha256()
-        with gzip.open(folder / "kin.db.gz", "rb") as restored:
-            for chunk in iter(lambda: restored.read(1024 * 1024), b""):
-                h.update(chunk)
-        require(h.hexdigest() == raw_hash, "Backup compression round-trip failed")
-        raw.unlink()  # Only the staging copy this run just made.
+        database_file, database_hash = self.backup_database(folder)
 
         def keep(member):
             if not (member.isfile() or member.isdir()):
@@ -309,15 +340,53 @@ class Cutover:
             require(browser_volumes() == volumes, "Browser volume set changed during backup")
         require(inspect_container("vm2api")["Id"] == before["control"]["Id"], "Control changed during backup")
         save(folder / "manifest.json", {
-            "database_quick_check": "ok", "database_sha256": raw_hash,
-            "sha256": {n: file_hash(folder / n) for n in sorted(p.name for p in folder.iterdir() if p.suffix == ".gz")},
+            "database_quick_check": "ok", "database_sha256": database_hash, "database_file": database_file,
+            "sha256": {n: file_hash(folder / n) for n in sorted(p.name for p in folder.iterdir() if p.suffix in (".gz", ".dump"))},
             "browser_volume_count": len(volumes), "browser_profiles_quiescent": True,
             "slim": True, "excluded": list(REGENERABLE_VM_PATHS),
             "candidate_image": self.image, "revision": self.revision,
         })
-        print(json.dumps({"fresh_backup": str(folder), "sqlite_quick_check": "ok", "browser_volumes": len(volumes),
+        print(json.dumps({"fresh_backup": str(folder), "database_quick_check": "ok", "browser_volumes": len(volumes),
                           "free_bytes": shutil.disk_usage(self.root).free, **summary}))
         return folder
+
+    def backup_database(self, folder):
+        if self.postgres:
+            container, user, database = self.postgres
+            size = self.pg_rows("SELECT pg_database_size(current_database())")[0][0]
+            require(shutil.disk_usage(folder).free > size + 512 * 1024**2, "Insufficient space for a fresh PostgreSQL backup")
+            archive = folder / "postgres.dump"
+            with archive.open("xb") as stream:
+                subprocess.run(["docker", "exec", container, "pg_dump", "-U", user, "-d", database, "-Fc"],
+                               stdout=stream, check=True)
+            require(archive.stat().st_size > 0, "Empty PostgreSQL archive")
+            with archive.open("rb") as stream:
+                subprocess.run(["docker", "exec", "-i", container, "pg_restore", "--file=/dev/null"],
+                               stdin=stream, check=True)
+            save(folder / "database.json", self.database_state())
+            return archive.name, file_hash(archive)
+
+        dbfile = self.mounts["/opt/vm2api/data"] / "kin.db"
+        require(shutil.disk_usage(self.root).free > dbfile.stat().st_size + 512 * 1024**2, "Insufficient space for a fresh backup")
+        source = sqlite3.connect("file:" + str(dbfile) + "?mode=ro", uri=True)
+        target = sqlite3.connect(folder / "kin.db")
+        source.backup(target, pages=2048, sleep=0.01)
+        source.close()
+        require(target.execute("PRAGMA quick_check").fetchone()[0] == "ok", "Fresh SQLite backup failed quick_check")
+        save(folder / "database.json", db_state(lambda query: target.execute(query).fetchall()))
+        target.close()
+        raw = folder / "kin.db"
+        raw_hash = file_hash(raw)
+        with raw.open("rb") as src, gzip.open(folder / "kin.db.gz", "xb", compresslevel=6) as dst:
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+        h = hashlib.sha256()
+        with gzip.open(folder / "kin.db.gz", "rb") as restored:
+            for chunk in iter(lambda: restored.read(1024 * 1024), b""):
+                h.update(chunk)
+        require(h.hexdigest() == raw_hash, "Backup compression round-trip failed")
+        raw.unlink()  # Only the staging copy this run just made.
+
+        return "kin.db.gz", raw_hash
 
     # ---------- deploy / verify ----------
 
@@ -456,7 +525,12 @@ for (const id of IDS) {
             print(json.dumps({"stale_backup": str(folder), "action": "fresh_backup"}))
             folder = self.backup()
             before = json.loads((folder / "before.json").read_text())
-        require(json.loads((folder / "manifest.json").read_text())["database_quick_check"] == "ok", "Backup not validated")
+        manifest = json.loads((folder / "manifest.json").read_text())
+        require(manifest["database_quick_check"] == "ok", "Backup not validated")
+        if self.postgres:
+            require(manifest.get("database_file") == "postgres.dump" and
+                    manifest.get("database_sha256") == file_hash(folder / "postgres.dump"),
+                    "PostgreSQL backup is missing or its checksum changed")
         image = self.ensure_image()
         require(image["Config"]["Labels"].get("org.opencontainers.image.revision") == self.revision, "Candidate revision mismatch")
         candidate = self.candidate_file(folder) if self.candidate_file(folder).exists() else self.write_candidate(folder)
@@ -571,17 +645,17 @@ def install_cutover(root, repo):
                       "next": "vm2api-cutover preflight --release <SHA>"}))
 
 
-def db_state(db):
+def db_state(fetch):
     protected = {}
     for table, columns in PROTECTED_COLUMNS.items():
         rows = {}
-        for row in db.execute("SELECT " + ",".join(columns) + " FROM " + table + " ORDER BY id"):
+        for row in fetch("SELECT " + ",".join(columns) + " FROM " + table + " ORDER BY id"):
             rows[hashlib.sha256(str(row[0]).encode()).hexdigest()] = digest([list(row)])
         protected[table] = rows
     return {
-        "counts": {t: db.execute("SELECT COUNT(*) FROM " + t).fetchone()[0] for t in ("users", "api_keys", "accounts", "vms", "usage_logs")},
+        "counts": {t: fetch("SELECT COUNT(*) FROM " + t)[0][0] for t in ("users", "api_keys", "accounts", "vms", "usage_logs")},
         "protected": protected,
-        "migrations": db.execute("SELECT version,name,checksum FROM schema_migrations ORDER BY version").fetchall(),
+        "migrations": fetch("SELECT version,name,checksum FROM schema_migrations ORDER BY version"),
     }
 
 
@@ -624,8 +698,11 @@ def main():
     backup_dir = args.backup_dir
     if not backup_dir:
         dirs = sorted(Path(args.root).glob("backups/cutover-*"), key=lambda p: p.name)
-        require(dirs, "No cutover backup found; run backup first")
-        backup_dir = str(dirs[-1])
+        if not dirs and args.action == "deploy":
+            backup_dir = str(cutover.backup())
+        else:
+            require(dirs, "No cutover backup found; run backup first")
+            backup_dir = str(dirs[-1])
     if args.action == "deploy":
         cutover.deploy(backup_dir)
         cutover.prune_backups()

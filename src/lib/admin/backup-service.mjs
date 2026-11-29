@@ -43,8 +43,8 @@ import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
 import { getDb, getDbEngine, getDbPath, getPgConfig, getPgPool, closeDatabase, openDatabase } from '../db/database.mjs'
 import { buildPgConnectionString } from '../db/pg/config.mjs'
-import { pgRestoreAvailable, sha256File } from './backup-core.mjs'
-import { getCacheRuntime } from '../cache/index.mjs'
+import { pgRestoreAvailable, queryPgServerMajorVersion, sha256File } from './backup-core.mjs'
+import { invalidateAllCaches } from '../cache/index.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { BackupRepo } from '../db/repos/backup-repo.mjs'
 import { reconcileVms } from '../vm/vm-db-sync.mjs'
@@ -106,7 +106,14 @@ export class BackupService {
     this.tmpDir = tmpDir || path.join(dataDir, 'tmp')
     this.checkIntervalMs = checkIntervalMs
     this._getDbEngine = typeof getEngine === 'function' ? getEngine : getDbEngine
-    this._pgRestoreAvailable = typeof isPgRestoreAvailable === 'function' ? isPgRestoreAvailable : pgRestoreAvailable
+    this._pgRestoreAvailable =
+      typeof isPgRestoreAvailable === 'function'
+        ? isPgRestoreAvailable
+        : async () => {
+            const serverMajor = await queryPgServerMajorVersion(getPgPool())
+            const connectionString = buildPgConnectionString(getPgConfig())
+            return pgRestoreAvailable({ serverMajor, connectionString })
+          }
     this.isRestoring = false
     this._running = false
     this._timer = null
@@ -512,7 +519,7 @@ export class BackupService {
       let db
       if (isPg) {
         await this._restorePostgresSnapshot(dbFile)
-        await getCacheRuntime().client.invalidate({ prefixes: ['apikey:', 'billing:', 'sched:', 'dash:'] })
+        await invalidateAllCaches()
         db = getDb()
       } else {
         const dbPath = getDbPath()
@@ -534,6 +541,7 @@ export class BackupService {
           fs.chmodSync(dbPath, 0o600)
         } catch {}
         db = openDatabase({ dataDir: this.dataDir, dbPath })
+        await invalidateAllCaches()
       }
 
       // 3. restore vm + config files from the archive (tar flavor only)

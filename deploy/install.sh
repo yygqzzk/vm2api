@@ -56,6 +56,10 @@ AUTO_INSTALL_DEPS=1
 PG_PORT_EXPLICIT=0
 REDIS_PORT_EXPLICIT=0
 APT_UPDATED=0
+RECONCILE_DRY_RUN=0
+RECONCILE_PULL_CRAG=0
+RECONCILE_RECREATE_OUTDATED=0
+RECONCILE_COMPONENTS=""
 
 info() { echo -e "${BLUE}[信息]${NC} $*"; }
 ok() { echo -e "${GREEN}[成功]${NC} $*"; }
@@ -81,6 +85,7 @@ usage() {
   install              安装到 ${INSTALL_DIR}（amd64 自动获取 CRAG 和 Gemini）
   upgrade | update     升级控制面和 CRAG，准备缺失的 Gemini（保留 .env / vms / data）
   crag-update          独立更新 CRAG V2 包及全部既有 CRAG 副本，不切换槽位内核
+  fleet-reconcile      声明式核对与热更新集群 CRAG / 遥测（默认不重建容器）
   prepare-native       仅准备 Docker CRAG 的宿主 AppArmor userns 权限
   prepare-crag-host    仅准备 CRAG 订阅宿主 ID，不重启服务
   prepare-gemini       启用宿主 Gemini 服务并安装签名载荷（amd64 默认自动获取）
@@ -113,6 +118,10 @@ usage() {
   --no-start           只拉代码，不启动控制面或准备 Gemini
   --no-sync-wrap       跳过 CRAG 获取及槽内 kernel 检查、调度与同步
   --from-source        clone 仓库并在本机构建镜像（默认拉预构建镜像）
+  --dry-run            仅预览 fleet-reconcile 计划，不做任何修改
+  --pull-crag          fleet-reconcile 前先拉取 CRAG 发行包（可配 --crag-version）
+  --recreate-outdated  fleet-reconcile 允许停机重建镜像过期或需冷重启的槽位
+  --components LIST    fleet-reconcile 组件子集（如 crag,telemetry）
   -h, --help           帮助
 EOF
 }
@@ -820,7 +829,12 @@ fetch_release_files() {
   mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
   fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml"
-  fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml" 1
+  if [ -f "${INSTALL_DIR}/docker-compose.local.yml" ]; then
+    fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml.upstream" 1
+    info "保留现有 docker-compose.local.yml（上游参考已保存到 docker-compose.local.yml.upstream）"
+  else
+    fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml" 1
+  fi
   fetch_file "$tag" .env.example "${INSTALL_DIR}/.env.example"
   fetch_file "$tag" VERSION "${INSTALL_DIR}/VERSION"
   fetch_file "$tag" CHANGELOG.md "${INSTALL_DIR}/CHANGELOG.md" 1
@@ -1041,6 +1055,31 @@ render_gemini_unit_apparmor() {
   mv -f "$tmp" "$unit_file" || { rm -f -- "$tmp"; return 1; }
 }
 
+gemini_bwrap_userns_mediated() {
+  local root="${1:-/}" staged profiles
+  staged="${root%/}/etc/apparmor.d/bwrap-userns-restrict"
+  [ -f "$staged" ] || return 1
+  profiles="${root%/}/sys/kernel/security/apparmor/profiles"
+  if [ -f "$profiles" ] && ! grep -Fq bwrap "$profiles" 2>/dev/null; then
+    return 1
+  fi
+  return 0
+}
+
+install_gemini_managed_bwrap() {
+  local root="${1:-/}" host_dir="${root%/}/usr/local/lib/vm2api-gemini"
+  local entry="${host_dir}/exec/bwrap" source
+  command -v install >/dev/null || { err "Gemini 沙箱需要 install(1)"; return 1; }
+  source="$(command -v bwrap)" || { err "Gemini 沙箱需要 bubblewrap（bwrap）"; return 1; }
+  install -d -m 755 "${host_dir}/exec" || return 1
+  if ! install -m 755 -- "$source" "$entry"; then
+    err "无法安装 Gemini 受管 bwrap 入口: $entry"
+    return 1
+  fi
+  ok "Gemini 受管 bwrap 入口已同步: $entry"
+  return 0
+}
+
 # Prepare a scoped, unattached AppArmor profile for vm2api-gemini.service when
 # the host restricts unprivileged user namespaces (e.g. Ubuntu 24.04).
 # Never modifies kernel sysctls or attaches globally to /usr/bin/bwrap.
@@ -1063,12 +1102,18 @@ prepare_gemini_apparmor() {
     err "拒绝覆盖非 vm2api 管理的 AppArmor profile: $profile"
     return 1
   fi
+  local bwrap_rule=""
+  if gemini_bwrap_userns_mediated "$root"; then
+    install_gemini_managed_bwrap "$root" || return 1
+    bwrap_rule='  /usr/local/lib/vm2api-gemini/exec/bwrap ix,'
+  fi
   candidate="$(mktemp "$directory/.vm2api-gemini.XXXXXX")" || return 1
   if ! printf '%s\n' \
     "$marker" \
     'abi <abi/4.0>,' \
     'profile vm2api-gemini flags=(unconfined) {' \
     '  userns,' \
+    ${bwrap_rule:+"$bwrap_rule"} \
     '}' > "$candidate" || ! chmod 644 "$candidate"; then
     rm -f -- "$candidate"
     return 1
@@ -1124,7 +1169,7 @@ PY
     return 1
   fi
   bundle="$(mktemp -d "${root}/bundles/bundle-${tag}.XXXXXX")" || return 1
-  local -a files=(scripts/gemini-maintenance.py deploy/gemini-maintenance.service.example
+  local -a files=(scripts/gemini-maintenance.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py deploy/gemini-maintenance.service.example
     scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
     scripts/gemini_host_native.py scripts/gemini-host-egress.sh scripts/fetch-default-gemini.py
     scripts/install-gemini-payload.mjs src/lib/gemini/payload.mjs deploy/payload.json deploy/gemini-host.service.example)
@@ -1160,7 +1205,7 @@ if not match:
 (bundle / 'catalog.json').write_text(json.dumps([{'id': tag, 'version': match[1], 'cli_version': '1.5.9'}]) + '\n')
 (bundle / 'maintenance-config.json').write_text(json.dumps({'install_dir': str(install), 'bundle_dir': str(bundle)}) + '\n')
 PY
-  for file in "$config" "$root/scripts/gemini-maintenance.py" "$unit"; do
+  for file in "$config" "$root/scripts/gemini-maintenance.py" "$root/scripts/gemini_host_apparmor.py" "$root/scripts/gemini_agy_patch.py" "$unit"; do
     if [ -e "$file" ] || [ -L "$file" ]; then
       [ ! -L "$file" ] && [ -f "$file" ] && [ "$(stat -c '%u:%h' "$file")" = 0:1 ] || { err "拒绝覆盖不受信的维护文件"; return 1; }
       local permissions
@@ -1197,9 +1242,13 @@ PY
   systemctl is-enabled --quiet vm2api-gemini-maintenance.service && was_enabled=1
   [ ! -f "$config" ] || install -m 600 "$config" "$backup/config.json" || return 1
   [ ! -f "$root/scripts/gemini-maintenance.py" ] || install -m 644 "$root/scripts/gemini-maintenance.py" "$backup/daemon.py" || return 1
+  [ ! -f "$root/scripts/gemini_host_apparmor.py" ] || install -m 644 "$root/scripts/gemini_host_apparmor.py" "$backup/apparmor.py" || return 1
+  [ ! -f "$root/scripts/gemini_agy_patch.py" ] || install -m 644 "$root/scripts/gemini_agy_patch.py" "$backup/agy_patch.py" || return 1
   [ ! -f "$unit" ] || install -m 644 "$unit" "$backup/service" || return 1
   if atomic_maintenance_file "$bundle/maintenance-config.json" "$config" 600 &&
     atomic_maintenance_file "$bundle/scripts/gemini-maintenance.py" "$root/scripts/gemini-maintenance.py" 644 &&
+    atomic_maintenance_file "$bundle/scripts/gemini_host_apparmor.py" "$root/scripts/gemini_host_apparmor.py" 644 &&
+    atomic_maintenance_file "$bundle/scripts/gemini_agy_patch.py" "$root/scripts/gemini_agy_patch.py" 644 &&
     atomic_maintenance_file "$bundle/deploy/gemini-maintenance.service.example" "$unit" 644 &&
     systemctl daemon-reload && systemctl enable vm2api-gemini-maintenance.service && systemctl restart vm2api-gemini-maintenance.service; then
     ok "Gemini 维护服务已就绪，可在设置 → Gemini 维护 操作"
@@ -1208,6 +1257,8 @@ PY
   systemctl stop vm2api-gemini-maintenance.service || warn "无法停止未就绪的维护服务"
   if [ -f "$backup/config.json" ]; then atomic_maintenance_file "$backup/config.json" "$config" 600 || restored=0; else rm -f -- "$config" || restored=0; fi
   if [ -f "$backup/daemon.py" ]; then atomic_maintenance_file "$backup/daemon.py" "$root/scripts/gemini-maintenance.py" 644 || restored=0; else rm -f -- "$root/scripts/gemini-maintenance.py" || restored=0; fi
+  if [ -f "$backup/apparmor.py" ]; then atomic_maintenance_file "$backup/apparmor.py" "$root/scripts/gemini_host_apparmor.py" 644 || restored=0; else rm -f -- "$root/scripts/gemini_host_apparmor.py" || restored=0; fi
+  if [ -f "$backup/agy_patch.py" ]; then atomic_maintenance_file "$backup/agy_patch.py" "$root/scripts/gemini_agy_patch.py" 644 || restored=0; else rm -f -- "$root/scripts/gemini_agy_patch.py" || restored=0; fi
   if [ -f "$backup/service" ]; then atomic_maintenance_file "$backup/service" "$unit" 644 || restored=0; else rm -f -- "$unit" || restored=0; fi
   systemctl daemon-reload || restored=0
   [ "$was_enabled" = 1 ] || systemctl disable vm2api-gemini-maintenance.service || warn "无法恢复维护服务的启用状态"
@@ -1351,8 +1402,8 @@ prepare_gemini_host() (
     use_apparmor=1
   fi
 
-  local -a files=(deploy/gemini-host.service.example scripts/gemini-host.py scripts/gemini_host_account.py
-    scripts/gemini_host_inference.py scripts/gemini_host_native.py
+  local -a files=(deploy/gemini-host.service.example scripts/gemini-host.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py
+    scripts/gemini_host_account.py scripts/gemini_host_inference.py scripts/gemini_host_native.py
     scripts/gemini-host-egress.sh scripts/install-gemini-payload.mjs src/lib/gemini/payload.mjs)
   for file in "${files[@]}"; do
     if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
@@ -1505,7 +1556,8 @@ PY
   # install.sh upgrade actually advance CRAGGemini to the latest pinned version.
   local swapped_old=""
   if [ "$use_default" = 1 ] && [ "$installed" = 1 ] && [ ! -L "$current" ] && [ -d "$current" ] &&
-    { [ ! -f "${current}/manifest.json" ] || ! cmp -s -- "${current}/manifest.json" "${default_source}/manifest.json"; }; then
+    { [ ! -f "${current}/manifest.json" ] || ! cmp -s -- "${current}/manifest.json" "${default_source}/manifest.json" ||
+      ! python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-patched --path "${current}/agy" >/dev/null 2>&1; }; then
     if [ -e /var/lib/vm2api-gemini/maintenance.pending ] || [ -L /var/lib/vm2api-gemini/maintenance.pending ]; then
       err "Gemini 上次维护未完成；请先在面板恢复后再升级载荷"
       return 1
@@ -1544,6 +1596,25 @@ PY
       return 1
     fi
     swapped_old="$staged_payload"
+  elif [ "$installed" = 1 ] && [ ! -L "$current" ] && [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
+    local agy_patch_rc=0
+    python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-patched --path "${current}/agy" >/dev/null 2>&1 || agy_patch_rc=$?
+    if [ "$agy_patch_rc" -eq 1 ]; then
+      local staged_agy
+      staged_agy="$(mktemp "${current}/.agy-patch.XXXXXX")" || return 1
+      if ! cp -p -- "${current}/agy" "$staged_agy" ||
+        ! python3 -I "${staging}/scripts/gemini_agy_patch.py" patch --no-backup --path "$staged_agy" >/dev/null; then
+        rm -f -- "$staged_agy"
+        err "无法为已安装的 Antigravity CLI (agy) 自动应用资格补丁，已保留原文件"
+        return 1
+      fi
+      systemctl stop vm2api-gemini.service 2>/dev/null || true
+      if ! chmod 755 "$staged_agy" || ! mv -f -- "$staged_agy" "${current}/agy"; then
+        rm -f -- "$staged_agy"
+        err "无法原子替换已打补丁的 Antigravity CLI (agy)"
+        return 1
+      fi
+    fi
   fi
 
   local unit_backup=""
@@ -1603,6 +1674,14 @@ PY
       ok "Gemini 签名载荷 ${version} 已安装，尚待兑换；请在管理面板输入兑换码激活"
     else
       ok "Gemini 签名载荷 ${version} 已安装；CLI 出口状态请在面板检查"
+    fi
+    if [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
+      if python3 -I "${host_dir}/scripts/gemini_agy_patch.py" status --require-patched --path "${current}/agy" >/dev/null 2>&1; then
+        ok "Antigravity CLI (agy) 资格补丁已验证生效"
+      else
+        err "Antigravity CLI (agy) 资格补丁校验未通过，请检查 ${current}/agy 后重试 prepare-gemini"
+        return 1
+      fi
     fi
   else
     ok "Gemini 控制 socket 已就绪；签名载荷与 CLI 出口状态请在面板检查"
@@ -2150,6 +2229,34 @@ refresh_slot_services() {
   fi
 }
 
+refresh_kvm_runner_images() {
+  [ "$HOST_ARCH" = amd64 ] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  local images="" img
+  images="$(docker ps -a --filter 'label=kin.vm.runtime=kvm' --format '{{.Names}}' 2>/dev/null || true)" || true
+  [ -n "$images" ] || return 0
+  local -a pulled=()
+  local cname already
+  for cname in $images; do
+    img="$(docker inspect --format '{{.Config.Image}}' "$cname" 2>/dev/null || true)" || true
+    [ -n "$img" ] || continue
+    case "$img" in
+      sha256:*) continue ;;
+    esac
+    already=0
+    for seen in "${pulled[@]:-}"; do
+      if [ "$seen" = "$img" ]; then
+        already=1
+        break
+      fi
+    done
+    [ "$already" = 1 ] && continue
+    pulled+=("$img")
+    info "拉取 KVM 槽基础镜像 ${img}（不主动重启运行中槽位）"
+    docker pull "$img" || warn "拉取 ${img} 失败，保留本机缓存镜像"
+  done
+}
+
 cmd_update_crag() {
   need_root
   if [ "$NO_START" = 1 ]; then
@@ -2168,8 +2275,28 @@ update_default_crag() {
     warn "CRAG 当前仅支持 amd64，已跳过 ${HOST_ARCH} 的 CRAG 自动获取"
     return 0
   fi
+  refresh_kvm_runner_images
   info "获取 CRAG ${CRAG_TARGET_VERSION:-最新正式版}（保留槽位内核选择）"
   cmd_update_crag
+}
+
+cmd_fleet_reconcile() {
+  need_root
+  resolve_host_arch
+  if [ "$RECONCILE_DRY_RUN" != 1 ]; then
+    refresh_kvm_runner_images
+  fi
+  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
+    return 1
+  fi
+  local -a args=(/opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile)
+  [ "$RECONCILE_DRY_RUN" = 1 ] && args+=(--dry-run)
+  [ "$RECONCILE_PULL_CRAG" = 1 ] && args+=(--pull-crag)
+  [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
+  [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
+  [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
+  docker exec "$SERVICE_NAME" node "${args[@]}"
 }
 
 print_banner() {
@@ -2441,7 +2568,7 @@ COMMAND="install"
 EXTRA_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    install|upgrade|update|crag-update|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
+    install|upgrade|update|crag-update|fleet-reconcile|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
       COMMAND="$1"
       shift
       if [ "$COMMAND" = "db-migrate" ]; then
@@ -2560,6 +2687,23 @@ while [ $# -gt 0 ]; do
       FROM_SOURCE=1
       shift
       ;;
+    --dry-run)
+      RECONCILE_DRY_RUN=1
+      shift
+      ;;
+    --pull-crag)
+      RECONCILE_PULL_CRAG=1
+      shift
+      ;;
+    --recreate-outdated)
+      RECONCILE_RECREATE_OUTDATED=1
+      shift
+      ;;
+    --components)
+      [ $# -ge 2 ] || { err "--components 需要逗号分隔的组件列表（如 crag,telemetry）"; exit 1; }
+      RECONCILE_COMPONENTS="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -2576,6 +2720,7 @@ case "$COMMAND" in
   install) cmd_install ;;
   upgrade|update) cmd_upgrade ;;
   crag-update) cmd_update_crag ;;
+  fleet-reconcile) cmd_fleet_reconcile ;;
   prepare-native) need_root; prepare_docker_crag_apparmor ;;
   prepare-crag-host)
     need_root

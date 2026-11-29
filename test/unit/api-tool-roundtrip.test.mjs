@@ -136,6 +136,11 @@ for (const upstream of ['anthropic', 'openai']) {
               upstream_model: upstream === 'openai' ? 'gpt-5.4' : body.model,
               key: { id: 'fake-key', api_key: 'fixture' },
             }),
+            async acquire() {
+              return { ...this.pick(), leaseId: 'fixture-lease' }
+            },
+            async commitLease() {},
+            async releaseLease() {},
           },
           apiEndpointStore: {},
           stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },

@@ -6,6 +6,8 @@ const POOL_ADMISSION_ERRORS = new Set([
   'capacity_unavailable',
   'session_window_full',
   'pool_wait_queue_full',
+  'pool_exhausted',
+  'pool_queue_full',
   'pool_resting',
   'quota_exhausted',
   'no_codex_vm',

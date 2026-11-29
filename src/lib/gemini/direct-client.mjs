@@ -6,7 +6,10 @@ const TOKEN_RE = /^[!-~]{24,4096}$/
 const MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/
 const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
-const MAX_ENVELOPE_BYTES = 12 * 1024 * 1024
+const VALID_WIRE_PROTOCOLS = new Set(['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'])
+const PASSTHROUGH_CODEX_HEADERS = Object.freeze(['x-codex-turn-metadata', 'x-codex-exclude-stream-fields'])
+const MAX_PASSTHROUGH_HEADER_LEN = 4096
+const MAX_ENVELOPE_BYTES = 64 * 1024 * 1024
 const MAX_ERROR_BODY_BYTES = 64 * 1024
 const DEFAULT_TARGET_TTL_MS = 30_000
 const UNSUPPORTED_RETRY_MS = 5 * 60_000
@@ -68,11 +71,24 @@ const ALLOWED_TOOL_KEYS = new Set([
   'google_search_retrieval',
   'urlContext',
   'url_context',
-  'codeExecution',
-  'code_execution',
 ])
 
-const VALID_ASPECT_RATIOS = new Set(['1:1', '3:4', '4:3', '9:16', '16:9', '2:3', '3:2', '4:5', '5:4', '21:9'])
+const VALID_ASPECT_RATIOS = new Set([
+  '1:1',
+  '1:4',
+  '4:1',
+  '1:8',
+  '8:1',
+  '3:4',
+  '4:3',
+  '9:16',
+  '16:9',
+  '2:3',
+  '3:2',
+  '4:5',
+  '5:4',
+  '21:9',
+])
 
 const VALID_IMAGE_SIZES = new Set(['1K', '2K', '4K'])
 const VALID_THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'extra_high', 'none'])
@@ -104,7 +120,7 @@ const TRANSPORT_FALLBACK_CODES = new Set([
  * `/internal/v1/accounts/{id}/messages` or `/internal/v1/messages` Unix socket,
  * matching `scripts/gemini-host.py::_extract_native_turn_body` semantics.
  */
-export function prepareDirectNativeTurnBody(model, bodyObj) {
+export function prepareDirectNativeTurnBody(model, bodyObj, { preserveThought = false } = {}) {
   if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj)) return null
   for (const key of Object.keys(bodyObj)) {
     if (!ALLOWED_TOP_KEYS.has(key)) return null
@@ -149,7 +165,7 @@ export function prepareDirectNativeTurnBody(model, bodyObj) {
           }
         }
       }
-      if (part.thought === true) continue
+      if (part.thought === true && !preserveThought) continue
       const fd =
         part.fileData && typeof part.fileData === 'object' && !Array.isArray(part.fileData)
           ? part.fileData
@@ -294,7 +310,15 @@ export function prepareDirectNativeTurnBody(model, bodyObj) {
   return forwarded
 }
 
-export function buildDirectEnvelope({ model, requestId, bodyObj, gatewayPolicy = null }) {
+export function buildDirectEnvelope({
+  model,
+  requestId,
+  bodyObj,
+  gatewayPolicy = null,
+  restartResume = false,
+  wireProtocol = null,
+  conversationId = null,
+}) {
   if (
     typeof model !== 'string' ||
     !MODEL_RE.test(model) ||
@@ -303,13 +327,47 @@ export function buildDirectEnvelope({ model, requestId, bodyObj, gatewayPolicy =
   ) {
     return null
   }
-  const nativeBody = prepareDirectNativeTurnBody(model, bodyObj)
-  if (!nativeBody) return null
-  let wireBody = nativeBody
-  const mode = nativeBody.system_prompt_mode
-  if (mode !== undefined) {
-    wireBody = { ...nativeBody }
+  if (wireProtocol != null && !VALID_WIRE_PROTOCOLS.has(wireProtocol)) {
+    return null
+  }
+  let wireBody
+  let mode
+  if (wireProtocol === 'anthropic' || wireProtocol === 'openai-chat') {
+    if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj) || !Array.isArray(bodyObj.messages)) {
+      return null
+    }
+    mode = bodyObj.system_prompt_mode
+    if (mode !== undefined && mode !== null && mode !== 'official_full' && mode !== 'zero') {
+      return null
+    }
+    wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+  } else if (wireProtocol === 'openai-responses') {
+    if (
+      !bodyObj ||
+      typeof bodyObj !== 'object' ||
+      Array.isArray(bodyObj) ||
+      !(typeof bodyObj.input === 'string' || Array.isArray(bodyObj.input))
+    ) {
+      return null
+    }
+    mode = bodyObj.system_prompt_mode
+    if (mode !== undefined && mode !== null && mode !== 'official_full' && mode !== 'zero') {
+      return null
+    }
+    wireBody = { ...bodyObj, model }
+    delete wireBody.system_prompt_mode
+  } else {
+    const nativeBody = prepareDirectNativeTurnBody(model, bodyObj, {
+      preserveThought: wireProtocol === 'gemini',
+    })
+    if (!nativeBody) return null
+    wireBody = nativeBody
+    mode = nativeBody.system_prompt_mode
+    if (mode !== undefined) {
+      wireBody = { ...nativeBody }
+      delete wireBody.system_prompt_mode
+    }
   }
   const envelope = {
     request_id: requestId,
@@ -317,14 +375,304 @@ export function buildDirectEnvelope({ model, requestId, bodyObj, gatewayPolicy =
     body: wireBody,
   }
   if (mode === 'zero') envelope.system_prompt_mode = 'zero'
-  const convId = wireBody.conversation_id || wireBody.conversationId
+  const convId = conversationId || wireBody.conversation_id || wireBody.conversationId
   if (typeof convId === 'string' && CONV_ID_RE.test(convId)) {
     envelope.conversation_id = convId
   }
   if (gatewayPolicy && typeof gatewayPolicy === 'object' && Object.keys(gatewayPolicy).length > 0) {
     envelope.gateway_policy = gatewayPolicy
   }
+  if (restartResume === true) {
+    envelope.restart_resume = true
+  }
   return envelope
+}
+
+const UPSTREAM_403_REASON_TOKENS = [
+  'TOS_VIOLATION',
+  'ACCOUNT_SUSPENDED',
+  'ACCOUNT_INELIGIBLE',
+  'SUBSCRIPTION_REQUIRED',
+  'INSUFFICIENT_TIER',
+  'VALIDATION_REQUIRED',
+  'UNSUPPORTED_CLIENT',
+  'CLIENT_NOT_ALLOWED',
+  'APP_VERSION_OUTDATED',
+  'UNSUPPORTED_REGION',
+  'LOCATION_NOT_SUPPORTED',
+  'USER_LOCATION_UNSUPPORTED',
+]
+const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
+const EMBEDDED_UPSTREAM_5XX_RE = /\b(?:http|status)[\s:=]+(520|521|522|523|524|529|503|504)\b/i
+const TOS_DISABLED_TEXT_RE = /terms of service|service has been disabled in this account/i
+const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b/i
+
+const GRPC_STATUS_TO_HTTP = Object.freeze({
+  INVALID_ARGUMENT: 400,
+  FAILED_PRECONDITION: 400,
+  OUT_OF_RANGE: 400,
+  UNAUTHENTICATED: 401,
+  PERMISSION_DENIED: 403,
+  NOT_FOUND: 404,
+  ALREADY_EXISTS: 409,
+  ABORTED: 409,
+  RESOURCE_EXHAUSTED: 429,
+  CANCELLED: 499,
+  INTERNAL: 500,
+  DATA_LOSS: 500,
+  UNIMPLEMENTED: 501,
+  UNAVAILABLE: 503,
+  DEADLINE_EXCEEDED: 504,
+})
+
+const ERROR_TYPE_TO_HTTP = Object.freeze({
+  invalid_request_error: 400,
+  authentication_error: 401,
+  permission_error: 403,
+  not_found_error: 404,
+  conflict_error: 409,
+  request_too_large: 413,
+  rate_limit_error: 429,
+  insufficient_quota: 429,
+  quota_error: 429,
+  overloaded_error: 503,
+  timeout_error: 504,
+})
+
+const SESSION_CONFLICT_WORKER_CODES = new Set([
+  'tool_continuation_aborted',
+  'gemini_session_conflict',
+  'session_conflict',
+  'tool_continuation_already_settled',
+  'tool_continuation_in_flight',
+  'partial_output_nonretryable',
+  'no_suspended_turn',
+  'duplicate_request',
+  'session_busy',
+])
+
+function validHttpErrorStatus(val) {
+  return Number.isInteger(val) && val >= 400 && val <= 599 ? val : null
+}
+
+/**
+ * Unwrap raw CRAGGemini or protocol-native nested JSON error payloads
+ * (Gemini `google.rpc.Status`, Anthropic, OpenAI Chat/Responses).
+ */
+export function extractCragErrorFields(payload) {
+  const obj = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}
+  const nested =
+    obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
+      ? obj.error
+      : obj.response?.error && typeof obj.response.error === 'object' && !Array.isArray(obj.response.error)
+        ? obj.response.error
+        : null
+  const details = Array.isArray(nested?.details) ? nested.details : Array.isArray(obj.details) ? obj.details : []
+  const detailReasons = []
+  for (const item of details) {
+    if (!item || typeof item !== 'object') continue
+    if (typeof item.reason === 'string' && item.reason.trim()) {
+      detailReasons.push(item.reason.trim())
+    }
+  }
+
+  const rawCode =
+    (typeof obj.code === 'string' && obj.code.trim()) ||
+    (typeof nested?.code === 'string' && nested.code.trim()) ||
+    detailReasons[0] ||
+    '' ||
+    null
+
+  const message =
+    (typeof obj.error === 'string' && obj.error.trim()) ||
+    (typeof nested?.message === 'string' && nested.message.trim()) ||
+    (typeof obj.message === 'string' && obj.message.trim()) ||
+    (typeof nested?.error === 'string' && nested.error.trim()) ||
+    undefined
+
+  const grpcStatus =
+    (typeof nested?.status === 'string' && nested.status.trim().toUpperCase()) ||
+    (typeof obj.status === 'string' && obj.status.trim().toUpperCase()) ||
+    null
+  const errorType =
+    (typeof nested?.type === 'string' && nested.type.trim().toLowerCase()) ||
+    (typeof obj.type === 'string' && obj.type.trim().toLowerCase()) ||
+    null
+
+  const upstreamStatus =
+    validHttpErrorStatus(obj.upstream_status) ??
+    validHttpErrorStatus(nested?.upstream_status) ??
+    validHttpErrorStatus(nested?.code) ??
+    validHttpErrorStatus(obj.status) ??
+    (grpcStatus && GRPC_STATUS_TO_HTTP[grpcStatus]) ??
+    (errorType && ERROR_TYPE_TO_HTTP[errorType]) ??
+    null
+
+  const explicitReason =
+    (typeof obj.upstream_reason === 'string' && obj.upstream_reason.trim()) ||
+    (typeof nested?.upstream_reason === 'string' && nested.upstream_reason.trim()) ||
+    detailReasons[0] ||
+    (typeof nested?.code === 'string' && nested.code.trim()) ||
+    null
+
+  const rawRetryMs = obj.retry_after_ms ?? nested?.retry_after_ms
+  const retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 3_600_000 ? rawRetryMs : null
+
+  const contentRejected =
+    obj.content_rejected === true ||
+    nested?.content_rejected === true ||
+    rawCode === 'gemini_content_rejected' ||
+    detailReasons.includes('gemini_content_rejected')
+
+  return {
+    code: rawCode,
+    message,
+    upstreamStatus,
+    upstreamReason: explicitReason,
+    detailReasons,
+    grpcStatus,
+    errorType,
+    retryAfterMs,
+    contentRejected,
+  }
+}
+
+function payloadUpstreamReason(obj, extracted = null) {
+  const info = extracted || extractCragErrorFields(obj)
+  const candidates = [info.upstreamReason, ...info.detailReasons, info.code]
+  for (const cand of candidates) {
+    if (typeof cand !== 'string') continue
+    const token = cand.trim()
+    if (!token) continue
+    const upper = token.toUpperCase()
+    if (UPSTREAM_403_REASON_TOKENS.includes(upper)) return upper
+  }
+  if (typeof info.upstreamReason === 'string' && info.upstreamReason.trim()) {
+    return info.upstreamReason.trim().toUpperCase()
+  }
+  const texts = [
+    typeof obj?.message === 'string' ? obj.message : '',
+    typeof obj?.error === 'string' ? obj.error : '',
+    info.message || '',
+  ]
+  for (const rawText of texts) {
+    const val = rawText.trim()
+    if (!val) continue
+    const upper = val.toUpperCase()
+    for (const token of UPSTREAM_403_REASON_TOKENS) {
+      if (upper.includes(token)) return token
+    }
+  }
+  return null
+}
+
+/**
+ * Classify any upstream HTTP 403 error into a Gemini account/proxy failure code.
+ * Shared SSOT between direct-client, scheduler SSE error frames, and /infer fallback.
+ */
+export function classifyUpstream403(obj, message, extracted = null) {
+  const info = extracted || extractCragErrorFields(obj)
+  const code = info.code
+  const reason = payloadUpstreamReason(obj, info)
+  const hay = `${typeof obj?.error === 'string' ? obj.error : ''} ${typeof obj?.message === 'string' ? obj.message : ''} ${message || info.message || ''}`
+
+  if (code === 'gemini_auth_failed' || reason === 'AUTH_FAILED' || reason === 'GEMINI_AUTH_FAILED') {
+    return { status: 403, code: 'gemini_auth_failed', reason: reason || 'AUTH_FAILED', proxyEdgeForbidden: false }
+  }
+  if (code === 'gemini_account_suspended' || reason === 'ACCOUNT_SUSPENDED' || reason === 'GEMINI_ACCOUNT_SUSPENDED') {
+    return {
+      status: 403,
+      code: 'gemini_account_suspended',
+      reason: reason || 'ACCOUNT_SUSPENDED',
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (
+    code === 'gemini_account_ineligible' ||
+    reason === 'TOS_VIOLATION' ||
+    reason === 'ACCOUNT_INELIGIBLE' ||
+    reason === 'SUBSCRIPTION_REQUIRED' ||
+    reason === 'INSUFFICIENT_TIER' ||
+    TOS_DISABLED_TEXT_RE.test(hay)
+  ) {
+    return {
+      status: 403,
+      code: 'gemini_account_ineligible',
+      reason: reason || (TOS_DISABLED_TEXT_RE.test(hay) ? 'TOS_VIOLATION' : 'ACCOUNT_INELIGIBLE'),
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (code === 'gemini_account_verification_required' || reason === 'VALIDATION_REQUIRED') {
+    return {
+      status: 403,
+      code: 'gemini_account_verification_required',
+      reason: reason || 'VALIDATION_REQUIRED',
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (
+    code === 'gemini_client_unsupported' ||
+    reason === 'UNSUPPORTED_CLIENT' ||
+    reason === 'CLIENT_NOT_ALLOWED' ||
+    reason === 'APP_VERSION_OUTDATED'
+  ) {
+    return {
+      status: 403,
+      code: 'gemini_client_unsupported',
+      reason: reason || 'UNSUPPORTED_CLIENT',
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (
+    code === 'gemini_location_unsupported' ||
+    reason === 'UNSUPPORTED_REGION' ||
+    reason === 'LOCATION_NOT_SUPPORTED' ||
+    reason === 'USER_LOCATION_UNSUPPORTED'
+  ) {
+    return {
+      status: 403,
+      code: 'gemini_location_unsupported',
+      reason: reason || 'UNSUPPORTED_REGION',
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (ACCOUNT_SUSPENDED_TEXT_RE.test(hay)) {
+    return {
+      status: 403,
+      code: 'gemini_account_suspended',
+      reason: reason || 'ACCOUNT_SUSPENDED',
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (PROXY_EDGE_403_RE.test(hay)) {
+    return {
+      status: 502,
+      code: 'gemini_proxy_error',
+      reason: reason || 'PROXY_FORBIDDEN',
+      proxyEdgeForbidden: true,
+    }
+  }
+  return {
+    status: 403,
+    code: 'gemini_location_unsupported',
+    reason: reason || info.grpcStatus || 'PERMISSION_DENIED',
+    proxyEdgeForbidden: false,
+  }
+}
+
+function mapEffective403(obj, message, makeErr, extracted = null) {
+  const cls = classifyUpstream403(obj, message, extracted)
+  const err = makeErr(
+    cls.status,
+    cls.code,
+    cls.proxyEdgeForbidden ? message || 'Upstream proxy or edge rejected request (HTTP 403)' : message,
+  )
+  if (cls.proxyEdgeForbidden) {
+    err.upstreamStatus = 403
+    err.proxyEdgeForbidden = true
+  }
+  if (cls.reason) err.upstreamReason = cls.reason
+  return err
 }
 
 /**
@@ -333,17 +681,22 @@ export function buildDirectEnvelope({ model, requestId, bodyObj, gatewayPolicy =
  */
 export function mapCragWorkerError(httpStatus, payload) {
   const obj = payload && typeof payload === 'object' ? payload : {}
-  const code = typeof obj.code === 'string' ? obj.code : null
-  const upstream =
-    Number.isInteger(obj.upstream_status) && obj.upstream_status >= 400 && obj.upstream_status <= 599
-      ? obj.upstream_status
-      : null
-  const message = typeof obj.error === 'string' && obj.error ? obj.error : undefined
+  const extracted = extractCragErrorFields(obj)
+  const code = extracted.code
+  const message = extracted.message
+  let upstream = extracted.upstreamStatus
+  if (upstream == null && (httpStatus === 502 || httpStatus == null) && message) {
+    const m = EMBEDDED_UPSTREAM_5XX_RE.exec(message)
+    if (m) upstream = Number(m[1])
+  }
   const makeErr = (status, errCode, errMsg) => {
     const err = new Error(errMsg || errCode)
     err.status = status
     err.code = errCode
     err.upstreamStatus = upstream ?? (Number.isInteger(httpStatus) ? httpStatus : status)
+    if (code) err.workerCode = code
+    if (extracted.upstreamReason) err.upstreamReason = extracted.upstreamReason
+    if (code === 'bridge_disconnected' && upstream == null) err.bridgeDisconnected = true
     return err
   }
   if (code && LICENSE_ERROR_CODES.has(code)) {
@@ -354,7 +707,17 @@ export function mapCragWorkerError(httpStatus, payload) {
   }
   const effectiveStatus = upstream ?? httpStatus
   if (code === 'unsupported_turn') return makeErr(400, 'gemini_unsupported_turn', message)
-  if (code === 'invalid_envelope' || code === 'invalid_json') return makeErr(400, 'gemini_invalid_request', message)
+  if (
+    code === 'invalid_envelope' ||
+    code === 'invalid_json' ||
+    code === 'invalid_wire_protocol' ||
+    code === 'invalid_conversation'
+  ) {
+    return makeErr(400, 'gemini_invalid_request', message)
+  }
+  if (code === 'empty_upstream_stream' || code === 'acp_executor_error' || code === 'acp_model_unspecified') {
+    return makeErr(502, 'gemini_inference_invalid_output', message)
+  }
   if (
     code === 'queue_full' ||
     code === 'native_unavailable' ||
@@ -364,31 +727,121 @@ export function mapCragWorkerError(httpStatus, payload) {
   ) {
     return makeErr(503, code === 'queue_full' ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable', message)
   }
-  if (code === 'first_byte_timeout' || code === 'turn_timeout' || code === 'idle_timeout' || code === 'queue_timeout') {
+  if (
+    code === 'first_byte_timeout' ||
+    code === 'turn_timeout' ||
+    code === 'idle_timeout' ||
+    code === 'queue_timeout' ||
+    effectiveStatus === 504 ||
+    effectiveStatus === 408
+  ) {
     return makeErr(504, 'gemini_inference_timeout', message)
   }
-  if (code === 'cancelled') return makeErr(499, 'gemini_inference_cancelled', message)
+  if (code === 'cancelled' || extracted.detailReasons.includes('cancelled')) {
+    return makeErr(499, 'gemini_inference_cancelled', message)
+  }
   if (effectiveStatus === 429) {
-    const contentRejected = obj.content_rejected === true || code === 'gemini_content_rejected'
+    const contentRejected = extracted.contentRejected
     const err = makeErr(429, contentRejected ? 'gemini_content_rejected' : 'gemini_quota_exhausted', message)
-    if (Number.isInteger(obj.retry_after_ms) && obj.retry_after_ms >= 1 && obj.retry_after_ms <= 3_600_000) {
-      err.retryAfterMs = obj.retry_after_ms
-      err.retryAfter = Math.ceil(obj.retry_after_ms / 1000)
+    if (extracted.retryAfterMs != null) {
+      err.retryAfterMs = extracted.retryAfterMs
+      err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
     }
-    if (typeof obj.upstream_reason === 'string' && obj.upstream_reason) {
-      err.upstreamReason = obj.upstream_reason
+    if (extracted.upstreamReason) {
+      err.upstreamReason = extracted.upstreamReason
     }
     if (contentRejected) err.contentRejected = true
     return err
   }
-  if (effectiveStatus === 401) return makeErr(401, 'gemini_oauth_required', message)
-  if (effectiveStatus === 403) return makeErr(403, 'gemini_location_unsupported', message)
-  if (effectiveStatus === 404) return makeErr(404, 'gemini_model_unavailable', message)
-  return makeErr(
-    effectiveStatus >= 400 && effectiveStatus <= 599 ? effectiveStatus : 502,
-    'gemini_inference_failed',
-    message,
+  if (
+    (code && SESSION_CONFLICT_WORKER_CODES.has(code)) ||
+    (effectiveStatus === 409 && (!code || code === 'ABORTED' || code === 'ALREADY_EXISTS' || code === 'conflict_error'))
+  ) {
+    return makeErr(409, 'gemini_session_conflict', message)
+  }
+  if (effectiveStatus === 409) {
+    return makeErr(409, 'gemini_inference_failed', message || `Upstream HTTP 409 (${code})`)
+  }
+  if (effectiveStatus === 401 || code === 'gemini_oauth_required') return makeErr(401, 'gemini_oauth_required', message)
+  if (effectiveStatus === 403 || code === 'gemini_auth_failed' || code === 'gemini_account_suspended') {
+    return mapEffective403(obj, message, makeErr, extracted)
+  }
+  if (effectiveStatus === 404 || code === 'model_not_found' || code === 'gemini_model_unavailable') {
+    return makeErr(404, 'gemini_model_unavailable', message)
+  }
+  if (code === 'upstream_overloaded' || code === 'overloaded' || effectiveStatus === 529) {
+    const err = makeErr(529, 'gemini_upstream_unavailable', message || 'Upstream overloaded. Please retry shortly.')
+    if (extracted.retryAfterMs != null) {
+      err.retryAfterMs = extracted.retryAfterMs
+      err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
+    }
+    return err
+  }
+  if (code === 'upstream_unavailable' || effectiveStatus === 503) {
+    const err = makeErr(
+      503,
+      'gemini_upstream_unavailable',
+      message || 'Gemini upstream service temporarily unavailable',
+    )
+    if (extracted.retryAfterMs != null) {
+      err.retryAfterMs = extracted.retryAfterMs
+      err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
+    }
+    return err
+  }
+  const finalStatus = effectiveStatus >= 400 && effectiveStatus <= 599 ? effectiveStatus : 502
+  return makeErr(finalStatus, 'gemini_inference_failed', message || `Upstream HTTP ${finalStatus}`)
+}
+
+export function targetSupportsWireProtocol(target, wireProtocol) {
+  if (!target || typeof wireProtocol !== 'string' || !wireProtocol) return false
+  const protoCaps = target.protocolCapabilities
+  if (Array.isArray(protoCaps?.internal_wire_protocols)) {
+    return protoCaps.internal_wire_protocols.includes(wireProtocol)
+  }
+  const caps = Array.isArray(target.capabilities) ? target.capabilities : []
+  if (wireProtocol === 'anthropic') return caps.includes('internal_anthropic_wire_v1')
+  if (wireProtocol === 'gemini') return caps.includes('internal_gemini_wire_v1')
+  if (wireProtocol === 'openai-responses') return caps.includes('internal_openai_responses_wire_v1')
+  if (wireProtocol === 'openai-chat') return caps.includes('internal_openai_chat_wire_v1')
+  if (wireProtocol === 'raw') return true
+  return false
+}
+
+export function targetSupportsProviderResult(target) {
+  if (!target) return false
+  if (target.protocolCapabilities?.provider_result_v2 === true) return true
+  return Array.isArray(target.capabilities) && target.capabilities.includes('provider_result_v2')
+}
+
+export function targetSupportsCleanAcpText(target) {
+  if (!target || typeof target !== 'object') return false
+  const protoCaps = target.protocolCapabilities
+  if (Array.isArray(protoCaps?.internal_wire_protocols) && protoCaps.internal_wire_protocols.length > 0) {
+    return true
+  }
+  const caps = Array.isArray(target.capabilities) ? target.capabilities : []
+  return (
+    caps.includes('internal_wire_protocol_v1') ||
+    caps.includes('internal_anthropic_wire_v1') ||
+    caps.includes('internal_gemini_wire_v1') ||
+    caps.includes('internal_openai_responses_wire_v1') ||
+    caps.includes('internal_openai_chat_wire_v1')
   )
+}
+
+function normalizeTargetCapabilities(rawCaps, rawProtoCaps) {
+  const capabilities = Array.isArray(rawCaps) ? rawCaps.filter((c) => typeof c === 'string' && c.trim()) : []
+  const pc = rawProtoCaps && typeof rawProtoCaps === 'object' && !Array.isArray(rawProtoCaps) ? rawProtoCaps : {}
+  const internalWireProtocols = Array.isArray(pc.internal_wire_protocols)
+    ? pc.internal_wire_protocols.filter((p) => typeof p === 'string' && VALID_WIRE_PROTOCOLS.has(p))
+    : []
+  const protocolCapabilities = {
+    ...(internalWireProtocols.length ? { internal_wire_protocols: internalWireProtocols } : {}),
+    ...(pc.provider_result_v2 === true ? { provider_result_v2: true } : {}),
+    ...(pc.per_session_mcp === true ? { per_session_mcp: true } : {}),
+  }
+  return { capabilities, protocolCapabilities }
 }
 
 function validTarget(raw) {
@@ -404,6 +857,10 @@ function validTarget(raw) {
         : '/internal/v1/cancel'
   const ttlMs =
     Number.isInteger(raw.ttl_ms) && raw.ttl_ms >= 1000 && raw.ttl_ms <= 120_000 ? raw.ttl_ms : DEFAULT_TARGET_TTL_MS
+  const { capabilities, protocolCapabilities } = normalizeTargetCapabilities(
+    raw.capabilities,
+    raw.protocol_capabilities,
+  )
   return {
     socketPath: raw.socket_path,
     token: raw.token,
@@ -411,6 +868,8 @@ function validTarget(raw) {
     cancelPath,
     accountId: typeof raw.account_id === 'string' ? raw.account_id : null,
     epoch: typeof raw.epoch === 'string' ? raw.epoch : '',
+    capabilities,
+    protocolCapabilities,
     ttlMs,
   }
 }
@@ -454,11 +913,18 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     }
   }
 
-  const resolveTarget = async ({ id, proxyId, proxyUrl, proxySha256, model }) => {
+  const resolveTarget = async ({ id, proxyId, proxyUrl, proxySha256, egressOptions = null, model }) => {
     const ts = now()
     if (ts < unsupportedUntil) return null
+    const egressKey = egressOptions && typeof egressOptions === 'object' ? JSON.stringify(egressOptions) : ''
     const cached = targets.get(id)
-    if (cached && cached.expiresAt > ts && cached.proxyId === proxyId && cached.proxySha256 === (proxySha256 || '')) {
+    if (
+      cached &&
+      cached.expiresAt > ts &&
+      cached.proxyId === proxyId &&
+      cached.proxySha256 === (proxySha256 || '') &&
+      (cached.egressKey || '') === egressKey
+    ) {
       return cached.target
     }
     let response
@@ -468,6 +934,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
         proxy_id: proxyId,
         proxy_url: proxyUrl,
         ...(proxySha256 ? { proxy_sha256: proxySha256 } : {}),
+        ...(egressOptions ? { egress_options: egressOptions } : {}),
         model,
       })
     } catch (err) {
@@ -487,6 +954,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       target,
       proxyId,
       proxySha256: proxySha256 || '',
+      egressKey,
       expiresAt: now() + target.ttlMs,
     })
     return target
@@ -494,9 +962,30 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
 
   const openDirectStream = (
     target,
-    { model, requestId, bodyObj, gatewayPolicy = null, signal, timeoutMs = 300_000 },
+    {
+      model,
+      requestId,
+      bodyObj,
+      gatewayPolicy = null,
+      restartResume = false,
+      wireProtocol = null,
+      providerResult = false,
+      sessionReset = false,
+      conversationId = null,
+      passthroughHeaders = null,
+      signal,
+      timeoutMs = 300_000,
+    },
   ) => {
-    const envelope = buildDirectEnvelope({ model, requestId, bodyObj, gatewayPolicy })
+    const envelope = buildDirectEnvelope({
+      model,
+      requestId,
+      bodyObj,
+      gatewayPolicy,
+      restartResume,
+      wireProtocol,
+      conversationId,
+    })
     if (!envelope) {
       const err = new Error('The selected Gemini environment does not support the requested turn.')
       err.status = 400
@@ -509,6 +998,32 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       err.status = 413
       err.code = 'gemini_inference_output_limit'
       return Promise.resolve({ ok: false, fallback: false, error: err })
+    }
+    const headers = {
+      Host: 'localhost',
+      'X-Kin-Internal-Token': target.token,
+      'Content-Type': 'application/json',
+      'Content-Length': bodyBuf.length,
+      Connection: 'close',
+    }
+    if (wireProtocol && VALID_WIRE_PROTOCOLS.has(wireProtocol)) {
+      headers['X-Craggemini-Wire-Protocol'] = wireProtocol
+    }
+    if (providerResult === true) {
+      headers['X-Craggemini-Provider-Result'] = '1'
+    }
+    if (sessionReset === true) {
+      headers['X-Craggemini-Session-Reset'] = '1'
+    }
+    if (passthroughHeaders && typeof passthroughHeaders === 'object') {
+      for (const name of PASSTHROUGH_CODEX_HEADERS) {
+        const rawVal = passthroughHeaders[name]
+        if (typeof rawVal !== 'string') continue
+        const cleanVal = rawVal.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim()
+        if (cleanVal && cleanVal.length <= MAX_PASSTHROUGH_HEADER_LEN) {
+          headers[name] = cleanVal
+        }
+      }
     }
     return new Promise((resolve) => {
       let settled = false
@@ -525,13 +1040,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
           method: 'POST',
           path: target.messagePath,
           agent: false,
-          headers: {
-            Host: 'localhost',
-            'X-Kin-Internal-Token': target.token,
-            'Content-Type': 'application/json',
-            'Content-Length': bodyBuf.length,
-            Connection: 'close',
-          },
+          headers,
         },
         async (res) => {
           const contentType = String(res.headers['content-type'] || '')
