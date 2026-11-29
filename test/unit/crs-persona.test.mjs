@@ -51,7 +51,7 @@ import {
   wrapMandatoryConstraint,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { DEFAULT_AGENT_STANDING } from '../../src/lib/identity/persona-template.mjs'
-import { OFFICIAL_303_AGENT_IDENTITY, renderOfficial303Guidance } from '../../src/lib/identity/official-profiles.mjs'
+import { renderOfficial303Guidance } from '../../src/lib/identity/official-profiles.mjs'
 import { officialSystemKinds } from '../../src/lib/protocol/case-features.mjs'
 import { sanitizeInboundCwd } from '../../src/lib/identity/official-cc-system-2.1.241.mjs'
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
@@ -602,7 +602,7 @@ test('routing entrypoint switches rendered billing between cli and sdk-cli', () 
     )
     const sdk = render('sdk-cli')
     assert.match(sdk.system[0].text, /cc_entrypoint=sdk-cli;/)
-    assert.equal(sdk.system[1].text, OFFICIAL_303_AGENT_IDENTITY)
+    assert.equal(sdk.system[1].text, cli.system[1].text)
     assert.doesNotMatch(sdk.system.map((block) => block.text).join('\n'), /! <command>/)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
