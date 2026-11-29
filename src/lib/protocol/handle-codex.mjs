@@ -1304,6 +1304,7 @@ export async function handleCodexProtocol({
       let streamedUsage = null
       let streamedImageUsage = null
       let conversionError = null
+      // Each slot and account have a stable cache key for this scoped conversation.
       const outboundSessionId =
         sessionMode === 'passthrough'
           ? inboundSession.session_id ||

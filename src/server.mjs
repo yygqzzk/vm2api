@@ -1,3 +1,4 @@
+import { createGeminiInferenceEvidence } from './lib/gemini/inference-evidence.mjs'
 /**
  * vm2api — Node control plane.
  * Inference data plane: one long-lived Go slot worker per VM
@@ -94,7 +95,7 @@ import { invalidateLiveCredentialCache } from './lib/admin/panel-live-credential
 import { normalizeHealthProbeConfig, createHealthProbeMonitor, HEALTH_REAL_HEADER } from './lib/admin/health-probe.mjs'
 import { normalizeNotifyConfig, createNotifyMonitor, dispatchNotify } from './lib/admin/notify.mjs'
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
-import { runVmTestChat } from './lib/admin/vm-test-chat.mjs'
+import { resolveSelfLoopbackBaseUrl, runVmTestChat } from './lib/admin/vm-test-chat.mjs'
 import { VmTestScheduleRunner } from './lib/admin/vm-test-schedule.mjs'
 import { TestReports } from './lib/fork/test-reports/store.mjs'
 import {
@@ -219,6 +220,8 @@ import { createKeySelfHandler, KEY_SELF_PATHS } from './lib/protocol/key-self.mj
 import { createPanelHandler, syncInstalledKernels } from './lib/admin/panel-routes.mjs'
 import { IntegrationTokenStore } from './lib/admin/integration-tokens.mjs'
 import { createIntegrationHandler } from './lib/admin/integration-routes.mjs'
+import { AfoBackendModeStore } from './lib/afo/backend-mode.mjs'
+import { SupplierTagStore } from './lib/afo/supplier-tags.mjs'
 import {
   createCragShopHandler,
   createGeminiCragShopHandler,
@@ -763,7 +766,7 @@ healthMonitor = createHealthProbeMonitor({
       max_tokens: real.max_tokens,
       timeoutMs: real.timeout_ms,
       personaMode: 'overwrite',
-      baseUrl: `http://127.0.0.1:${cfg.port}`,
+      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
       unofficial: false,
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
@@ -820,7 +823,7 @@ const vmTestSchedule = new VmTestScheduleRunner({
       projectRoot: cfg.paths.project,
       vmId,
       ...params,
-      baseUrl: `http://127.0.0.1:${cfg.port}`,
+      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
       accountQuota,
     }),
@@ -1767,6 +1770,12 @@ const geminiScheduler = createGeminiScheduler({
   groupsRepo: { rateMultiplier: (id) => groupsRepo.rateMultiplier(id) },
   geminiOwnersRepo: geminiOwnersProxy,
   slotPrefs: geminiSlotPrefs,
+  inferenceEvidence: createGeminiInferenceEvidence({
+    settingsRepo: {
+      get: (key, fallback) => new SettingsRepo().get(key, fallback),
+      set: (key, value) => new SettingsRepo().set(key, value),
+    },
+  }),
   cragSubscription: geminiCragSubscription,
   getRoutingConfig: () => routingConfig,
   getAttemptsRepo: () => attemptsRepo,
@@ -1819,6 +1828,8 @@ poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)
 apiScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 const integrationTokenStore = new IntegrationTokenStore()
+const afoBackendModeStore = new AfoBackendModeStore()
+const supplierTagStore = new SupplierTagStore()
 const handlePanel = createPanelHandler({
   getDb,
   getSchedulerRuntime: () => schedulerRuntime,
@@ -1826,6 +1837,8 @@ const handlePanel = createPanelHandler({
     return schedulerRuntime
   },
   integrationTokenStore,
+  afoBackendModeStore,
+  supplierTagStore,
   cragSubscription,
   geminiCragSubscription,
   geminiOwnersRepo: geminiOwnersProxy,
@@ -1914,6 +1927,7 @@ const handlePanel = createPanelHandler({
 })
 const handleIntegration = createIntegrationHandler({
   tokenStore: integrationTokenStore,
+  backendModeStore: afoBackendModeStore,
   handlePanel,
   json,
   readBody,
