@@ -540,10 +540,357 @@ def test_unsupported_client_fallback_and_distinct_classification():
     assert diag.code == "gemini_location_unsupported"
 
 
+def test_refresh_token_import_exchanges_and_creates_standard_profile():
+    # 0. Without configured runtime OAuth clients, refresh fails closed without network I/O.
+    with (
+        patch.dict(os.environ, {}, clear=True),
+        patch.object(account_mod, "post_form_json", side_effect=AssertionError("must not call network")),
+    ):
+        unconfigured = account_mod.refresh_oauth_token(PROXY, "1//06UnconfiguredRefreshToken")
+    assert unconfigured == {"state": "error", "error": "oauth_client_not_configured"}
+
+    # 1. refresh_oauth_token uses configured consumer client first, then falls back to cloud client on client mismatch.
+    fixture_oauth_env = {
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "fixture-consumer-client-id",
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": "fixture-consumer-client-secret",
+        "KIN_GEMINI_OAUTH_CLOUD_CLIENT_ID": "fixture-cloud-client-id",
+        "KIN_GEMINI_OAUTH_CLOUD_CLIENT_SECRET": "fixture-cloud-client-secret",
+    }
+    seen_forms = []
+
+    def fake_post_form_cloud_fallback(proxy_url, url, form_fields, *, timeout=10):
+        assert proxy_url == PROXY
+        assert url == account_mod.GOOGLE_OAUTH_TOKEN_URL
+        seen_forms.append(dict(form_fields))
+        if len(seen_forms) == 1:
+            return 401, {"error": "unauthorized_client"}
+        return 200, {
+            "access_token": "ya29.exchanged-cloud",
+            "expires_in": 3600,
+            "token_type": "Bearer",
+        }
+
+    with (
+        patch.dict(os.environ, fixture_oauth_env, clear=True),
+        patch.object(account_mod, "post_form_json", side_effect=fake_post_form_cloud_fallback),
+    ):
+        res = account_mod.refresh_oauth_token(PROXY, "1//06FixtureCloudRefreshToken")
+    assert len(seen_forms) == 2
+    assert seen_forms[0]["client_id"] == "fixture-consumer-client-id"
+    assert seen_forms[0]["client_secret"] == "fixture-consumer-client-secret"
+    assert seen_forms[1]["client_id"] == "fixture-cloud-client-id"
+    assert seen_forms[1]["client_secret"] == "fixture-cloud-client-secret"
+    assert res["state"] == "ok"
+    assert res["token_doc"]["auth_method"] == "gcp"
+    assert res["token_doc"]["token"]["access_token"] == "ya29.exchanged-cloud"
+    assert res["token_doc"]["token"]["refresh_token"] == "1//06FixtureCloudRefreshToken"
+
+    # 2. probe_oauth_refresh_import must NOT silently degrade to access-only import when RT refresh fails.
+    def fake_post_mismatch(proxy_url, url, form_fields, *, timeout=10):
+        return 401, {"error": "unauthorized_client", "error_description": "Unauthorized client"}
+
+    with (
+        patch.dict(os.environ, fixture_oauth_env, clear=True),
+        patch.object(account_mod, "post_form_json", side_effect=fake_post_mismatch),
+    ):
+        fb = account_mod.probe_oauth_refresh_import(
+            PROXY,
+            {
+                "refresh_token": "1//06ThirdPartyClientRt",
+                "access_token": "ya29.valid-short-lived",
+                "expiry": int(time.time()) + 1800,
+            },
+        )
+    assert "fallback_access_only" not in fb
+    assert fb["account"]["state"] == "reauth_required"
+    assert fb["error"] == "unauthorized_client"
+    assert fb["account"]["error_code"] == "unauthorized_client"
+
+    # 2b. Host read_account forwards allowlisted OAuth client env vars via stdin payload (never child environ).
+    seen_subproc = {}
+
+    def fake_run(cmd, *, input=None, check=False, timeout=None, capture_output=False, env=None):
+        seen_subproc["payload"] = json.loads(input.decode("utf-8"))
+        seen_subproc["env"] = dict(env or {})
+        return SimpleNamespace(stdout=b'{"account":{"state":"ok"}}')
+
+    with (
+        patch.dict(os.environ, fixture_oauth_env, clear=True),
+        patch.object(host_mod.subprocess, "run", side_effect=fake_run),
+    ):
+        host_mod.read_account(1000, PROXY, "oauth_refresh_import", oauth_token={"refresh_token": "1//06Test"})
+    assert seen_subproc["payload"]["oauth_clients"] == fixture_oauth_env
+    assert "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET" not in seen_subproc["env"]
+
+    # 3. Host create with bare refresh_token exchanges token, writes standard agy profile, and omits oauth_imported.
+    class FixtureHost(host_mod.Host):
+        def payload_config(self):
+            return self.payload, True, self.public_key, None, "0.4.13"
+
+        def payload_identity(self, source, public_key, digest):
+            return digest
+
+        def verify_payload(self, source, public_key, install=False):
+            return "0.4.13"
+
+        def recover_network(self, env_dir, slot):
+            pass
+
+        def oauth_runtime_issue(self):
+            return None
+
+    with tempfile.TemporaryDirectory(prefix="gemini-rt-import-") as temporary:
+        directory = Path(temporary)
+        args = SimpleNamespace(
+            state=directory,
+            uid_base=1000,
+            payload=directory / "payload",
+            payload_source=None,
+            public_key=None,
+            default_public_key=None,
+            default_release_verifier=None,
+            release_verifier=None,
+            egress=None,
+        )
+        token_doc = {
+            "token": {
+                "access_token": "ya29.fresh-from-rt",
+                "token_type": "Bearer",
+                "refresh_token": "1//06BareImportedRt_abc123",
+                "expiry": "2035-01-01T00:00:00Z",
+            },
+            "auth_method": "consumer",
+        }
+
+        def fake_read_account(uid, proxy_url, method, **kwargs):
+            assert method == "oauth_refresh_import"
+            assert kwargs["oauth_token"]["refresh_token"] == "1//06BareImportedRt_abc123"
+            return {
+                "account": {
+                    "state": "ok",
+                    "email": "imported@example.test",
+                    "project_id": "proj-rt-1",
+                    "plan": "Google AI Pro",
+                    "models": ["gemini-3-pro"],
+                    "checked_at": "2026-11-26T00:00:00+00:00",
+                },
+                "token_doc": token_doc,
+            }
+
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "read_account", side_effect=fake_read_account),
+            patch.object(host_mod.os, "chown"),
+        ):
+            host = FixtureHost(args)
+            view = host._request(
+                "create",
+                {
+                    "name": "imported@example.test",
+                    "proxy_id": "px-1",
+                    "proxy_url": PROXY,
+                    "auth_method": "oauth",
+                    "oauth_account": {"refresh_token": "1//06BareImportedRt_abc123"},
+                },
+            )
+            env_id = view["id"]
+            env = host.environments[env_id]
+            assert env["auth_state"] == "authorized"
+            assert "oauth_imported" not in env
+            assert "oauth_imported" not in view
+            assert isinstance(env.get("profile"), str) and len(env["profile"]) == 32
+            assert view["account"]["email"] == "imported@example.test"
+            assert "1//06BareImportedRt_abc123" not in json.dumps(view)
+            assert "ya29.fresh-from-rt" not in json.dumps(view)
+
+            profile_cli = directory / env_id / env["profile"] / "home" / ".gemini" / "antigravity-cli"
+            saved_token = json.loads((profile_cli / host_mod.TOKEN_NAME).read_text(encoding="utf-8"))
+            assert saved_token == token_doc
+            assert (profile_cli / "cache" / "default_project_id.txt").read_text(encoding="utf-8").strip() == "proj-rt-1"
+
+            # Rejected refresh token raises 400 gemini_oauth_import_rejected
+            with patch.object(
+                host_mod,
+                "read_account",
+                return_value={"account": {"state": "reauth_required", "checked_at": "2026-11-26T00:00:00+00:00"}},
+            ):
+                try:
+                    host._request(
+                        "create",
+                        {
+                            "name": "bad-rt",
+                            "proxy_id": "px-1",
+                            "proxy_url": PROXY,
+                            "auth_method": "oauth",
+                            "oauth_account": {"refresh_token": "1//06RevokedRt_abc123"},
+                        },
+                    )
+                    raise AssertionError("expected Failure")
+                except host_mod.Failure as err:
+                    assert err.status == 400
+                    assert err.code == "gemini_oauth_import_rejected"
+
+            # Missing OAuth client config maps to 503 gemini_oauth_client_not_configured (not misleading 502)
+            with patch.object(
+                host_mod,
+                "read_account",
+                return_value={
+                    "account": {
+                        "state": "error",
+                        "error_code": "oauth_client_not_configured",
+                        "checked_at": "2026-11-26T00:00:00+00:00",
+                    },
+                    "error": "oauth_client_not_configured",
+                },
+            ):
+                try:
+                    host._request(
+                        "create",
+                        {
+                            "name": "missing-oauth-cfg",
+                            "proxy_id": "px-1",
+                            "proxy_url": PROXY,
+                            "auth_method": "oauth",
+                            "oauth_account": {"refresh_token": "1//06MissingCfgRt_abc123"},
+                        },
+                    )
+                    raise AssertionError("expected Failure")
+                except host_mod.Failure as err:
+                    assert err.status == 503
+                    assert err.code == "gemini_oauth_client_not_configured"
+
+
+def _build_synthetic_elf64(rodata_bytes, text_bytes, *, text_va=0x401000, ro_va=0x402000):
+    import struct
+
+    shstr = b"\x00.text\x00.rodata\x00.shstrtab\x00"
+    hdr_size = 64
+    text_off = hdr_size
+    ro_off = text_off + len(text_bytes)
+    shstr_off = ro_off + len(rodata_bytes)
+    shoff = shstr_off + len(shstr)
+
+    e_ident = b"\x7fELF" + bytes([2, 1, 1]) + b"\x00" * 9
+    elf_hdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        2,  # ET_EXEC
+        62,  # EM_X86_64
+        1,  # EV_CURRENT
+        text_va,
+        0,
+        shoff,
+        0,
+        hdr_size,
+        0,
+        0,
+        64,  # e_shentsize
+        4,  # e_shnum
+        3,  # e_shstrndx
+    )
+
+    def shdr(name_off, sh_type, flags, addr, offset, size):
+        return struct.pack("<IIQQQQIIQQ", name_off, sh_type, flags, addr, offset, size, 0, 0, 1, 0)
+
+    sh_null = shdr(0, 0, 0, 0, 0, 0)
+    sh_text = shdr(1, 1, 6, text_va, text_off, len(text_bytes))
+    sh_ro = shdr(7, 1, 2, ro_va, ro_off, len(rodata_bytes))
+    sh_str = shdr(15, 3, 0, 0, shstr_off, len(shstr))
+    return elf_hdr + text_bytes + rodata_bytes + shstr + sh_null + sh_text + sh_ro + sh_str
+
+
+def test_default_oauth_elf64_extraction_env_override_and_transport_redaction():
+    import struct
+
+    host_mod = load_module("gemini_host_oauth_defaults", "scripts/gemini-host.py")
+    account_mod = load_module("gemini_account_oauth_defaults", "scripts/gemini_host_account.py")
+
+    consumer_id = host_mod._AGY_DEFAULT_OAUTH_CLIENT_IDS["consumer"].encode("ascii")
+    cloud_id = host_mod._AGY_DEFAULT_OAUTH_CLIENT_IDS["cloud"].encode("ascii")
+    # Build synthetic 35-byte secrets at runtime (no real credentials in source) and pack
+    # them contiguously in .rodata with NO NUL terminators, mirroring Go binary layout.
+    syn_consumer_sec = ("GOCSPX-" + "A" * 28).encode("ascii")
+    syn_cloud_sec = ("GOCSPX-" + "B" * 28).encode("ascii")
+    syn_decoy_sec = ("GOCSPX-" + "C" * 28).encode("ascii")
+
+    rodata = b"PREFIX" + consumer_id + syn_consumer_sec + b"ADJACENT_LITERAL" + cloud_id + syn_cloud_sec + b"TAIL" + syn_decoy_sec
+    text_va = 0x401000
+    ro_va = 0x402000
+
+    def lea_rax(pos, target_off):
+        disp = (ro_va + target_off) - (text_va + pos + 7)
+        return b"\x48\x8d\x05" + struct.pack("<i", disp)
+
+    text = bytearray()
+    # Pair consumer ID + consumer secret closely
+    text += lea_rax(len(text), rodata.index(consumer_id))
+    text += lea_rax(len(text), rodata.index(syn_consumer_sec))
+    text += b"\x90" * 512  # separate functions beyond 256-byte pairing window
+    # Pair cloud ID + cloud secret closely
+    text += lea_rax(len(text), rodata.index(cloud_id))
+    text += lea_rax(len(text), rodata.index(syn_cloud_sec))
+    text += b"\x90" * 512
+    # Distant decoy secret alone (must never hijack consumer/cloud)
+    text += lea_rax(len(text), rodata.index(syn_decoy_sec))
+
+    elf_bytes = _build_synthetic_elf64(rodata, bytes(text), text_va=text_va, ro_va=ro_va)
+
+    with tempfile.TemporaryDirectory(prefix="gemini-elf-oauth-") as tmpdir:
+        fake_agy = Path(tmpdir) / "agy"
+        fake_agy.write_bytes(elf_bytes)
+
+        # 1. Empty env derives both consumer & cloud pairs cleanly from installed agy binary.
+        with patch.dict(os.environ, {}, clear=True):
+            resolved = host_mod._resolve_host_oauth_clients(agy_path=fake_agy)
+        assert resolved == {
+            "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": consumer_id.decode("ascii"),
+            "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": syn_consumer_sec.decode("ascii"),
+            "KIN_GEMINI_OAUTH_CLOUD_CLIENT_ID": cloud_id.decode("ascii"),
+            "KIN_GEMINI_OAUTH_CLOUD_CLIENT_SECRET": syn_cloud_sec.decode("ascii"),
+        }, resolved
+
+        # 2. Explicit env client ID override MUST NOT pair with the derived agy secret.
+        with patch.dict(
+            os.environ,
+            {"KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "custom-consumer-id"},
+            clear=True,
+        ):
+            overridden = host_mod._resolve_host_oauth_clients(agy_path=fake_agy)
+        assert overridden["KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID"] == "custom-consumer-id"
+        assert "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET" not in overridden
+        assert overridden["KIN_GEMINI_OAUTH_CLOUD_CLIENT_ID"] == cloud_id.decode("ascii")
+        assert overridden["KIN_GEMINI_OAUTH_CLOUD_CLIENT_SECRET"] == syn_cloud_sec.decode("ascii")
+
+    # 3. probe_oauth_refresh_import preserves error_code='oauth_client_not_configured' when unconfigured.
+    with patch.dict(os.environ, {}, clear=True):
+        unconfigured = account_mod.probe_oauth_refresh_import(
+            PROXY, {"refresh_token": "1//06UnconfiguredRt_xyz"}
+        )
+    assert unconfigured["error"] == "oauth_client_not_configured"
+    assert unconfigured["account"]["error_code"] == "oauth_client_not_configured"
+
+    # 4. post_form_json captures redacted curl transport error without leaking proxy password.
+    secret_proxy = "http://alice:verysecretpw@192.0.2.55:8080"
+    fake_curl_err = SimpleNamespace(
+        returncode=56,
+        stdout=b"",
+        stderr=b"curl: (56) Proxy CONNECT aborted via http://alice:verysecretpw@192.0.2.55:8080",
+    )
+    with patch.object(account_mod.subprocess, "run", return_value=fake_curl_err):
+        st, body = account_mod.post_form_json(
+            secret_proxy, "https://oauth2.googleapis.com/token", {"grant_type": "refresh_token"}
+        )
+    assert st == 0
+    assert "_transport_error" in body
+    assert "verysecretpw" not in body["_transport_error"]
+    assert "[redacted proxy URL]" in body["_transport_error"]
+
+
 if __name__ == "__main__":
     test_account_antigravity_ua_and_auto_onboard()
     test_account_skips_onboard_when_validation_required()
     test_realistic_login_settlement_hostname_and_headless_device_inheritance()
     test_post_oauth_auto_pulls_models_and_refreshes_expired_token()
     test_unsupported_client_fallback_and_distinct_classification()
+    test_refresh_token_import_exchanges_and_creates_standard_profile()
+    test_default_oauth_elf64_extraction_env_override_and_transport_redaction()
     print("OK")

@@ -1,19 +1,18 @@
 /**
- * Codex hop from handle-protocol. Claude convert/pool/CRS never runs here.
+ * Codex hop from handle-protocol backed solely by Rust `kin-scheduler` (M3 / D4).
+ * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
 import crypto from 'node:crypto'
-import path from 'node:path'
 import { gatewayRetryDecision, poolAdmissionRetry } from '../fork/gateway-retry.mjs'
+import path from 'node:path'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
-import { getVm, listVms, persistCodexUsage, summarizeVm, syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
-import { listVmRecordFiles, readJsonCached } from '../vm/vm-file.mjs'
+import { getVm, listVms, persistCodexUsage } from '../vm/vm-registry.mjs'
 import { isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { ownerScopeFromRequest, pinnedVmIdFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
-import { normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { restrictCodexClient } from './codex-restriction.mjs'
 import {
   responsesSseToChatChunk,
@@ -32,7 +31,6 @@ import {
   codexQuotaPark,
   CODEX_DEFAULT_PARK_MS,
 } from './codex-usage.mjs'
-import { needsStaleCodexCreditsRefresh, refreshStaleCodexCreditsForVm } from '../oauth/openai-quota.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import { streamCodexKernel } from '../transport/codex-kernel-client.mjs'
 import { ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtime.mjs'
@@ -51,7 +49,13 @@ import {
   persistCodexCredentialState,
   markCodexGrantDead,
 } from '../vm/codex-slot.mjs'
-import { scopeAccountFromVm } from './jev-intercept.mjs'
+import {
+  clientBlockErrorOf,
+  isTrustedGateDecision,
+  projectCandidateAccounts,
+  resolveRiskRepos,
+  runUnifiedPreDispatch,
+} from './unified-pre-dispatch.mjs'
 import {
   CODEX_APP_VERSION,
   CODEX_CATALOG_ORIGINATOR,
@@ -62,22 +66,7 @@ import {
   makeProxyFetch,
   refreshCodexAccessToken,
 } from './codex-models.mjs'
-import {
-  codexAccountCandidate,
-  orderCodexSessionSlots,
-  codexSlotAllowsModel,
-  isCodexFailoverError,
-} from '../pool/codex-slot-pool.mjs'
-import { schedulingBlocker } from '../pool/openai-account-selector.mjs'
-import {
-  holdOpenAIAccount,
-  openAIAccountHold,
-  reportOpenAIAttempt,
-  tryAcquireOpenAISlot,
-  waitForOpenAICapacity,
-  wakeOpenAIWaiter,
-} from '../pool/openai-account-runtime.mjs'
-import { CLIENT_POOL_BUSY_MESSAGE, CLIENT_POOL_UNAVAILABLE_MESSAGE, ErrorCode } from '../core/errors.mjs'
+import { codexSlotAllowsModel, isCodexFailoverError } from '../pool/codex-slot-pool.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
 import { isImageToolModelEnabled, resolveGptFastAlias } from './gpt-model-policy.mjs'
@@ -88,10 +77,22 @@ import {
   extractFirstUserIdentity,
   firstUserIdentityText,
   outboundSessionMode,
+  rebuildOutboundSession,
   resolveOutboundSessionId,
+  resolveSchedulerIdentity,
 } from '../identity/identity-rewrite.mjs'
 import { clientIp } from '../pool/sticky-router.mjs'
+import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
 import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '../transport/proto-front-client.mjs'
+import { queueAllowedByHeaders } from './queue-hint.mjs'
+import {
+  SchedulerApiError,
+  SchedulerUnavailableError,
+  VIRTUAL_POOL_IDS,
+  classifyErrorClass,
+  formatNodeKey,
+  formatSchedulerError,
+} from '../scheduler/scheduler-runtime.mjs'
 
 // Official Codex client headers for ChatGPT Responses. Auth is attached by the kernel.
 const CODEX_KERNEL_HEADER_ALLOWLIST = Object.freeze([
@@ -184,12 +185,18 @@ export function codexFailoverBudget(routing = {}) {
   }
 }
 
+function upstreamSentOf(result) {
+  const raw = result?.upstreamSent ?? result?.headers?.['x-kin-upstream-sent']
+  return raw == null ? '' : String(raw).trim().toLowerCase()
+}
+
 /** Same-account retries are only useful for transient failures; auth and quota errors switch seats. */
 export function isRetryableSameCodexAccount(
   result,
   { headersSent = false, conversionError = null, signal = null } = {},
 ) {
   if (!result || result.ok === true || result.committed === true || headersSent || conversionError) return false
+  if (upstreamSentOf(result) === 'unknown') return false
   if (signal?.aborted) return false
   const status = Number(result.status) || 0
   const code = String(result.body?.error?.code || result.error_code || '')
@@ -222,108 +229,6 @@ function applyCodexRebuildBody(body, sessionId, mode) {
   return out
 }
 
-function pickCodexCandidatesWithPool(
-  projectRoot,
-  req,
-  {
-    stickyRouter = null,
-    sessions = null,
-    body = null,
-    excluded = null,
-    routing = {},
-    ownerScope = null,
-    keyScope = null,
-    pinVmId = undefined,
-  } = {},
-) {
-  // The caller resolves the pin when it knows the key owner's role; alone, only the master key pins.
-  const pin = pinVmId === undefined ? pinnedVmIdFromRequest(req) : pinVmId
-  const owner = ownerScope || ownerScopeFromRequest(req)
-  const model = body?.model || null
-  const routingPolicy = normalizeCodexRouting(routing.codex || routing).quota
-  const scope = keyScope || keyScopeFromRequest(req)
-  const poolDenial = vmPoolDenial(scope)
-  if (poolDenial) {
-    return {
-      picked: { error: 'vm_pool_unavailable', message: poolDenial.message, ids: [], candidates: [] },
-      poolVms: [],
-    }
-  }
-  if (scope.group_type === 'anthropic') {
-    return { picked: { error: 'key_group_mismatch', ids: [], candidates: [] }, poolVms: [] }
-  }
-  if (pin) {
-    const vm = getVm(projectRoot, pin)
-    if (!vm || !isCodexVm(vm)) return { picked: { error: 'platform_mismatch', pin, ids: [] }, poolVms: [] }
-    if (!keyAllowsVm(scope, vm)) return { picked: { error: 'key_group_mismatch', pin, ids: [] }, poolVms: [] }
-    if (!codexSlotAllowsModel(vm, model)) return { picked: { error: 'model_not_allowed', pin, ids: [] }, poolVms: [] }
-    const ordered = orderCodexSessionSlots([vm], {
-      pin,
-      excluded,
-      quotaPolicy: routingPolicy,
-    })
-    return { picked: { ...ordered, pin, sticky: false, sessionKey: null, stickyKeys: [] }, poolVms: [] }
-  }
-  // Quota sync only needs the raw records; the summarized list is built once, after it.
-  const vmDir = path.join(projectRoot, 'vms')
-  for (const file of listVmRecordFiles(vmDir)) {
-    let vm
-    try {
-      vm = readJsonCached(path.join(vmDir, file))
-    } catch {
-      continue
-    }
-    if (!vm?.id || !isCodexVm(vm)) continue
-    syncCodexQuotaSchedule(projectRoot, vm, { policy: routingPolicy })
-  }
-  const stickyKeys = stickyRouter?.collectPoolKeys?.(req, body || {}, { platform: 'openai' }) || []
-  const sessionKey = stickyRouter?.extractPoolKey?.(req, body || {}, { platform: 'openai' }) || stickyKeys[0] || null
-  const bound = sessionKey ? stickyRouter?.resolve?.(sessionKey) : null
-  const vms = listVms(projectRoot, { codex: { quota: routingPolicy } }).filter(
-    (vm) => vmMatchesOwnerScope(vm, owner) && keyAllowsVm(scope, vm),
-  )
-  const continuesResponse = !!body?.previous_response_id && !!bound?.vmId
-  if (scope.vm_pool_id && vms.length === 0 && !continuesResponse) {
-    return {
-      picked: { error: 'vm_pool_unavailable', message: '账号池没有可调度的 GPT 槽位', ids: [], candidates: [] },
-      poolVms: [],
-    }
-  }
-  const ordered = orderCodexSessionSlots(continuesResponse ? vms.filter((vm) => vm.id === bound.vmId) : vms, {
-    boundVmId: bound?.vmId || null,
-    sessionKey,
-    sessionLimit: sessions,
-    model,
-    excluded,
-    quotaPolicy: routingPolicy,
-  })
-  // A resting home migrates the conversation like a gone one: the next slot rebinds it.
-  const boundLeft = ordered.boundState === 'gone' || ordered.boundState === 'resting'
-  if (bound?.vmId && sessionKey && boundLeft) {
-    for (const key of stickyKeys.length ? stickyKeys : [sessionKey]) stickyRouter?.unbind?.(key)
-    try {
-      sessions?.drop?.(bound.vmId, sessionKey)
-    } catch {}
-  }
-  if (continuesResponse && (boundLeft || ordered.error === 'candidates_exhausted')) {
-    return {
-      picked: { error: 'response_not_portable', ids: [], sessionKey, stickyKeys, boundVmId: bound.vmId },
-      poolVms: vms,
-    }
-  }
-  return { picked: { ...ordered, sessionKey, stickyKeys }, poolVms: vms }
-}
-
-/**
- * Current OpenAI candidates, re-read on every admission. A busy home keeps
- * its pin; only a home that left the pool for good releases the session.
- * A request that continues a stored response (`previous_response_id`) can
- * only run where that response lives.
- */
-export function pickCodexCandidates(projectRoot, req, opts = {}) {
-  return pickCodexCandidatesWithPool(projectRoot, req, opts).picked
-}
-
 function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null) {
   const headers = result?.headers || {}
   const extra = extraFromCodexHeaders(headers, now)
@@ -352,6 +257,8 @@ function execFor(projectRoot, vm) {
 export function isRetryableCodexTransport(result) {
   if (!result || result.ok === true) return false
   if (result.committed === true) return false
+  const sent = upstreamSentOf(result)
+  if (sent === 'unknown' || sent === '1') return false
   const code = String(result.body?.error?.code || result.error_code || '')
   const msg = String(result.body?.error?.message || result.error || '')
   const status = Number(result.status) || 0
@@ -361,12 +268,6 @@ export function isRetryableCodexTransport(result) {
   return /upstream_transport|worker_transport_error/i.test(code)
 }
 
-/**
- * Grant-death 签名：OpenAI 吊销回 `error.code=token_revoked` /
- * "Encountered invalidated oauth token"。与 claude 池 GRANT_DEAD 词表对齐，
- * 但不含 invalid_grant——那是轮换竞态的常见假阳性（旧 RT 重放），
- * refreshCodexAccessToken 的严格分类同样把它留给 refresh_rejected。
- */
 export function isCodexGrantDead(result) {
   if (!result || result.ok === true) return false
   const status = Number(result.status) || 0
@@ -375,13 +276,6 @@ export function isCodexGrantDead(result) {
   return /token_revoked|invalidated oauth token|token has been revoked|oauth_revoked/i.test(hay)
 }
 
-/**
- * Short process-local hold for an account that just failed upstream. This is
- * not the operator scheduling switch: it expires by itself and keeps the next
- * request from spending another turn on the same dead 401 / rate-limited
- * account. Committed streams and request-shaped errors are never parked.
- * Grant death (token_revoked) is permanent and handled by the disk park.
- */
 export function codexFailureHold(result, now = Date.now()) {
   if (!result || result.ok === true || result.committed === true) return null
   const status = Number(result.status) || 0
@@ -405,15 +299,12 @@ export function codexFailureHold(result, now = Date.now()) {
   return null
 }
 
-/** Idle SOCKS / first hop 502 is retryable only before any SSE byte is committed. */
-/** Lowercased tier; empty, oversized or control-character values are not a tier. */
 function normalizeServiceTier(raw) {
   if (typeof raw !== 'string') return null
   const tier = raw.trim().toLowerCase()
   return tier && tier.length <= 64 && !/[\x00-\x1f\x7f]/.test(tier) ? tier : null
 }
 
-/** `response.service_tier` from a Responses SSE data line, if present. */
 export function serviceTierFromSseLine(line) {
   if (typeof line !== 'string' || !line.startsWith('data:') || !line.includes('service_tier')) return null
   try {
@@ -424,7 +315,6 @@ export function serviceTierFromSseLine(line) {
   }
 }
 
-/** Responses `usage` object from one SSE data line, if it carries token counts. */
 export function usageFromSseLine(line) {
   if (typeof line !== 'string' || !line.startsWith('data:') || !line.includes('usage')) return null
   try {
@@ -436,7 +326,6 @@ export function usageFromSseLine(line) {
   }
 }
 
-/** `tool_usage.image_gen` from a terminal Responses frame (official `response.tool_usage`). */
 export function imageGenUsageFromSseLine(line) {
   if (typeof line !== 'string' || !line.startsWith('data:') || !line.includes('tool_usage')) return null
   try {
@@ -449,7 +338,6 @@ export function imageGenUsageFromSseLine(line) {
   }
 }
 
-/** A known image model the GPT policy disabled is refused before any slot is picked. */
 function disabledImageTool(body, logBag) {
   for (const tool of imageGenerationTools(body)) {
     const model = typeof tool.model === 'string' ? tool.model.trim() : ''
@@ -458,17 +346,6 @@ function disabledImageTool(body, logBag) {
     if (isImageToolModelEnabled(model) === false) return model
   }
   return null
-}
-
-const WAIT_TIMEOUT_MIN_MS = 1000
-const WAIT_TIMEOUT_MAX_MS = 120000
-const DEFAULT_WAIT_TIMEOUT_MS = 30000
-
-/** Same knob and clamp as the Claude pool's fallback wait. */
-function codexWaitTimeoutMs(routing) {
-  const n = Number(routing?.pool?.fallback_wait_timeout_ms)
-  if (!Number.isFinite(n)) return DEFAULT_WAIT_TIMEOUT_MS
-  return Math.min(WAIT_TIMEOUT_MAX_MS, Math.max(WAIT_TIMEOUT_MIN_MS, n))
 }
 
 function clientGoneSignal(req, res) {
@@ -485,40 +362,225 @@ function clientGoneSignal(req, res) {
   }
 }
 
-function inspectCodexVmForRefresh(projectRoot, vmId, req, opts = {}, livePolicy = null) {
-  if (!vmId) return null
-  const scope = opts.keyScope || keyScopeFromRequest(req)
-  if (vmPoolDenial(scope) || scope.group_type === 'anthropic') return null
-  const owner = opts.ownerScope || ownerScopeFromRequest(req)
-  let raw
-  try {
-    raw = getVm(projectRoot, vmId)
-  } catch {
+function isAbortErr(err, signal) {
+  return Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+}
+
+function deterministicUuidFromSeed(seed) {
+  const hash = crypto.createHash('sha256').update(String(seed)).digest()
+  hash[6] = (hash[6] & 0x0f) | 0x40
+  hash[8] = (hash[8] & 0x3f) | 0x80
+  const hex = hash.toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
+
+function buildCodexFailureReport(result) {
+  const httpStatus = Number(result?.status) || 0
+  const code = String(result?.body?.error?.code || result?.error_code || result?.error || '').trim()
+  const msg = String(result?.body?.error?.message || result?.error || '').trim()
+  let errorClass
+  if (result?.grantDead === true || isCodexGrantDead(result)) {
+    errorClass = 'permanent_ban'
+  } else if (code === 'usage_limit_reached') {
+    errorClass = 'quota_exhausted'
+  } else {
+    errorClass = classifyErrorClass({
+      status: httpStatus,
+      errorCode: code,
+      reason: msg,
+      isTransport: Boolean(result?.transportError) || httpStatus === 0,
+      isTimeout: httpStatus === 408 || httpStatus === 504 || code === 'upstream_timeout',
+    })
+  }
+  const retryHdr = Number(result?.headers?.['retry-after'] ?? result?.headers?.['Retry-After'])
+  const retryAfterSec = Number.isFinite(retryHdr) && retryHdr > 0 ? Math.max(1, Math.ceil(retryHdr)) : undefined
+  return {
+    http_status: httpStatus,
+    error_class: errorClass,
+    ...(code ? { error_signature: code.slice(0, 128) } : {}),
+    ...(msg ? { error_message: msg.slice(0, 300) } : {}),
+    ...(retryAfterSec != null ? { retry_after_sec: retryAfterSec } : {}),
+  }
+}
+
+function respondCodexSchedulerError({ res, json, stats, logBag, err, continuesResponse = false }) {
+  stats.errors++
+  if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
+    logBag.error_code = 'scheduler_unavailable'
+    logBag.error_message = err?.message || 'Rust scheduler sidecar is unavailable'
+    logBag.final_state = 'scheduler_unavailable'
+    if (!res.headersSent) res.setHeader?.('retry-after', '1')
+    return json(res, 503, {
+      type: 'error',
+      error: {
+        type: 'api_error',
+        code: 'scheduler_unavailable',
+        message: logBag.error_message,
+      },
+    })
+  }
+  const formatted = formatSchedulerError(err)
+  if (
+    continuesResponse &&
+    formatted.explain?.affinity?.notes?.some((note) => note.why === 'session_node_unavailable')
+  ) {
+    logBag.error_code = 'response_not_portable'
+    logBag.final_state = 'failed'
+    return json(res, 409, {
+      error: {
+        type: 'invalid_request_error',
+        code: 'response_not_portable',
+        message: '原 GPT 槽不可用，请携带完整上下文重新发起',
+      },
+    })
+  }
+  logBag.error_code = formatted.code
+  logBag.error_message = formatted.body?.error?.message || null
+  if (formatted.explain) logBag.scheduler_explain = formatted.explain
+  logBag.final_state = formatted.status === 422 ? 'poison_abort' : 'failed'
+  if (formatted.retryAfterSec != null && !res.headersSent) {
+    res.setHeader?.('retry-after', String(formatted.retryAfterSec))
+  }
+  return json(res, formatted.status, formatted.body)
+}
+
+function validateCodexPreconditions({
+  projectRoot,
+  req,
+  keyScope,
+  ownerScope,
+  pinVmId,
+  model,
+  res,
+  json,
+  stats,
+  logBag,
+}) {
+  const scope = keyScope || keyScopeFromRequest(req)
+  const poolDenial = vmPoolDenial(scope)
+  if (poolDenial) {
+    stats.errors++
+    logBag.error_code = 'vm_pool_unavailable'
+    json(res, 403, {
+      error: {
+        type: 'permission_error',
+        code: 'vm_pool_unavailable',
+        message: poolDenial.message || '账号池不可用',
+      },
+    })
+    return { ok: false, scope }
+  }
+  if (scope.group_type === 'anthropic') {
+    stats.errors++
+    logBag.error_code = 'key_group_mismatch'
+    json(res, 403, {
+      error: { type: 'permission_error', code: 'key_group_mismatch', message: '此密钥不能调用 openai' },
+    })
+    return { ok: false, scope }
+  }
+  const pin = pinVmId === undefined ? pinnedVmIdFromRequest(req) : pinVmId
+  if (pin) {
+    const vm = getVm(projectRoot, pin)
+    if (!vm || !isCodexVm(vm)) {
+      stats.errors++
+      logBag.error_code = 'platform_mismatch'
+      json(res, 400, {
+        error: { type: 'invalid_request_error', code: 'platform_mismatch', message: `vm '${pin}' is not a GPT slot` },
+      })
+      return { ok: false, scope, pin }
+    }
+    if (!keyAllowsVm(scope, vm)) {
+      stats.errors++
+      logBag.error_code = 'key_group_mismatch'
+      json(res, 403, {
+        error: { type: 'permission_error', code: 'key_group_mismatch', message: '此密钥不能调用 openai' },
+      })
+      return { ok: false, scope, pin }
+    }
+    if (!codexSlotAllowsModel(vm, model)) {
+      stats.errors++
+      logBag.error_code = 'model_not_allowed'
+      json(res, 400, {
+        error: {
+          type: 'invalid_request_error',
+          code: 'model_not_allowed',
+          message: `model '${model || ''}' is not allowed on any GPT slot`,
+          param: 'model',
+        },
+      })
+      return { ok: false, scope, pin }
+    }
+  }
+  const owner = ownerScope || ownerScopeFromRequest(req)
+  return { ok: true, scope, owner, pin }
+}
+
+export function reasoningHistoryFallback(args, result) {
+  if (process.env.KIN_CODEX_REASONING_HISTORY_FALLBACK === '0') return null
+  const body = args.body
+  const error = result?.body?.error || result?.body?.response?.error
+  if (result?.ok || result?.committed || result?.transportError || args.signal?.aborted) return null
+  if (![500, 502].includes(Number(result?.status)) || error?.code !== 'server_error') return null
+  if (body?.model !== 'gpt-6-astra' || body?.reasoning?.context !== 'all_turns' || !Array.isArray(body.input))
     return null
+  if (String(args.envelope?.headers?.['x-openai-internal-codex-responses-lite']).toLowerCase() !== 'true') return null
+  if (body.previous_response_id || args.envelope?.session?.previous_response_id) return null
+  const encrypted = (item) =>
+    item?.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0
+  const history = body.input.filter(encrypted)
+  const originalBytes = Buffer.byteLength(JSON.stringify(history.map((item) => item.encrypted_content)))
+  if (originalBytes <= 128 * 1024) return null
+  let retainedBytes = 2
+  const keep = new Set()
+  for (let i = body.input.length - 1; i >= 0; i--) {
+    const item = body.input[i]
+    if (!encrypted(item)) continue
+    const bytes = Buffer.byteLength(JSON.stringify(item.encrypted_content)) + (keep.size ? 1 : 0)
+    if (retainedBytes + bytes > 120 * 1024) break
+    retainedBytes += bytes
+    keep.add(i)
   }
-  if (!raw || !isCodexVm(raw)) return null
-  const summary = summarizeVm(raw, projectRoot, { codex: { quota: livePolicy } })
-  if (!vmMatchesOwnerScope(summary, owner) || !keyAllowsVm(scope, summary)) return null
-  return raw.codex ? { ...summary, codex: raw.codex } : summary
+  if (!keep.size || keep.size === history.length) return null
+  const nextBody = { ...body, input: body.input.filter((item, i) => !encrypted(item) || keep.has(i)) }
+  return {
+    args: { ...args, body: nextBody, envelope: { ...args.envelope, body: nextBody } },
+    info: {
+      original_array_bytes: originalBytes,
+      retained_array_bytes: retainedBytes,
+      original_items: history.length,
+      retained_items: keep.size,
+      omitted_items: history.length - keep.size,
+    },
+  }
 }
 
-function enrichPoolVmWithRawCodex(projectRoot, vm) {
-  let raw
-  try {
-    raw = getVm(projectRoot, vm.id)
-  } catch {
-    raw = null
+export async function runCodexKernelHop({ hop, args = {}, onEvent, onReasoningFallback, onAttempt } = {}) {
+  let emitted = false
+  const wrapped = async (line) => {
+    emitted = true
+    if (onEvent) await onEvent(line)
   }
-  return raw?.codex ? { ...vm, codex: raw.codex } : vm
-}
-
-function resolveBoundCodexVmId(req, opts = {}) {
-  if (!opts.stickyRouter) return null
-  const stickyKeys = opts.stickyRouter?.collectPoolKeys?.(req, opts.body || {}, { platform: 'openai' }) || []
-  const sessionKey =
-    opts.stickyRouter?.extractPoolKey?.(req, opts.body || {}, { platform: 'openai' }) || stickyKeys[0] || null
-  const bound = sessionKey ? opts.stickyRouter?.resolve?.(sessionKey) : null
-  return bound?.vmId || null
+  const invoke = async (hopArgs) => {
+    const res = await hop({ ...hopArgs, onEvent: wrapped })
+    if (onAttempt) onAttempt(res)
+    return res
+  }
+  let result = await invoke(args)
+  if (!result?.ok && !emitted && isRetryableCodexTransport(result)) {
+    result = { ...(await invoke(args)), transport_retried: true }
+  }
+  const fallback = !emitted && !result?.transport_retried ? reasoningHistoryFallback(args, result) : null
+  if (fallback) {
+    if (onReasoningFallback)
+      await onReasoningFallback({ originalResult: result, body: fallback.args.body, ...fallback.info })
+    if (args.signal?.aborted) return result
+    result = {
+      ...(await invoke(fallback.args)),
+      reasoning_history_retried: true,
+      reasoning_history_fallback: fallback.info,
+    }
+  }
+  return result
 }
 
 const NON_TEXT_MEDIA_TYPES = new Set([
@@ -534,20 +596,6 @@ const NON_TEXT_MEDIA_TYPES = new Set([
 const NON_TEXT_KEYS = new Set(['image_url', 'b64_json', 'file_data', 'encrypted_content', 'audio'])
 const INLINE_DATA_URI_BASE64_RE = /data:[^;,\s]{1,128};base64,[A-Za-z0-9+/=\r\n]+/gi
 const TEXT_ESTIMATE_FIELDS = ['instructions', 'system', 'prompt', 'input', 'messages', 'tools']
-
-export function classifyCodexStickyKey(sessionKey) {
-  if (!sessionKey || typeof sessionKey !== 'string') return { source: 'none', fp: null }
-  let inner = sessionKey
-  inner = inner.replace(/^p:[a-z0-9_-]+:/i, '')
-  inner = inner.replace(/^k\d+:/, '')
-  let source = 'session'
-  if (inner === 'envelope') source = 'envelope'
-  else if (inner === 'login' || inner.startsWith('login:')) source = 'login'
-  else if (inner.startsWith('ip:')) source = 'ip'
-  else if (inner.startsWith('ch:')) source = 'fingerprint'
-  const fp = crypto.createHash('sha256').update(sessionKey).digest('hex').slice(0, 8)
-  return { source, fp }
-}
 
 export function codexStickyCanaryBucket(sessionKey) {
   return (
@@ -612,432 +660,57 @@ export function formatCodexAttemptSelectionReason(decision = {}) {
   return `${outcome}|key=${decision?.key_source || 'none'}|blk=${decision?.blocker || 'none'}`
 }
 
-/**
- * Admission = fresh candidates + one synchronous seat claim.
- * - Refreshes a sticky-bound slot with expired prior credits before selection
- *   so `pickCodexCandidates` does not prematurely drop the sticky binding.
- * - Refreshes eligible pool slots with expired prior credits when selection
- *   yields no `normal` candidate (`quota_exhausted` / `capacity_unavailable`).
- * - Triggers non-blocking background refresh for other idle stale-credit slots
- *   when a healthy slot claims a seat immediately.
- * - Optionally short-waits for a live sticky home blocked solely by
- *   `concurrency_limit` when ultra-long text history would otherwise cold-miss
- *   and another borrowable slot is available; never rejects on queue full.
- * - When all eligible accounts are at concurrency/RPM capacity, waits FIFO up
- *   to `deadline`.
- */
-export async function admitCodexCandidate(
-  projectRoot,
-  req,
-  opts = {},
-  { deadline, signal, fetchImpl, now: fixedNow } = {},
-) {
-  let woken = null
-  const evalNow = () => (Number.isFinite(fixedNow) ? Number(fixedNow) : Date.now())
-  const startedAt = evalNow()
-  const rawBodyBytes = Number.isInteger(req?._kinBodyBytes) && req._kinBodyBytes >= 0 ? req._kinBodyBytes : null
-  let initialBoundVmId = null
-  let stickyDeadline = null
-  let stickyWaitEnded = false
-  let stickyWaited = false
-  let stickyWaitMs = 0
-  let poolWaitMs = 0
-  let borrowReason = null
-  let textGate = null
-  let canaryBucket = null
-
-  const isWakeAccountUsable = (accountId, poolVmsList, livePolicy, triedFailedIds, model) => {
-    if (!accountId) return false
-    if (triedFailedIds?.has(accountId)) return false
-    const now = evalNow()
-    if (Array.isArray(poolVmsList)) {
-      const wokeVm = poolVmsList.find((v) => v.id === accountId)
-      if (!wokeVm || !codexSlotAllowsModel(wokeVm, model)) return false
-      return schedulingBlocker(codexAccountCandidate(wokeVm, now, null, livePolicy), { now }) === null
-    }
-    return !openAIAccountHold(accountId, now)
+export function codexStickyWaitPolicy({ config, sticky, identity, body, rawBodyBytes, noQueue, stateBound }) {
+  if (noQueue || stateBound || identity?.isEphemeralProbe || !identity?.sessionId) return { waitMs: 0 }
+  if (sticky?.enabled === false || (sticky?.mode || 'conversation') !== 'conversation') return { waitMs: 0 }
+  if (!['explicit', 'subagent', 'derived_first_turn', 'derived_multi_turn'].includes(identity.sessionSource)) {
+    return { waitMs: 0 }
   }
-
-  const releaseUnusedWakeup = (poolVmsList, livePolicy, triedFailedIds, consumedAccountId = null) => {
-    const wokeId = woken?.accountId ?? null
-    woken = null
-    if (!wokeId || wokeId === consumedAccountId) return
-    if (isWakeAccountUsable(wokeId, poolVmsList, livePolicy, triedFailedIds, opts.body?.model || null)) {
-      wakeOpenAIWaiter(wokeId)
-    }
-  }
-
-  const buildDecision = (pickedState, selectedVmId, pin) => {
-    const keyInfo = classifyCodexStickyKey(pickedState?.sessionKey)
-    let outcome
-    if (!selectedVmId) {
-      outcome = pickedState?.error === 'client_cancelled' ? 'cancelled' : 'rejected'
-    } else if (pin) {
-      outcome = 'pinned'
-    } else if (opts.body?.previous_response_id && pickedState?.boundState === 'live') {
-      outcome = 'continued_response'
-    } else if (opts.excluded?.size > 0) {
-      outcome = 'failover'
-    } else if (pickedState?.sticky && selectedVmId === pickedState?.home) {
-      outcome = stickyWaited ? 'sticky_hit_after_wait' : 'sticky_hit'
-    } else if (pickedState?.boundState === 'live' && pickedState?.home && selectedVmId !== pickedState.home) {
-      outcome =
-        borrowReason ||
-        (pickedState.preferredBlocker && pickedState.preferredBlocker !== 'concurrency_limit'
-          ? 'borrowed_non_concurrency'
-          : 'borrowed')
-    } else if (pickedState?.boundState === 'gone' || pickedState?.boundState === 'resting') {
-      outcome = 'migrated_home'
-    } else {
-      outcome = 'placed_new'
-    }
-    return {
-      key_source: keyInfo.source,
-      key_fp: keyInfo.fp,
-      home_vm_id: pickedState?.home || pickedState?.boundVmId || initialBoundVmId || null,
-      selected_vm_id: selectedVmId || null,
-      bound_state: pickedState?.boundState || null,
-      blocker: pickedState?.preferredBlocker || null,
-      body_bytes: rawBodyBytes,
-      text_bytes: textGate?.textBytes ?? null,
-      canary_bucket: canaryBucket,
-      sticky_wait_ms: stickyWaitMs,
-      pool_wait_ms: poolWaitMs,
-      scheduling_ms: Math.max(0, evalNow() - startedAt),
-      outcome,
-    }
-  }
-
-  for (;;) {
-    const codexCfg = normalizeCodexRouting(opts.routing?.codex || opts.routing)
-    const livePolicy = codexCfg.quota
-    const stickyWaitCfg = codexCfg.sticky_wait
-    const pin = opts.pinVmId === undefined ? pinnedVmIdFromRequest(req) : opts.pinVmId
-    const model = opts.body?.model || null
-    if (signal?.aborted) {
-      releaseUnusedWakeup(null, livePolicy, null)
-      const pickedErr = { error: 'client_cancelled', ids: [] }
-      return { picked: pickedErr, decision: buildDecision(pickedErr, null, pin) }
-    }
-
-    if (!pin) {
-      const boundVmId = resolveBoundCodexVmId(req, opts)
-      if (!initialBoundVmId && boundVmId) initialBoundVmId = boundVmId
-      if (boundVmId && !opts.excluded?.has(boundVmId)) {
-        const boundVm = inspectCodexVmForRefresh(projectRoot, boundVmId, req, opts, livePolicy)
-        if (
-          boundVm &&
-          codexSlotAllowsModel(boundVm, model) &&
-          needsStaleCodexCreditsRefresh(boundVm, livePolicy, evalNow())
-        ) {
-          if (signal?.aborted) {
-            releaseUnusedWakeup(null, livePolicy, null)
-            const pickedErr = { error: 'client_cancelled', ids: [] }
-            return { picked: pickedErr, decision: buildDecision(pickedErr, null, pin) }
-          }
-          if (!Number.isFinite(deadline) || evalNow() < deadline) {
-            const refreshed = await refreshStaleCodexCreditsForVm(projectRoot, boundVm.id, {
-              policy: livePolicy,
-              fetchImpl,
-              now: fixedNow,
-              signal,
-              deadline,
-            })
-            if (signal?.aborted || refreshed?.aborted) {
-              releaseUnusedWakeup(null, livePolicy, null)
-              const pickedErr = { error: 'client_cancelled', ids: [] }
-              return { picked: pickedErr, decision: buildDecision(pickedErr, null, pin) }
-            }
-          }
-        }
-      }
-    }
-
-    let { picked, poolVms } = pickCodexCandidatesWithPool(projectRoot, req, opts)
-
-    if (
-      !pin &&
-      !(picked.candidates?.length > 0) &&
-      (picked.error === 'quota_exhausted' || picked.error === 'capacity_unavailable')
-    ) {
-      const checkNow = evalNow()
-      const staleVms = poolVms
-        .filter((vm) => !opts.excluded?.has(vm.id) && codexSlotAllowsModel(vm, model) && vm.codex_credits != null)
-        .map((vm) => enrichPoolVmWithRawCodex(projectRoot, vm))
-        .filter((vm) => needsStaleCodexCreditsRefresh(vm, livePolicy, checkNow))
-      if (staleVms.length > 0) {
-        if (signal?.aborted) {
-          releaseUnusedWakeup(poolVms, livePolicy, null)
-          const pickedErr = { ...picked, error: 'client_cancelled', ids: [] }
-          return { picked: pickedErr, decision: buildDecision(pickedErr, null, pin) }
-        }
-        if (!Number.isFinite(deadline) || checkNow < deadline) {
-          const results = await Promise.all(
-            staleVms.map((vm) =>
-              refreshStaleCodexCreditsForVm(projectRoot, vm.id, {
-                policy: livePolicy,
-                fetchImpl,
-                now: fixedNow,
-                signal,
-                deadline,
-              }),
-            ),
-          )
-          if (signal?.aborted || results.some((item) => item?.aborted)) {
-            releaseUnusedWakeup(poolVms, livePolicy, null)
-            const pickedErr = { ...picked, error: 'client_cancelled', ids: [] }
-            return { picked: pickedErr, decision: buildDecision(pickedErr, null, pin) }
-          }
-          if (results.some((item) => item?.refreshed)) {
-            ;({ picked, poolVms } = pickCodexCandidatesWithPool(projectRoot, req, opts))
-          }
-        }
-      }
-    }
-
-    if (picked.error && picked.error !== 'capacity_unavailable') {
-      releaseUnusedWakeup(poolVms, livePolicy, null)
-      return { picked, decision: buildDecision(picked, null, pin) }
-    }
-
-    const canConsiderStickyWait =
-      !pin &&
-      !opts.body?.previous_response_id &&
-      !(opts.excluded?.size > 0) &&
-      picked.candidates?.length > 0 &&
-      picked.boundState === 'live' &&
-      Boolean(picked.home) &&
-      !picked.sticky
-
-    if (canConsiderStickyWait) {
-      const keyInfo = classifyCodexStickyKey(picked.sessionKey)
-      const routerCfg = opts.stickyRouter?.config
-      const credibleSticky =
-        Boolean(opts.stickyRouter) &&
-        routerCfg?.enabled !== false &&
-        (routerCfg?.mode || 'conversation') === 'conversation' &&
-        (keyInfo.source === 'session' || keyInfo.source === 'fingerprint')
-      if (!credibleSticky) {
-        borrowReason ||= 'borrowed_wait_disabled'
-      } else if (picked.preferredBlocker !== 'concurrency_limit') {
-        borrowReason ||= 'borrowed_non_concurrency'
-      } else if (!stickyWaitCfg.enabled || stickyWaitCfg.timeout_ms <= 0) {
-        borrowReason ||= 'borrowed_wait_disabled'
-      } else {
-        if (textGate === null) {
-          if (rawBodyBytes !== null && rawBodyBytes < stickyWaitCfg.min_text_bytes) {
-            textGate = { ok: false, bodyBytes: rawBodyBytes, textBytes: null }
-          } else {
-            const textBytes = estimateCodexNonImageTextBytes(
-              opts.inboundBody || opts.body,
-              stickyWaitCfg.min_text_bytes,
-            )
-            textGate = { ok: textBytes >= stickyWaitCfg.min_text_bytes, bodyBytes: rawBodyBytes, textBytes }
-          }
-        }
-        if (!textGate.ok) {
-          borrowReason ||= 'borrowed_short_context'
-        } else {
-          if (canaryBucket === null) canaryBucket = codexStickyCanaryBucket(picked.sessionKey)
-          if (
-            stickyWaitCfg.sample_pct <= 0 ||
-            (stickyWaitCfg.sample_pct < 100 && canaryBucket >= stickyWaitCfg.sample_pct)
-          ) {
-            borrowReason ||= 'borrowed_canary_control'
-          } else if (!stickyWaitEnded) {
-            if (stickyDeadline === null) {
-              const firstWaitNow = evalNow()
-              stickyDeadline = Number.isFinite(deadline)
-                ? Math.min(deadline, firstWaitNow + stickyWaitCfg.timeout_ms)
-                : firstWaitNow + stickyWaitCfg.timeout_ms
-            }
-            const waitNow = evalNow()
-            if (waitNow >= stickyDeadline) {
-              stickyWaitEnded = true
-              borrowReason ||= 'borrowed_after_wait'
-            } else {
-              if (signal?.aborted) {
-                releaseUnusedWakeup(poolVms, livePolicy, null)
-                const pickedErr = { ...picked, error: 'client_cancelled', ids: [] }
-                return { picked: pickedErr, decision: buildDecision(pickedErr, null, pin) }
-              }
-              if (woken && woken.accountId != null && woken.accountId !== picked.home) {
-                releaseUnusedWakeup(poolVms, livePolicy, null)
-              }
-              const sliceStart = evalNow()
-              let waited
-              try {
-                waited = await waitForOpenAICapacity({
-                  deadline: stickyDeadline,
-                  signal,
-                  accounts: [picked.home],
-                  front: !!woken,
-                })
-              } catch (error) {
-                stickyWaitMs += Math.max(0, evalNow() - sliceStart)
-                if (error?.code === 'pool_wait_queue_full') {
-                  stickyWaitEnded = true
-                  borrowReason = 'borrowed_queue_full'
-                  woken = null
-                  continue
-                }
-                releaseUnusedWakeup(poolVms, livePolicy, null)
-                throw error
-              }
-              stickyWaitMs += Math.max(0, evalNow() - sliceStart)
-              stickyWaited = true
-              if (waited.aborted) {
-                releaseUnusedWakeup(poolVms, livePolicy, null)
-                const pickedErr = { ...picked, error: 'client_cancelled', ids: [] }
-                return { picked: pickedErr, decision: buildDecision(pickedErr, null, pin) }
-              }
-              woken = waited.woken ? { accountId: waited.accountId ?? null } : null
-              if (!waited.woken || evalNow() >= stickyDeadline) {
-                stickyWaitEnded = true
-                borrowReason ||= 'borrowed_after_wait'
-              }
-              continue
-            }
-          }
-        }
-      }
-    }
-
-    const triedFailedIds = new Set()
-    for (const candidate of picked.candidates || []) {
-      const lease = tryAcquireOpenAISlot(candidate.id, {
-        concurrency: candidate.concurrency,
-        maxRpm: candidate.maxRpm,
-        quotaPolicy: livePolicy,
-      })
-      if (lease) {
-        releaseUnusedWakeup(poolVms, livePolicy, triedFailedIds, candidate.id)
-        if (!pin) {
-          const bgNow = evalNow()
-          for (const vm of poolVms) {
-            if (vm.id === candidate.id || vm.codex_credits == null) continue
-            const enriched = enrichPoolVmWithRawCodex(projectRoot, vm)
-            if (!needsStaleCodexCreditsRefresh(enriched, livePolicy, bgNow)) continue
-            refreshStaleCodexCreditsForVm(projectRoot, vm.id, {
-              policy: livePolicy,
-              fetchImpl,
-              now: fixedNow,
-            }).catch(() => {})
-          }
-        }
-        return { picked, vmId: candidate.id, lease, decision: buildDecision(picked, candidate.id, pin) }
-      }
-      triedFailedIds.add(candidate.id)
-    }
-
-    const waitIds = picked.candidates?.length ? picked.candidates.map((candidate) => candidate.id) : picked.waitIds
-    // A woken waiter that missed a seat it can use lost it to a newer request;
-    // passing the wake on would only re-run selection for every waiter behind
-    // it. Hand it on only when the freed account is not one this request takes.
-    if (woken && (woken.accountId == null || !waitIds?.includes(woken.accountId))) {
-      releaseUnusedWakeup(poolVms, livePolicy, triedFailedIds)
-    }
-    const now = evalNow()
-    if (now >= deadline) {
-      releaseUnusedWakeup(poolVms, livePolicy, triedFailedIds)
-      const pickedErr = { ...picked, error: 'capacity_unavailable', ids: [] }
-      return { picked: pickedErr, decision: buildDecision(pickedErr, null, pin) }
-    }
-    const retryAt = Number(picked.retryAt)
-    const sliceDeadline = Number.isFinite(retryAt) && retryAt > now ? Math.min(deadline, retryAt) : deadline
-    const poolSliceStart = evalNow()
-    let waited
-    try {
-      waited = await waitForOpenAICapacity({
-        deadline: sliceDeadline,
-        signal,
-        accounts: Array.isArray(waitIds) ? waitIds : null,
-        front: !!woken,
-      })
-    } catch (error) {
-      poolWaitMs += Math.max(0, evalNow() - poolSliceStart)
-      if (error?.code === 'pool_wait_queue_full') {
-        releaseUnusedWakeup(poolVms, livePolicy, triedFailedIds)
-        const pickedErr = { ...picked, error: 'pool_wait_queue_full', ids: [] }
-        return { picked: pickedErr, decision: buildDecision(pickedErr, null, pin) }
-      }
-      releaseUnusedWakeup(poolVms, livePolicy, triedFailedIds)
-      throw error
-    }
-    poolWaitMs += Math.max(0, evalNow() - poolSliceStart)
-    if (waited.aborted) {
-      releaseUnusedWakeup(poolVms, livePolicy, triedFailedIds)
-      const pickedErr = { ...picked, error: 'client_cancelled', ids: [] }
-      return { picked: pickedErr, decision: buildDecision(pickedErr, null, pin) }
-    }
-    woken = waited.woken ? { accountId: waited.accountId ?? null } : null
-  }
+  if (!config.enabled || !config.timeout_ms || !config.sample_pct) return { waitMs: 0 }
+  if (Number.isFinite(rawBodyBytes) && rawBodyBytes < config.min_text_bytes) return { waitMs: 0 }
+  const textBytes = estimateCodexNonImageTextBytes(body, config.min_text_bytes)
+  if (textBytes < config.min_text_bytes) return { waitMs: 0, textBytes }
+  const canaryBucket = codexStickyCanaryBucket(identity.sessionId)
+  return { waitMs: canaryBucket < config.sample_pct ? config.timeout_ms : 0, canaryBucket, textBytes }
 }
 
-// Observed with gpt-6-astra + Responses Lite, not a documented upstream limit.
-// Keep the model gate tight until another Lite model shows the same 128 KiB failure.
-// Retry only a failed full-history attempt, keeping the newest reasoning suffix.
-export function reasoningHistoryFallback(args, result) {
-  if (process.env.KIN_CODEX_REASONING_HISTORY_FALLBACK === '0') return null
-  const body = args.body
-  const error = result?.body?.error || result?.body?.response?.error
-  if (result?.ok || result?.committed || result?.transportError || args.signal?.aborted) return null
-  if (![500, 502].includes(Number(result?.status)) || error?.code !== 'server_error') return null
-  if (body?.model !== 'gpt-6-astra' || body?.reasoning?.context !== 'all_turns' || !Array.isArray(body.input))
-    return null
-  if (String(args.envelope?.headers?.['x-openai-internal-codex-responses-lite']).toLowerCase() !== 'true') return null
-  if (body.previous_response_id || args.envelope?.session?.previous_response_id) return null
-  const encrypted = (item) =>
-    item?.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0
-  const history = body.input.filter(encrypted)
-  const originalBytes = Buffer.byteLength(JSON.stringify(history.map((item) => item.encrypted_content)))
-  if (originalBytes <= 128 * 1024) return null
-  let retainedBytes = 2
-  const keep = new Set()
-  for (let i = body.input.length - 1; i >= 0; i--) {
-    const item = body.input[i]
-    if (!encrypted(item)) continue
-    const bytes = Buffer.byteLength(JSON.stringify(item.encrypted_content)) + (keep.size ? 1 : 0)
-    if (retainedBytes + bytes > 120 * 1024) break
-    retainedBytes += bytes
-    keep.add(i)
-  }
-  if (!keep.size || keep.size === history.length) return null
-  const nextBody = { ...body, input: body.input.filter((item, i) => !encrypted(item) || keep.has(i)) }
+function codexScheduleDecision(acquired, identity, stickyWait, rawBodyBytes, pinned, failover = false) {
+  const affinity = acquired.explain?.affinity
+  const why = affinity?.why
+  const home = affinity?.notes?.find((note) => note.why === 'session_spill_busy')?.node
+  const selected = acquired.selected_node?.node_id || null
+  const stickyHit = why === 'session_hit' || why === 'session_hit_after_wait'
+  const waited = affinity?.codex_sticky_wait_ms
+  const contention = affinity?.codex_sticky_contention === true
+  let outcome = 'placed_new'
+  if (why === 'session_hit_after_wait') outcome = 'sticky_hit_after_wait'
+  else if (stickyHit) outcome = 'sticky_hit'
+  else if (failover) outcome = 'failover'
+  else if (home) {
+    if (waited != null) outcome = 'borrowed_after_wait'
+    else if (contention) outcome = stickyWait.waitMs ? 'borrowed_queue_full' : 'borrowed_canary_control'
+    else outcome = 'borrowed'
+  } else if (pinned) outcome = 'pinned'
+  let keySource = 'none'
+  if (['explicit', 'subagent'].includes(identity?.sessionSource)) keySource = 'session'
+  else if (identity?.sessionSource?.startsWith('derived_')) keySource = 'fingerprint'
   return {
-    args: { ...args, body: nextBody, envelope: { ...args.envelope, body: nextBody } },
-    info: {
-      original_array_bytes: originalBytes,
-      retained_array_bytes: retainedBytes,
-      original_items: history.length,
-      retained_items: keep.size,
-      omitted_items: history.length - keep.size,
-    },
+    outcome,
+    key_source: keySource,
+    key_fp:
+      keySource === 'none'
+        ? null
+        : crypto.createHash('sha256').update(`p:openai:${identity.sessionId}`).digest('hex').slice(0, 8),
+    home_vm_id: home?.replace(/^codex_vm:/, '') || (stickyHit ? selected : null),
+    selected_vm_id: selected,
+    blocker: contention ? 'concurrency_limit' : null,
+    text_bytes: stickyWait.textBytes ?? null,
+    canary_bucket: contention ? (stickyWait.canaryBucket ?? null) : null,
+    body_bytes: rawBodyBytes ?? null,
+    sticky_wait_ms: waited ?? 0,
+    pool_wait_ms: acquired.session_gate_wait_ms ?? 0,
+    scheduling_ms: Math.round((acquired.explain?.decide_us || 0) / 1000),
   }
-}
-
-export async function runCodexKernelHop({ hop, args = {}, onEvent, onReasoningFallback } = {}) {
-  let emitted = false
-  const wrapped = async (line) => {
-    emitted = true
-    if (onEvent) await onEvent(line)
-  }
-  let result = await hop({ ...args, onEvent: wrapped })
-  if (!result?.ok && !emitted && isRetryableCodexTransport(result)) {
-    result = { ...(await hop({ ...args, onEvent: wrapped })), transport_retried: true }
-  }
-  const fallback = !emitted && !result?.transport_retried ? reasoningHistoryFallback(args, result) : null
-  if (fallback) {
-    if (onReasoningFallback)
-      await onReasoningFallback({ originalResult: result, body: fallback.args.body, ...fallback.info })
-    if (args.signal?.aborted) return result
-    result = {
-      ...(await hop({ ...fallback.args, onEvent: wrapped })),
-      reasoning_history_retried: true,
-      reasoning_history_fallback: fallback.info,
-    }
-  }
-  return result
 }
 
 export async function handleCodexProtocol({
@@ -1053,19 +726,29 @@ export async function handleCodexProtocol({
   routing = {},
   projectRoot,
   ops = {},
-  stickyRouter = null,
-  sessions = null,
   body = null,
   captureOutbound = false,
   requestStartedAt = Date.now(),
-  accountGate = null,
-  keyScope = null,
-  afterHop = null,
-  ownerScope = null,
-  pinVmId = undefined,
-  cfg = null,
   requestId = null,
   attemptsRepo = null,
+  preDispatchDecision = null,
+  settings = null,
+  refusalGuards = null,
+  refusalDevices = null,
+  refusalSessions = null,
+  keyScope = null,
+  afterHop = null,
+  recordFinal400 = null,
+  ownerScope = null,
+  pinVmId = undefined,
+  poolAccess = null,
+  originPoolId = null,
+  jevDowngradePoolId = null,
+  inboundIdentity = null,
+  isAdminDiagnostic = undefined,
+  allowQueue = undefined,
+  schedulerRuntime = null,
+  cfg = null,
 }) {
   const pfMode = protoFrontMode()
   const codex = normalizeCodexRouting(routing.codex)
@@ -1211,7 +894,79 @@ export async function handleCodexProtocol({
       },
     })
   }
-  // Upstream Codex always streams; the caller still chooses JSON versus SSE.
+
+  // Enforce pre-dispatch JEV BEFORE Rust `acquireNode` so blocked requests reserve zero slots.
+  if (!isTrustedGateDecision(preDispatchDecision || req?._preDispatchDecision) && settings) {
+    const riskState = resolveRiskRepos({ settings, refusalGuards, refusalDevices, refusalSessions })
+    const candidateAccounts = projectCandidateAccounts({
+      projectRoot,
+      keyScope,
+      ownerScope,
+      platform: 'openai',
+    })
+    const decision = await runUnifiedPreDispatch({
+      req,
+      inbound: inbound || body,
+      body: body || converted.body || inbound,
+      headers: req.headers,
+      distillRules: cfg?.distill,
+      policy: riskState.policy,
+      settings,
+      repo: riskState.repo,
+      devices: riskState.devices,
+      sessions: riskState.sessions,
+      requestId: res?._kinRequestId || '',
+      candidateAccounts,
+      poolJevProfile: req?.poolJevProfile || keyScope?.jev_profile || null,
+      channel: 'openai',
+      backend: 'oauth',
+      openaiPlatform: true,
+    })
+    if (decision.action === 'block') {
+      stats.errors++
+      logBag.via = decision.via
+      logBag.attempt_count = 0
+      logBag.final_state = decision.final_state
+      logBag.error_code = decision.error_code
+      logBag.error_message = decision.message
+      if (decision.error_details) {
+        logBag.error_details = { ...(logBag.error_details || {}), ...decision.error_details }
+      }
+      logBag.intercept = decision.intercept || null
+      logBag.jev_state = decision.jev_state || null
+      if (decision.retry_after_sec) res.setHeader?.('retry-after', String(decision.retry_after_sec))
+      const clientErr = clientBlockErrorOf(decision)
+      return json(res, clientErr.status, clientErr.body)
+    }
+  }
+
+  const preCheck = validateCodexPreconditions({
+    projectRoot,
+    req,
+    keyScope,
+    ownerScope,
+    pinVmId,
+    model: converted.body?.model,
+    res,
+    json,
+    stats,
+    logBag,
+  })
+  if (!preCheck.ok) return
+
+  const rt = schedulerRuntime || req?._schedulerRuntime || null
+  if (!rt) {
+    return respondCodexSchedulerError({
+      res,
+      json,
+      stats,
+      logBag,
+      err: new SchedulerUnavailableError('Rust scheduler runtime is unavailable for Codex dispatch', {
+        reason: 'runtime_missing',
+      }),
+    })
+  }
+
   const stream =
     protocol === 'google.gemini'
       ? String(ctx?.path || '').includes(':streamGenerateContent')
@@ -1226,7 +981,6 @@ export async function handleCodexProtocol({
     body: converted.body,
     headers: req.headers,
   })
-  // Chat→Responses conversion can surface a session key the raw inbound lacked.
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
   const hop = ops.streamCodexKernel || streamCodexKernel
@@ -1237,104 +991,257 @@ export async function handleCodexProtocol({
     protocol === 'openai.chat' || protocol === 'openai.completions'
       ? { id: 'codex', seq: 0, tools: new Map(), sawTool: false }
       : null
-  const pickOpts = {
-    stickyRouter,
-    sessions,
-    body: body || converted.body || inbound,
-    inboundBody: inbound || ctx.body,
-    keyScope,
-    excluded: new Set(),
-    routing,
-    ownerScope,
-    pinVmId,
+
+  const effectivePoolAccess = poolAccess || req?._poolAccess || null
+  const effectiveIdentity =
+    inboundIdentity ||
+    ctx?.inboundIdentity ||
+    resolveSchedulerIdentity({
+      inbound: inbound || body || converted.body,
+      headers: req.headers,
+      poolId: originPoolId || effectivePoolAccess?.effectivePool?.id || '',
+      apiKeyId: req.apiKeyRecord?.id || '',
+    })
+  const resolvedOriginPoolId =
+    originPoolId ||
+    effectivePoolAccess?.originPool?.id ||
+    effectivePoolAccess?.effectivePool?.id ||
+    preCheck.scope?.vm_pool_id ||
+    VIRTUAL_POOL_IDS.codex
+  const isManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
+  const resolvedAllowedNodeKeys =
+    !isManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
+      ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
+      : undefined
+  const continuesResponse = Boolean(
+    inboundSession.previous_response_id || headerString(req.headers, 'x-codex-turn-state'),
+  )
+  const baseAcquireParams = {
+    requestId: crypto.randomUUID(),
+    originPoolId: resolvedOriginPoolId,
+    jevDowngradePoolId: jevDowngradePoolId || logBag.jev_downgrade_pool_id || null,
+    apiKeyRecord: req.apiKeyRecord || null,
+    apiKeyKind: req.apiKeyKind || null,
+    poolAccess: effectivePoolAccess,
+    ownerScope: preCheck.owner,
+    allowedNodeKeys: resolvedAllowedNodeKeys,
+    nodeTypes: ['codex_vm'],
+    model: String(converted.body?.model || ''),
+    modelFamily: 'openai',
+    protocol: protocol || 'openai.responses',
+    machineId: effectiveIdentity?.machineId || null,
+    sessionId: effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
+    sessionIdSource: effectiveIdentity?.sessionSource || null,
+    parentSessionId: effectiveIdentity?.parentSessionId || null,
+    isEphemeralProbe: !continuesResponse && Boolean(effectiveIdentity?.isEphemeralProbe),
+    codexRequireSessionHome: continuesResponse,
+    noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),
+    isAdminDiagnostic: isAdminDiagnostic !== undefined ? Boolean(isAdminDiagnostic) : Boolean(preCheck.pin),
+    pinNodeKey: preCheck.pin ? formatNodeKey('codex_vm', preCheck.pin) : null,
   }
-  const effectiveRequestId = requestId || res?._kinRequestId || null
-  const attemptsRepoRef = attemptsRepo || ops.attemptsRepo || null
+  const outboundIdentity = JSON.stringify([
+    'codex',
+    resolvedOriginPoolId,
+    req.apiKeyRecord?.id ?? req.apiKeyKind ?? '',
+    baseAcquireParams.sessionId,
+  ])
+
+  const stateBound = continuesResponse || Boolean(preCheck.pin)
+  const stickyWait = codexStickyWaitPolicy({
+    config: codex.sticky_wait,
+    sticky: routing.sticky,
+    identity: effectiveIdentity,
+    body: inbound || body || ctx.body,
+    rawBodyBytes: req._kinBodyBytes,
+    noQueue: baseAcquireParams.noQueue,
+    stateBound,
+  })
+  let decision
   let repoAttemptNo = 0
-  const deadline = Date.now() + codexWaitTimeoutMs(routing)
+  let activeAttempt
+  const effectiveRequestId = requestId || res?._kinRequestId
+  const setDecision = (selection, failover = false) => {
+    decision = codexScheduleDecision(
+      selection,
+      effectiveIdentity,
+      stickyWait,
+      req._kinBodyBytes,
+      preCheck.pin,
+      failover,
+    )
+    logBag.hop_meta = { ...logBag.hop_meta, codex_schedule: decision }
+  }
+  const startAttempt = (vm) => {
+    if (!attemptsRepo || !effectiveRequestId) return
+    const attemptNo = ++repoAttemptNo
+    activeAttempt = { attemptNo, started: Date.now() }
+    try {
+      attemptsRepo.begin?.({
+        requestId: effectiveRequestId,
+        attemptNo,
+        vmId: vm.id,
+        accountId: vm.id,
+        model: converted.body?.model || null,
+        selectionReason: formatCodexAttemptSelectionReason(decision),
+        waitMs: decision.sticky_wait_ms + decision.pool_wait_ms,
+        queueWaitMs: decision.sticky_wait_ms,
+        schedulingMs: decision.scheduling_ms,
+      })
+    } catch {}
+  }
+  const finishAttempt = (result, usage, outcome) => {
+    if (!activeAttempt) return
+    const { attemptNo, started } = activeAttempt
+    activeAttempt = null
+    const succeeded = !outcome && result?.ok
+    try {
+      attemptsRepo.complete?.(effectiveRequestId, attemptNo, {
+        latencyMs: Math.max(0, Date.now() - started),
+        upstreamStatus: result?.status ?? null,
+        terminalState: outcome || result?.terminalState || (succeeded ? 'verified' : 'failed'),
+        action: succeeded ? 'ok' : 'stop',
+        downstreamCommitted: Boolean(activeCommitted || res.headersSent),
+        errorCode: result?.body?.error?.code || null,
+        usage: { ...usage, codex_schedule: decision },
+        ttftMs: result?.ttftMs ?? null,
+        hopRequestId: result?.hopRequestId ?? null,
+      })
+    } catch {}
+  }
+
+  const excludedNodeKeys = new Set()
   const gone = clientGoneSignal(req, res)
+  const codexTimingAttempts = []
   const failoverBudget = codexFailoverBudget(routing)
   const sameRetryDelay = Number(routing?.failover?.same_account_retry_delay_ms)
   const sameRetryDelayMs =
     Number.isFinite(sameRetryDelay) && sameRetryDelay >= 0 ? Math.min(10_000, sameRetryDelay) : 100
   logBag.via = 'codex-kernel'
   logBag.attempt_count = 0
+
+  let activeLeaseId = null
+  let activeVmId = null
+  let activeCommitted = false
+  let commitPromise = null
   let last = null
-  let gatewayOutcomeUnknown = false
   let hops = 0
   let attempts = 0
   let switches = 0
   let counted = false
   let compatibleTools = null
+  let gatewayOutcomeUnknown = false
+
+  const releaseActiveLeaseNow = async (payload) => {
+    const lid = activeLeaseId
+    activeLeaseId = null
+    if (!lid) return
+    try {
+      await rt.releaseLease(lid, payload)
+    } catch {}
+  }
+
+  const markCommitted = () => {
+    activeCommitted = true
+    if (activeLeaseId && !commitPromise) {
+      const lid = activeLeaseId
+      commitPromise = rt.commitLease(lid).catch(() => {})
+    }
+  }
+
   try {
-    for (;;) {
-      const admitted = await admitCodexCandidate(projectRoot, req, pickOpts, {
-        deadline,
-        signal: gone.signal,
-        fetchImpl: ops.quotaFetchImpl || ops.fetchImpl,
-        now: ops.now,
-      })
-      const picked = admitted.picked
-      if (admitted.decision) {
-        const prevSched = logBag.hop_meta?.codex_schedule
-        logBag.hop_meta = {
-          ...logBag.hop_meta,
-          codex_schedule: prevSched
-            ? {
-                ...prevSched,
-                final_selected_vm_id: admitted.vmId || prevSched.selected_vm_id,
-                failover_outcome: admitted.decision.outcome || null,
-              }
-            : admitted.decision,
-        }
+    let acquired
+    try {
+      acquired = await rt.acquireNode(
+        {
+          ...baseAcquireParams,
+          attemptNo: 1,
+          excludeNodes: [...excludedNodeKeys],
+          codexStickyWaitMs: stickyWait.canaryBucket == null ? undefined : stickyWait.waitMs,
+        },
+        { signal: gone.signal, sessionBusyWaitMs: stickyWait.waitMs || undefined },
+      )
+    } catch (err) {
+      if (isAbortErr(err, gone.signal)) {
+        logBag.final_state = 'cancelled'
+        return
       }
-      if (!admitted.lease) {
-        if (!last && effectiveRequestId && attemptsRepoRef) {
-          const rejAttemptNo = ++repoAttemptNo
-          const rejDecision = admitted.decision || null
-          const rejWaitMs = (rejDecision?.sticky_wait_ms || 0) + (rejDecision?.pool_wait_ms || 0)
-          try {
-            attemptsRepoRef.begin?.({
-              requestId: effectiveRequestId,
-              attemptNo: rejAttemptNo,
-              vmId: rejDecision?.home_vm_id || null,
-              accountId: rejDecision?.home_vm_id || null,
-              model: converted.body?.model || null,
-              selectionReason: formatCodexAttemptSelectionReason(rejDecision),
-              waitMs: rejWaitMs,
-              queueWaitMs: rejDecision?.sticky_wait_ms || 0,
-              schedulingMs: rejDecision?.scheduling_ms ?? 0,
-            })
-            attemptsRepoRef.complete?.(effectiveRequestId, rejAttemptNo, {
-              upstreamStatus: null,
-              errorScope: 'pool',
-              action: 'reject_admission',
-              downstreamCommitted: false,
-              terminalState: picked.error === 'client_cancelled' ? 'cancelled' : 'rejected',
-              errorCode: picked.error || 'no_codex_vm',
-              latencyMs: rejDecision?.scheduling_ms ?? 0,
-              usage: rejDecision ? { codex_schedule: rejDecision } : null,
-            })
-          } catch {}
+      res._kinGatewayRetry = stateBound ? 'never' : poolAdmissionRetry(formatSchedulerError(err).code)
+      return respondCodexSchedulerError({ res, json, stats, logBag, err, continuesResponse })
+    }
+
+    setDecision(acquired)
+    activeLeaseId = acquired.lease_id
+    activeVmId = String(acquired.selected_node?.node_id || '')
+    if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
+
+    const switchCodexNode = async (failureReport) => {
+      excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
+      switches += 1
+      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || stateBound) {
+        await releaseActiveLeaseNow({
+          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+          http_status: failureReport.http_status || undefined,
+          error_class: failureReport.error_class,
+          error_signature: failureReport.error_signature,
+          error_message: failureReport.error_message,
+          retry_after_sec: failureReport.retry_after_sec,
+        })
+        return { ok: false, exhausted: true }
+      }
+      const prevLeaseId = activeLeaseId
+      activeLeaseId = null
+      try {
+        const switched = await rt.switchNode(
+          {
+            release_lease_id: prevLeaseId,
+            failure: failureReport,
+            next_attempt: {
+              ...baseAcquireParams,
+              attemptNo: attempts + 1,
+              excludeNodes: [...excludedNodeKeys],
+            },
+          },
+          { signal: gone.signal },
+        )
+        setDecision(switched, true)
+        activeLeaseId = switched.lease_id
+        activeVmId = String(switched.selected_node?.node_id || '')
+        activeCommitted = false
+        commitPromise = null
+        if (switched.resolved_pool_id) logBag.resolved_pool_id = switched.resolved_pool_id
+        return { ok: true }
+      } catch (switchErr) {
+        if (isAbortErr(switchErr, gone.signal)) return { ok: false, aborted: true }
+        if (
+          switchErr instanceof SchedulerUnavailableError ||
+          switchErr?.code === 'scheduler_unavailable' ||
+          (switchErr instanceof SchedulerApiError && (switchErr.code === 'poison_abort' || switchErr.status === 422))
+        ) {
+          return { ok: false, fatalErr: switchErr }
         }
-        if (picked.error === 'client_cancelled') {
+        return { ok: false, exhausted: true, switchErr }
+      }
+    }
+
+    for (;;) {
+      const vm = getVm(projectRoot, activeVmId)
+      if (!vm || !isCodexVm(vm)) {
+        const sw = await switchCodexNode({
+          http_status: 503,
+          error_class: 'server5xx',
+          error_signature: 'codex_vm_missing',
+        })
+        if (sw.ok) continue
+        if (sw.aborted) {
           logBag.final_state = 'cancelled'
           return
         }
-        // Real upstream failures already happened: report the last one, not the pool.
-        if (last) break
-        return rejectCodexAdmission({ req, res, json, stats, logBag, picked, model: converted.body?.model, pinVmId })
-      }
-      const vm = getVm(projectRoot, admitted.vmId)
-      const lease = admitted.lease
-      if (!vm || !isCodexVm(vm)) {
-        lease.release()
-        pickOpts.excluded.add(admitted.vmId)
-        continue
+        if (sw.fatalErr) return respondCodexSchedulerError({ res, json, stats, logBag, err: sw.fatalErr })
+        break
       }
       attempts += 1
       if (attempts > failoverBudget.maxAttempts) {
-        lease.release()
+        await releaseActiveLeaseNow({ outcome: 'error' })
         break
       }
       if (!counted) {
@@ -1342,657 +1249,460 @@ export async function handleCodexProtocol({
         stats.requests++
         stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
       }
-      // The slot is known here, so an account scope can be applied. `true`
-      // means the 403 is already written.
-      if (accountGate) {
-        logBag.vm_id = vm.id
-        const blocked = await accountGate(scopeAccountFromVm(vm))
-        if (blocked) {
-          lease.release()
-          return
-        }
-      }
-      const thisAttemptNo = ++repoAttemptNo
-      const seatStartedAt = Date.now()
-      let seatAttemptCompleted = false
-      const decision = admitted.decision || null
-      const totalWaitMs = (decision?.sticky_wait_ms || 0) + (decision?.pool_wait_ms || 0)
-      const completeSeatAttempt = (fields = {}) => {
-        if (seatAttemptCompleted || !effectiveRequestId || !attemptsRepoRef) return
-        seatAttemptCompleted = true
-        try {
-          attemptsRepoRef.complete?.(effectiveRequestId, thisAttemptNo, {
-            latencyMs: Math.max(0, Date.now() - seatStartedAt),
-            ...fields,
-          })
-        } catch {}
-      }
-      if (effectiveRequestId && attemptsRepoRef) {
-        try {
-          attemptsRepoRef.begin?.({
-            requestId: effectiveRequestId,
-            attemptNo: thisAttemptNo,
-            vmId: vm.id,
-            accountId: vm.id,
-            model: converted.body?.model || null,
-            selectionReason: formatCodexAttemptSelectionReason(decision),
-            waitMs: totalWaitMs,
-            queueWaitMs: decision?.sticky_wait_ms || 0,
-            schedulingMs: decision?.scheduling_ms ?? 0,
-          })
-        } catch {}
-      }
-      const stickyKeys = picked.stickyKeys?.length ? picked.stickyKeys : picked.sessionKey ? [picked.sessionKey] : []
-      const stickyBound = picked.sessionKey ? stickyRouter?.resolve?.(picked.sessionKey) : null
-      // The home (or first placement) owns the conversation window; a borrowed
-      // seat elsewhere takes only this request's execution lease.
-      const claimsWindow = !!picked.sessionKey && (!picked.home || picked.home === vm.id)
-      let windowGen = null
-      if (claimsWindow) {
-        try {
-          windowGen = sessions?.touch?.(vm.id, picked.sessionKey) ?? null
-        } catch {}
-      }
-      const ownsPin = !!stickyBound?.vmId && stickyBound.vmId === vm.id
-      const bindSticky = (sessionId = null) => {
-        if (!picked.sessionKey || !stickyRouter?.bind) return
-        const payload = { accountId: vm.id, vmId: vm.id }
-        if (sessionId) payload.sessionId = sessionId
-        for (const key of stickyKeys) stickyRouter.bind(key, payload)
-      }
-      const leaveSticky = () => {
-        if (!ownsPin || !picked.sessionKey) return
-        try {
-          sessions?.drop?.(vm.id, picked.sessionKey)
-        } catch {}
-        for (const key of stickyKeys) stickyRouter?.unbind?.(key)
-      }
-      let attemptKind = 'failed'
-      try {
-        const localExit = isLocalEgressProxy(vm.proxy)
-        const written = writeCfg(projectRoot, vm, {
-          // Same rule as slot start: a node on local egress must leave through
-          // that node's forwarder, not the control plane's deployment proxy.
-          proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
-          proxyRequired: true,
-          routing,
-        })
-        const ready = await ensure(execFor(projectRoot, vm))
-        if (!ready?.ok) {
-          // Kernel init failed: this seat goes back and the next candidate is re-admitted.
-          last = {
-            ok: false,
-            status: 503,
-            committed: false,
-            body: {
-              error: {
-                type: 'api_error',
-                code: 'codex_kernel_unavailable',
-                message: `Codex kernel 未就绪（${ready?.reason || 'not_ready'}）。GPT 槽走独立 kernel，不是 wrap cli-hop。`,
-              },
+
+      startAttempt(vm)
+      const localExit = isLocalEgressProxy(vm.proxy)
+      const written = writeCfg(projectRoot, vm, {
+        proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
+        proxyRequired: true,
+        routing,
+      })
+      const ready = await ensure(execFor(projectRoot, vm))
+      if (!ready?.ok) {
+        last = {
+          ok: false,
+          status: 503,
+          committed: false,
+          body: {
+            error: {
+              type: 'api_error',
+              code: 'codex_kernel_unavailable',
+              message: `Codex kernel 未就绪（${ready?.reason || 'not_ready'}）。GPT 槽走独立 kernel，不是 wrap cli-hop。`,
             },
+          },
+        }
+        finishAttempt(last)
+        if (!res.headersSent) {
+          const sw = await switchCodexNode({
+            http_status: 503,
+            error_class: 'server5xx',
+            error_signature: 'codex_kernel_unavailable',
+            error_message: last.body.error.message,
+          })
+          if (sw.ok) continue
+          if (sw.aborted) {
+            logBag.final_state = 'cancelled'
+            return
           }
-          pickOpts.excluded.add(vm.id)
-          switches += 1
-          const willSwitch =
-            !res.headersSent && switches <= failoverBudget.maxSwitches && attempts < failoverBudget.maxAttempts
-          completeSeatAttempt({
-            upstreamStatus: 503,
-            errorScope: 'local',
-            action: willSwitch ? 'switch_account' : 'return_error',
-            downstreamCommitted: false,
-            terminalState: 'error',
-            errorCode: 'codex_kernel_unavailable',
-            usage: decision ? { codex_schedule: decision } : null,
-          })
-          if (!res.headersSent) {
-            if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts) break
-            continue
-          }
-          stats.errors++
-          logBag.error_code = 'codex_kernel_unavailable'
-          return json(res, 503, last.body)
+          if (sw.fatalErr) return respondCodexSchedulerError({ res, json, stats, logBag, err: sw.fatalErr })
+          break
         }
-        hops += 1
-        logBag.vm_id = vm.id
-        logBag.attempt_count += 1
-        logBag.usage_account_id = openaiUsageAccountId(searchCredentials(projectRoot, vm).accountId)
-        const chunks = []
-        const nameSseEvent = createResponsesSseEventNamer()
-        let responseServiceTier = null
-        let streamedUsage = null
-        let streamedImageUsage = null
-        let conversionError = null
-        const attemptStartedAt = Date.now()
-        const sessionOptions = {
-          boundSessionId: stickyBound?.sessionId || '',
-          boundVmId: stickyBound?.vmId || '',
-          vmId: vm.id,
-          accountId: vm.id,
-          firstUserIdentity,
-          clientIp: clientIp(req),
-          userAgent: req.headers?.['user-agent'] || '',
-          // Borrowing does not move the home pin, so the attempt clock cannot
-          // identify the borrower's session. Scope it to this home generation.
-          epoch:
-            picked.home === stickyBound?.vmId && stickyBound?.sessionId && vm.id !== picked.home
-              ? JSON.stringify([
-                  'codex-borrow',
-                  picked.sessionKey,
-                  stickyBound.vmId,
-                  stickyBound.sessionId,
-                  stickyBound.generation,
-                  vm.id,
-                ])
-              : `${attemptStartedAt}:${vm.id}:${hops}`,
-        }
-        // passthrough forwards an explicit inbound session verbatim; without
-        // one it still derives the deterministic seed instead of sending null.
-        const outboundSessionId =
-          sessionMode === 'passthrough'
-            ? inboundSession.session_id ||
-              resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: 'passthrough', officialClient: true })
-            : resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: sessionMode })
-        const session = {
-          session_id: outboundSessionId,
-          previous_response_id: inboundSession.previous_response_id,
-        }
-        logBag.outbound_session_id = sessionIdForLog(outboundSessionId)
-        let outboundBody = applyCodexRebuildBody(
-          { ...converted.body, ...(compatibleTools && { tools: compatibleTools }), stream: true },
-          outboundSessionId,
-          sessionMode,
-        )
-        const outboundHeaders = codexKernelHeaders(req.headers, outboundBody, session)
-        if (captureOutbound) logBag.outbound_body = outboundBody
-        logBag.outbound_headers = redactHeaders(outboundHeaders)
-        let hopEmitted = false
-        const runHop = () =>
-          runCodexKernelHop({
-            hop,
-            args: {
-              exec: execFor(projectRoot, vm),
-              signal: gone.signal,
-              timeoutMs: cfg?.limits?.upstream_timeout_ms ?? 600_000,
-              idleTimeoutMs: resolveStreamIdleTimeoutMs(routing, cfg),
-              routing,
-              redactionPrincipal: req.apiKeyRecord?.id || (req.apiKeyKind === 'master' ? 'master' : ''),
-              redactionSession: String(req.headers?.['x-session-id'] || inboundSession.session_id || ''),
-              gatewayRequestId: res?._kinRequestId || null,
-              body: outboundBody,
-              reqHeaders: req.headers,
-              forwardLifecycle: stream && protocol === 'openai.responses',
-              envelope: {
-                body: outboundBody,
-                headers: outboundHeaders,
-                stream: true,
-                session,
-                options: { ...codexKernelRequestOptions(routing, vm), installation_id: written?.installationId },
-              },
-            },
-            onReasoningFallback: ({ body: retryBody }) => {
-              if (captureOutbound) logBag.outbound_body = retryBody
-            },
-            onEvent: async (line) => {
-              hopEmitted = true
-              if (conversionError) return
-              const tier = serviceTierFromSseLine(line)
-              if (tier) responseServiceTier = tier
-              const seen = usageFromSseLine(line)
-              if (seen) streamedUsage = mergeUsage(streamedUsage, seen)
-              const imageGen = imageGenUsageFromSseLine(line)
-              if (imageGen) streamedImageUsage = imageGen
-              if (!stream || useGoEgress) {
-                chunks.push(line)
-                return
-              }
-              if (!res.headersSent) writeSSEHeaders(res)
-              if (protocol !== 'openai.responses') {
-                try {
-                  const mapped =
-                    protocol === 'anthropic.messages'
-                      ? responsesSseToAnthropicEvents(line, anthropicSse)
-                      : responsesSseToChatChunk(line, 'codex', chatSse)
-                  if (mapped) res.write(mapped)
-                } catch (error) {
-                  if (error.code !== 'tool_arguments_mismatch') throw error
-                  conversionError = { type: 'upstream_protocol_error', code: error.code, message: error.message }
-                  res.write(
-                    protocol === 'anthropic.messages'
-                      ? `event: error\ndata: ${JSON.stringify({ type: 'error', error: conversionError })}\n\n`
-                      : `data: ${JSON.stringify({ error: conversionError })}\n\ndata: [DONE]\n\n`,
-                  )
-                }
-                return
-              }
-              const named = nameSseEvent(line)
-              if (named) res.write(named)
-            },
-          })
-        const runAttempt = async () => {
-          let result = await runHop()
-          gatewayOutcomeUnknown ||= gatewayRetryDecision(result) === 'outcome-unknown'
-          let policyRefusal = afterHop?.(result)
-          const error = result?.body?.error
-          if (
-            !compatibleTools &&
-            !policyRefusal &&
-            !result?.ok &&
-            Number(result?.status) === 400 &&
-            error?.code === 'invalid_json_schema' &&
-            /^Invalid schema for 'tools\[\d+\]\.parameters': Unsatisfiable schema:/.test(error.message || '') &&
-            !result.committed &&
-            !result.transportError &&
-            !hopEmitted &&
-            !res.headersSent &&
-            !gone.signal.aborted &&
-            attempts < failoverBudget.maxAttempts
-          ) {
-            compatibleTools = codexCompatibleFunctionTools(outboundBody.tools)
-            if (compatibleTools) {
-              attempts += 1
-              logBag.attempt_count += 1
-              outboundBody = { ...outboundBody, tools: compatibleTools }
-              if (captureOutbound) logBag.outbound_body = outboundBody
-              result = await runHop()
-              gatewayOutcomeUnknown ||= gatewayRetryDecision(result) === 'outcome-unknown'
-              policyRefusal = afterHop?.(result)
-            }
-          }
-          return { result, policyRefusal }
-        }
-        let { result, policyRefusal } = await runAttempt()
-        // A transient seat-local failure gets the same account up to N retries
-        // before the request spends a switch. 401/403/429 are never retried here:
-        // they are credential/account state and must move to another seat.
-        let sameAccountRetries = result?.transport_retried || result?.reasoning_history_retried ? 1 : 0
-        while (
-          !policyRefusal &&
-          sameAccountRetries < failoverBudget.maxSameAccountRetries &&
-          attempts < failoverBudget.maxAttempts &&
-          isRetryableSameCodexAccount(result, {
-            headersSent: res.headersSent || hopEmitted,
-            conversionError,
-            signal: gone.signal,
-          })
-        ) {
-          sameAccountRetries += 1
-          attempts += 1
-          hops += 1
-          logBag.attempt_count += 1
-          logBag.codex_same_account_retried = sameAccountRetries
-          await new Promise((resolve) => setTimeout(resolve, sameRetryDelayMs))
-          hopEmitted = false
-          const retried = await runAttempt()
-          result = retried.result
-          policyRefusal = retried.policyRefusal
-        }
-        // The log and total duration share ingress time; pool scoring keeps hop TTFT.
-        logBag.first_token_ms = Number.isFinite(result?.firstTokenAt)
-          ? Math.max(0, result.firstTokenAt - requestStartedAt)
-          : (result?.ttftMs ?? null)
-        logBag.first_byte_ms = Number.isFinite(result?.firstByteAt)
-          ? Math.max(0, result.firstByteAt - requestStartedAt)
-          : (result?.firstByteMs ?? null)
-        logBag.generation_ms = result?.generationMs ?? null
-        if (conversionError) {
-          result.ok = false
-          result.status = 502
-          result.terminalState = 'incomplete'
-          result.body = { error: conversionError }
-        }
-        ingestCodexHop(projectRoot, vm.id, result, Date.now(), normalizeCodexRouting(routing.codex).quota)
-        if (result?.hopRequestId) {
-          logBag.hop_meta = { ...logBag.hop_meta, hop_request_id: result.hopRequestId }
-        }
-        if (result?.transport_retried) logBag.transport_retried = true
-        if (result?.reasoning_history_retried) {
-          logBag.attempt_count += 1
-          logBag.reasoning_history_retried = true
-        }
-        last = result
-        const hopUsage = result.usage || result.body?.usage || result.body?.response?.usage || null
-        const preferredUsage = preferUsage(hopUsage, streamedUsage)
-        const usage = mergeUsage(preferredUsage === hopUsage ? streamedUsage : hopUsage, preferredUsage)
-        const delivered = !policyRefusal && !conversionError && result?.ok
-        if (delivered) {
-          attemptKind = 'succeeded'
-          bindSticky(outboundSessionId)
-          // Billing follows the tier actually sent (codex-proxy-rs contract). The upstream
-          // echo is kept apart because it may differ from the requested tier.
-          const serviceTier = normalizeServiceTier(outboundBody.service_tier)
-          logBag.upstream_service_tier = responseServiceTier
-          const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: serviceTier } : usage)
-          logBag.usage = logged
-          const imageUsage =
-            result.body?.tool_usage?.image_gen || result.body?.response?.tool_usage?.image_gen || streamedImageUsage
-          if (imageUsage) logBag.image_usage = imageUsage
-          logBag.input_tokens = logged?.input_tokens ?? null
-          logBag.output_tokens = logged?.output_tokens ?? null
-          logBag.cache_read_tokens = logged?.cache_read_input_tokens ?? logged?.cache_read_tokens ?? null
-          logBag.cache_creation_tokens = logged?.cache_creation_input_tokens ?? logged?.cache_creation_tokens ?? null
-          reportOpenAIAttempt(vm.id, 'succeeded', result.ttftMs ?? null)
-          logBag.final_state = result.terminalState || 'verified'
-          logBag.stop_reason = result.body?.incomplete_details?.reason || null
-          logBag.upstream_model = converted.body.model
-          if (hops > 1) logBag.codex_failed_over = true
-          const attemptUsage = logged
-            ? { ...logged, ...(decision ? { codex_schedule: decision } : {}) }
-            : decision
-              ? { codex_schedule: decision }
-              : null
-          const completeOk = (status = result?.status ?? 200, terminalState = logBag.final_state) =>
-            completeSeatAttempt({
-              upstreamStatus: status,
-              errorScope: null,
-              action: 'ok',
-              cooldownUntil: null,
-              downstreamCommitted: true,
-              terminalState,
-              usage: attemptUsage,
-              ttftMs: result?.ttftMs ?? null,
-              hopRequestId: result?.hopRequestId ?? null,
+        await releaseActiveLeaseNow({ outcome: 'error', http_status: 503, error_class: 'server5xx' })
+        stats.errors++
+        logBag.error_code = 'codex_kernel_unavailable'
+        return json(res, 503, last.body)
+      }
+
+      hops += 1
+      logBag.vm_id = vm.id
+      logBag.attempt_count += 1
+      const upstreamAccountId = searchCredentials(projectRoot, vm).accountId
+      logBag.usage_account_id = openaiUsageAccountId(upstreamAccountId)
+      const chunks = []
+      const nameSseEvent = createResponsesSseEventNamer()
+      let responseServiceTier = null
+      let streamedUsage = null
+      let streamedImageUsage = null
+      let conversionError = null
+      const outboundSessionId =
+        sessionMode === 'passthrough'
+          ? inboundSession.session_id ||
+            resolveOutboundSessionId(callerSession, {
+              mode: 'passthrough',
+              officialClient: true,
+              accountId: vm.id,
+              firstUserIdentity,
+              clientIp: clientIp(req),
+              userAgent: req.headers?.['user-agent'] || '',
             })
-          if (!stream) {
-            if (useGoEgress) {
-              const tc = await transcodeWithProtoFront({
-                cfg: cfg || { paths: { project: projectRoot } },
-                upstreamProtocol: 'openai.responses',
-                inboundProtocol: protocol,
-                model: converted.body.model,
-                stream: false,
-                payload: chunks.join(''),
-              })
-              if (tc?.ok && tc.body) {
-                completeOk()
-                return json(res, 200, JSON.parse(tc.body))
+          : rebuildOutboundSession({
+              identity: outboundIdentity,
+              epoch: JSON.stringify([vm.id, upstreamAccountId]),
+            })
+      const session = {
+        session_id: outboundSessionId,
+        previous_response_id: inboundSession.previous_response_id,
+      }
+      logBag.outbound_session_id = sessionIdForLog(outboundSessionId)
+      // OpenAI / Codex nodes strictly enforce passthrough (zero Anthropic prompt injection).
+      let outboundBody = applyCodexRebuildBody(
+        { ...converted.body, ...(compatibleTools && { tools: compatibleTools }), stream: true },
+        outboundSessionId,
+        sessionMode,
+      )
+      const outboundHeaders = codexKernelHeaders(req.headers, outboundBody, session)
+      if (captureOutbound) logBag.outbound_body = outboundBody
+      logBag.outbound_headers = redactHeaders(outboundHeaders)
+      let hopEmitted = false
+      let clientFirstWriteMs = null
+      const hopExec = ready?.health
+        ? { ...execFor(projectRoot, vm), workerStatus: ready.health }
+        : execFor(projectRoot, vm)
+      const wsReplay =
+        req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
+      const recordTimingAttempt = (attemptResult) => {
+        gatewayOutcomeUnknown ||= gatewayRetryDecision(attemptResult) === 'outcome-unknown'
+        const firstTextMs = Number.isFinite(attemptResult?.firstTokenAt)
+          ? Math.max(0, attemptResult.firstTokenAt - requestStartedAt)
+          : (attemptResult?.ttftMs ?? null)
+        const firstByteMs = Number.isFinite(attemptResult?.firstByteAt)
+          ? Math.max(0, attemptResult.firstByteAt - requestStartedAt)
+          : (attemptResult?.firstByteMs ?? null)
+        codexTimingAttempts.push({
+          kernel_request_id: attemptResult?.hopRequestId || null,
+          vm_id: vm.id,
+          status: attemptResult?.status ?? null,
+          upstream_sent: upstreamSentOf(attemptResult) || null,
+          upstream: attemptResult?.turnTiming || null,
+          ...(attemptResult?.udsPacked ? { uds_packed: attemptResult.udsPacked } : {}),
+          ...(attemptResult?.upstreamError ? { upstream_error: attemptResult.upstreamError } : {}),
+          node: {
+            first_byte_ms: firstByteMs,
+            first_text_ms: firstTextMs,
+            first_generated_event_type: attemptResult?.nodeTiming?.firstGeneratedEventType || null,
+            first_release_type: attemptResult?.nodeTiming?.firstReleaseType || null,
+            client_first_write_ms: clientFirstWriteMs,
+            client_first_write_source_type: attemptResult?.nodeTiming?.clientFirstWriteSourceType || null,
+          },
+        })
+        logBag.hop_meta = {
+          ...logBag.hop_meta,
+          codex_vm_timing: { attempts: codexTimingAttempts },
+        }
+      }
+      const runHop = () =>
+        runCodexKernelHop({
+          hop,
+          onAttempt: recordTimingAttempt,
+          args: {
+            exec: hopExec,
+            signal: gone.signal,
+            timeoutMs: cfg?.limits?.upstream_timeout_ms ?? 600_000,
+            idleTimeoutMs: resolveStreamIdleTimeoutMs(routing, cfg),
+            routing,
+            redactionPrincipal: req.apiKeyRecord?.id || (req.apiKeyKind === 'master' ? 'master' : ''),
+            redactionSession: String(req.headers?.['x-session-id'] || inboundSession.session_id || ''),
+            gatewayRequestId: res?._kinRequestId || null,
+            onInterruptReady: req?._onCodexInterruptReady,
+            forwardLifecycle: stream && protocol === 'openai.responses',
+            body: outboundBody,
+            envelope: {
+              body: outboundBody,
+              headers: outboundHeaders,
+              stream: true,
+              session,
+              options: {
+                ...codexKernelRequestOptions(routing, vm),
+                installation_id: written?.installationId,
+                ...(wsReplay ? { ws_replay: wsReplay } : {}),
+              },
+            },
+          },
+          onReasoningFallback: ({ body: retryBody }) => {
+            if (captureOutbound) logBag.outbound_body = retryBody
+          },
+          onEvent: async (line) => {
+            hopEmitted = true
+            markCommitted()
+            if (conversionError) return
+            const tier = serviceTierFromSseLine(line)
+            if (tier) responseServiceTier = tier
+            const seen = usageFromSseLine(line)
+            if (seen) streamedUsage = mergeUsage(streamedUsage, seen)
+            const imageGen = imageGenUsageFromSseLine(line)
+            if (imageGen) streamedImageUsage = imageGen
+            if (!stream || useGoEgress) {
+              chunks.push(line)
+              return
+            }
+            if (!res.headersSent) writeSSEHeaders(res)
+            if (protocol !== 'openai.responses') {
+              try {
+                const mapped =
+                  protocol === 'anthropic.messages'
+                    ? responsesSseToAnthropicEvents(line, anthropicSse)
+                    : responsesSseToChatChunk(line, 'codex', chatSse)
+                if (mapped) {
+                  if (clientFirstWriteMs == null) clientFirstWriteMs = Math.max(0, Date.now() - requestStartedAt)
+                  res.write(mapped)
+                }
+              } catch (error) {
+                if (error.code !== 'tool_arguments_mismatch') throw error
+                conversionError = { type: 'upstream_protocol_error', code: error.code, message: error.message }
+                if (clientFirstWriteMs == null) clientFirstWriteMs = Math.max(0, Date.now() - requestStartedAt)
+                res.write(
+                  protocol === 'anthropic.messages'
+                    ? `event: error\ndata: ${JSON.stringify({ type: 'error', error: conversionError })}\n\n`
+                    : `data: ${JSON.stringify({ error: conversionError })}\n\ndata: [DONE]\n\n`,
+                )
               }
+              return
             }
-            if (protocol === 'openai.responses' && result.body?.status === 'incomplete') {
-              completeOk()
-              return json(res, 200, result.body)
+            const named = nameSseEvent(line)
+            if (named) {
+              if (clientFirstWriteMs == null) clientFirstWriteMs = Math.max(0, Date.now() - requestStartedAt)
+              res.write(named)
             }
-            let body
-            try {
-              const assembled = assembleCodexBodyFromSse(chunks, result.body || {})
-              body = assembled
-              if (protocol !== 'openai.responses') {
-                const message = codexBodyToAnthropicMessage(assembled, converted.body.model)
-                body =
-                  protocol === 'openai.chat'
-                    ? fromClaudeToOpenAIChat(message, converted.body.model)
-                    : protocol === 'openai.completions'
-                      ? fromClaudeToOpenAICompletions(message, converted.body.model)
-                      : message
-              }
-            } catch (error) {
-              if (!isToolArgumentsError(error)) throw error
-              stats.errors++
-              logBag.error_code = error.code
-              logBag.final_state = 'incomplete'
-              completeSeatAttempt({
-                upstreamStatus: 502,
-                errorScope: 'upstream',
-                action: 'return_error',
-                downstreamCommitted: false,
-                terminalState: 'incomplete',
-                errorCode: error.code,
-                ttftMs: result?.ttftMs ?? null,
-                hopRequestId: result?.hopRequestId ?? null,
-                usage: attemptUsage,
-              })
-              return json(res, 502, {
-                error: { type: 'upstream_protocol_error', code: error.code, message: error.message },
-              })
-            }
-            completeOk()
-            return json(res, 200, body)
+          },
+        })
+
+      const runAttempt = async () => {
+        let result = await runHop()
+        let policyRefusal = afterHop?.(result, { blockSessionOn400: false })
+        const error = result?.body?.error
+        if (
+          !compatibleTools &&
+          !policyRefusal &&
+          !result?.ok &&
+          Number(result?.status) === 400 &&
+          error?.code === 'invalid_json_schema' &&
+          /^Invalid schema for 'tools\[\d+\]\.parameters': Unsatisfiable schema:/.test(error.message || '') &&
+          !result.committed &&
+          !result.transportError &&
+          !hopEmitted &&
+          !res.headersSent &&
+          !gone.signal.aborted &&
+          attempts < failoverBudget.maxAttempts
+        ) {
+          compatibleTools = codexCompatibleFunctionTools(outboundBody.tools)
+          if (compatibleTools) {
+            attempts += 1
+            logBag.attempt_count += 1
+            outboundBody = { ...outboundBody, tools: compatibleTools }
+            if (captureOutbound) logBag.outbound_body = outboundBody
+            result = await runHop()
+            policyRefusal = afterHop?.(result, { blockSessionOn400: false })
           }
+        }
+        return { result, policyRefusal }
+      }
+
+      let { result, policyRefusal } = await runAttempt()
+      let sameAccountRetries = result?.transport_retried || result?.reasoning_history_retried ? 1 : 0
+      while (
+        !policyRefusal &&
+        sameAccountRetries < failoverBudget.maxSameAccountRetries &&
+        attempts < failoverBudget.maxAttempts &&
+        isRetryableSameCodexAccount(result, {
+          headersSent: res.headersSent || hopEmitted,
+          conversionError,
+          signal: gone.signal,
+        })
+      ) {
+        sameAccountRetries += 1
+        attempts += 1
+        hops += 1
+        logBag.attempt_count += 1
+        logBag.codex_same_account_retried = sameAccountRetries
+        await new Promise((resolve) => setTimeout(resolve, sameRetryDelayMs))
+        hopEmitted = false
+        const retried = await runAttempt()
+        result = retried.result
+        policyRefusal = retried.policyRefusal
+      }
+
+      logBag.first_token_ms = Number.isFinite(result?.firstTokenAt)
+        ? Math.max(0, result.firstTokenAt - requestStartedAt)
+        : (result?.ttftMs ?? null)
+      logBag.first_byte_ms = Number.isFinite(result?.firstByteAt)
+        ? Math.max(0, result.firstByteAt - requestStartedAt)
+        : (result?.firstByteMs ?? null)
+      logBag.generation_ms = result?.generationMs ?? null
+      if (conversionError) {
+        result.ok = false
+        result.status = 502
+        result.terminalState = 'incomplete'
+        result.body = { error: conversionError }
+      }
+      ingestCodexHop(projectRoot, vm.id, result, Date.now(), normalizeCodexRouting(routing.codex).quota)
+      if (result?.hopRequestId) {
+        logBag.hop_meta = { ...logBag.hop_meta, hop_request_id: result.hopRequestId }
+      }
+      if (result?.transport_retried) logBag.transport_retried = true
+      if (result?.reasoning_history_retried) {
+        logBag.attempt_count += 1
+        logBag.reasoning_history_retried = true
+      }
+      last = result
+      const hopUsage = result.usage || result.body?.usage || result.body?.response?.usage || null
+      const preferredUsage = preferUsage(hopUsage, streamedUsage)
+      const usage = mergeUsage(preferredUsage === hopUsage ? streamedUsage : hopUsage, preferredUsage)
+      const delivered = !policyRefusal && !conversionError && result?.ok
+      finishAttempt(result, usage, delivered ? null : result?.terminalState || 'failed')
+
+      if (delivered) {
+        const serviceTier = normalizeServiceTier(outboundBody.service_tier)
+        logBag.upstream_service_tier = responseServiceTier
+        const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: serviceTier } : usage)
+        logBag.usage = logged
+        const imageUsage =
+          result.body?.tool_usage?.image_gen || result.body?.response?.tool_usage?.image_gen || streamedImageUsage
+        if (imageUsage) logBag.image_usage = imageUsage
+        logBag.input_tokens = logged?.input_tokens ?? null
+        logBag.output_tokens = logged?.output_tokens ?? null
+        logBag.cache_read_tokens = logged?.cache_read_input_tokens ?? logged?.cache_read_tokens ?? null
+        logBag.cache_creation_tokens = logged?.cache_creation_input_tokens ?? logged?.cache_creation_tokens ?? null
+        logBag.final_state = result.terminalState || 'verified'
+        logBag.stop_reason = result.body?.incomplete_details?.reason || null
+        logBag.upstream_model = converted.body.model
+        if (hops > 1) logBag.codex_failed_over = true
+
+        if (activeLeaseId) {
+          await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
+        }
+        const totalTokens = Number(logged?.input_tokens || 0) + Number(logged?.output_tokens || 0)
+        await releaseActiveLeaseNow({
+          outcome: 'ok',
+          http_status: 200,
+          ...(Number.isFinite(result?.ttftMs) ? { ttft_ms: Math.max(0, Math.round(result.ttftMs)) } : {}),
+          ...(totalTokens > 0 ? { tokens_used: totalTokens } : {}),
+        })
+
+        if (!stream) {
           if (useGoEgress) {
             const tc = await transcodeWithProtoFront({
               cfg: cfg || { paths: { project: projectRoot } },
               upstreamProtocol: 'openai.responses',
               inboundProtocol: protocol,
               model: converted.body.model,
-              stream: true,
+              stream: false,
               payload: chunks.join(''),
             })
-            if (!res.headersSent) writeSSEHeaders(res)
-            if (tc?.ok && tc.body) res.write(tc.body)
-            completeOk()
-            return res.end()
+            if (tc?.ok && tc.body) return json(res, 200, JSON.parse(tc.body))
           }
-          if (!res.headersSent) writeSSEHeaders(res)
-          completeOk()
-          return res.end()
-        }
-        reportOpenAIAttempt(vm.id, attemptKind, result?.ttftMs ?? null)
-        const failureHold = !policyRefusal && codexFailureHold(result)
-        if (failureHold) holdOpenAIAccount(vm.id, failureHold)
-        // Grant 死亡（OpenAI 吊销）：5 分钟内存 hold 挡不住轮转调度，必须落盘摘池，
-        // 面板才能显示「不可调度 · 凭证吊销」；与 claude 池 markVmRefreshError 同语义。
-        if (!policyRefusal && isCodexGrantDead(result)) {
+          if (protocol === 'openai.responses' && result.body?.status === 'incomplete')
+            return json(res, 200, result.body)
+          let assembledOut
           try {
-            persistCodexCredentialState(projectRoot, vm.id, { error: 'oauth_revoked' })
-            markCodexGrantDead(projectRoot, vm.id, {
-              description: result?.body?.error?.message || result?.body?.error?.code || null,
-              status: Number(result.status) || 0,
+            const assembled = assembleCodexBodyFromSse(chunks, result.body || {})
+            assembledOut = assembled
+            if (protocol !== 'openai.responses') {
+              const message = codexBodyToAnthropicMessage(assembled, converted.body.model)
+              assembledOut =
+                protocol === 'openai.chat'
+                  ? fromClaudeToOpenAIChat(message, converted.body.model)
+                  : protocol === 'openai.completions'
+                    ? fromClaudeToOpenAICompletions(message, converted.body.model)
+                    : message
+            }
+          } catch (error) {
+            if (!isToolArgumentsError(error)) throw error
+            stats.errors++
+            logBag.error_code = error.code
+            logBag.final_state = 'incomplete'
+            return json(res, 502, {
+              error: { type: 'upstream_protocol_error', code: error.code, message: error.message },
             })
-          } catch {
-            /* 写盘 best-effort；内存 hold 已在 */
           }
+          return json(res, 200, assembledOut)
         }
-        const failUsage = decision ? { codex_schedule: decision } : null
-        if (policyRefusal && policyRefusal !== 'upstream:billing_refusal') {
-          stats.errors++
-          const error = upstreamRiskClientError(policyRefusal, res._kinRequestId)
-          logBag.error_code = error.body.error.code
-          logBag.upstream_status = result?.status ?? null
-          completeSeatAttempt({
-            upstreamStatus: result?.status ?? null,
-            errorScope: 'policy',
-            action: 'return_error',
-            cooldownUntil: null,
-            downstreamCommitted: Boolean(res.headersSent || hopEmitted || result?.committed),
-            terminalState: result?.terminalState || 'error',
-            errorCode: error.body.error.code,
-            ttftMs: result?.ttftMs ?? null,
-            hopRequestId: result?.hopRequestId ?? null,
-            usage: failUsage,
+        if (useGoEgress) {
+          const tc = await transcodeWithProtoFront({
+            cfg: cfg || { paths: { project: projectRoot } },
+            upstreamProtocol: 'openai.responses',
+            inboundProtocol: protocol,
+            model: converted.body.model,
+            stream: true,
+            payload: chunks.join(''),
           })
-          if (!res.headersSent && !hopEmitted) return json(res, error.status, error.body)
-          if (protocol === 'anthropic.messages') res.write(buildAnthropicSseError(error.body.error))
-          else if (protocol !== 'openai.responses') res.write(`data: ${JSON.stringify(error.body)}\n\n`)
+          if (!res.headersSent) writeSSEHeaders(res)
+          if (tc?.ok && tc.body) res.write(tc.body)
           return res.end()
         }
-        if (res.headersSent || hopEmitted) {
-          stats.errors++
-          logBag.error_code = result?.body?.error?.code || 'codex_upstream'
-          logBag.upstream_status = result?.status || 0
-          logBag.final_state = result?.terminalState || 'incomplete'
-          completeSeatAttempt({
-            upstreamStatus: result?.status ?? null,
-            errorScope: 'upstream',
-            action: 'return_error',
-            cooldownUntil: failureHold?.until ?? null,
-            downstreamCommitted: true,
-            terminalState: logBag.final_state,
-            errorCode: logBag.error_code,
-            ttftMs: result?.ttftMs ?? null,
-            hopRequestId: result?.hopRequestId ?? null,
-            usage: failUsage,
-          })
-          if (stream) return res.end()
-          return json(res, result?.status >= 400 ? result.status : 502, result?.body)
-        }
-        if (!policyRefusal && isCodexFailoverError(result)) {
-          pickOpts.excluded.add(vm.id)
-          leaveSticky()
-          switches += 1
-          const willSwitch = switches <= failoverBudget.maxSwitches && attempts < failoverBudget.maxAttempts
-          completeSeatAttempt({
-            upstreamStatus: result?.status ?? null,
-            errorScope: 'upstream',
-            action: willSwitch ? 'switch_account' : 'return_error',
-            cooldownUntil: failureHold?.until ?? null,
-            downstreamCommitted: false,
-            terminalState: result?.terminalState || 'error',
-            errorCode: result?.body?.error?.code || result?.error_code || 'codex_upstream',
-            ttftMs: result?.ttftMs ?? null,
-            hopRequestId: result?.hopRequestId ?? null,
-            usage: failUsage,
-          })
-          if (!willSwitch) break
-          continue
-        }
-        completeSeatAttempt({
-          upstreamStatus: result?.status ?? null,
-          errorScope: policyRefusal ? 'policy' : 'upstream',
-          action: 'return_error',
-          cooldownUntil: failureHold?.until ?? null,
-          downstreamCommitted: Boolean(result?.committed),
-          terminalState: result?.terminalState || (gone.signal.aborted ? 'cancelled' : 'error'),
-          errorCode: result?.body?.error?.code || result?.error_code || 'codex_upstream',
-          ttftMs: result?.ttftMs ?? null,
-          hopRequestId: result?.hopRequestId ?? null,
-          usage: failUsage,
-        })
-        break
-      } finally {
-        if (!seatAttemptCompleted) {
-          completeSeatAttempt({
-            errorScope: 'local',
-            action: 'abort',
-            downstreamCommitted: Boolean(res.headersSent),
-            terminalState: gone.signal.aborted ? 'cancelled' : 'error',
-            usage: decision ? { codex_schedule: decision } : null,
-          })
-        }
-        lease.release()
-        if (claimsWindow) {
-          try {
-            sessions?.release?.(vm.id, picked.sessionKey, { gen: windowGen })
-          } catch {}
-        }
+        if (!res.headersSent) writeSSEHeaders(res)
+        return res.end()
       }
+
+      if (!policyRefusal && isCodexGrantDead(result)) {
+        try {
+          persistCodexCredentialState(projectRoot, vm.id, { error: 'oauth_revoked' })
+          markCodexGrantDead(projectRoot, vm.id, {
+            description: result?.body?.error?.message || result?.body?.error?.code || null,
+            status: Number(result.status) || 0,
+          })
+          rt.enqueueTelemetry?.([
+            {
+              node_key: formatNodeKey('codex_vm', vm.id),
+              schedulable: false,
+              unschedulable_reason: 'oauth_revoked',
+            },
+          ])
+        } catch {}
+      }
+
+      if (policyRefusal && policyRefusal !== 'upstream:billing_refusal') {
+        if (!gone.signal.aborted) recordFinal400?.(result)
+        await releaseActiveLeaseNow({ outcome: 'ok', http_status: Number(result?.status) || 400 })
+        stats.errors++
+        const error = upstreamRiskClientError(policyRefusal, res._kinRequestId)
+        logBag.error_code = error.body.error.code
+        logBag.upstream_status = result?.status ?? null
+        if (!res.headersSent && !hopEmitted) return json(res, error.status, error.body)
+        if (protocol === 'anthropic.messages') res.write(buildAnthropicSseError(error.body.error))
+        else if (protocol !== 'openai.responses') res.write(`data: ${JSON.stringify(error.body)}\n\n`)
+        return res.end()
+      }
+
+      const failureReport = buildCodexFailureReport(result)
+      if (res.headersSent || hopEmitted) {
+        if (!gone.signal.aborted) recordFinal400?.(result)
+        await releaseActiveLeaseNow({
+          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+          http_status: failureReport.http_status || undefined,
+          error_class: failureReport.error_class,
+          error_signature: failureReport.error_signature,
+          error_message: failureReport.error_message,
+          retry_after_sec: failureReport.retry_after_sec,
+        })
+        stats.errors++
+        logBag.error_code = result?.body?.error?.code || 'codex_upstream'
+        logBag.upstream_status = result?.status || 0
+        logBag.final_state = result?.terminalState || 'incomplete'
+        if (stream) return res.end()
+        return json(res, result?.status >= 400 ? result.status : 502, result?.body)
+      }
+
+      if (!policyRefusal && isCodexFailoverError(result)) {
+        const sw = await switchCodexNode(failureReport)
+        if (sw.ok) continue
+        if (sw.aborted) {
+          logBag.final_state = 'cancelled'
+          return
+        }
+        if (sw.fatalErr) return respondCodexSchedulerError({ res, json, stats, logBag, err: sw.fatalErr })
+        break
+      }
+
+      await releaseActiveLeaseNow({
+        outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+        http_status: failureReport.http_status || undefined,
+        error_class: failureReport.error_class,
+        error_signature: failureReport.error_signature,
+        error_message: failureReport.error_message,
+        retry_after_sec: failureReport.retry_after_sec,
+      })
+      break
     }
   } finally {
+    finishAttempt(last, null, gone.signal.aborted ? 'cancelled' : 'failed')
+    if (activeLeaseId) {
+      await releaseActiveLeaseNow({
+        outcome: gone.signal.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
+      })
+    }
     gone.settle()
   }
+
+  if (last && !last.ok && !gone.signal.aborted) recordFinal400?.(last)
   stats.errors++
   logBag.error_code = last?.body?.error?.code || 'codex_upstream'
   logBag.error_message ||= last?.body?.error?.message || null
   logBag.upstream_status = last?.status || 0
-  const resolvedPin = pinVmId === undefined ? pinnedVmIdFromRequest(req) : pinVmId
-  res._kinGatewayRetry = gatewayRetryDecision(
-    { ...last, gatewayOutcomeUnknown },
-    {
-      stateBound:
-        !!inboundSession.previous_response_id || !!resolvedPin || !!headerString(req.headers, 'x-codex-turn-state'),
-    },
-  )
+  res._kinGatewayRetry = gatewayRetryDecision({ ...last, gatewayOutcomeUnknown }, { stateBound })
   return json(res, last?.status || 502, last?.body || { error: { type: 'api_error', code: 'codex_upstream' } })
 }
 
-/** No seat was admitted and nothing ran: say which gate stopped the request. */
-function rejectCodexAdmission({ req, res, json, stats, logBag, picked, model, pinVmId = undefined }) {
-  stats.errors++
-  logBag.error_code = picked.error || 'no_codex_vm'
-  const resolvedPin = pinVmId === undefined ? pinnedVmIdFromRequest(req) : pinVmId
-  res._kinGatewayRetry =
-    headerString(req.headers, 'x-codex-turn-state') || resolvedPin ? 'never' : poolAdmissionRetry(logBag.error_code)
-  if (picked.error === 'platform_mismatch') {
-    return json(res, 400, {
-      error: {
-        type: 'invalid_request_error',
-        code: 'platform_mismatch',
-        message: `vm '${picked.pin}' is not a GPT slot`,
-      },
-    })
-  }
-  if (picked.error === 'key_group_mismatch') {
-    return json(res, 403, {
-      error: {
-        type: 'permission_error',
-        code: 'key_group_mismatch',
-        message: '此密钥不能调用 openai',
-      },
-    })
-  }
-  if (picked.error === 'vm_pool_unavailable') {
-    return json(res, 403, {
-      error: {
-        type: 'permission_error',
-        code: 'vm_pool_unavailable',
-        message: picked.message || '账号池不可用',
-      },
-    })
-  }
-  if (picked.error === 'model_not_allowed') {
-    return json(res, 400, {
-      error: {
-        type: 'invalid_request_error',
-        code: 'model_not_allowed',
-        message: `model '${model || ''}' is not allowed on any GPT slot`,
-        param: 'model',
-      },
-    })
-  }
-  if (picked.error === 'response_not_portable') {
-    return json(res, 409, {
-      error: {
-        type: 'invalid_request_error',
-        code: 'response_not_portable',
-        message: 'previous_response_id 所在的 GPT 账号已不可用；该响应无法在其他账号继续，请携带完整上下文重新发起',
-      },
-    })
-  }
-  if (
-    picked.error === 'capacity_unavailable' ||
-    picked.error === 'session_window_full' ||
-    picked.error === 'pool_wait_queue_full'
-  ) {
-    // Queue-full has no retryAt. Every Codex pool_overloaded 429 still advertises >= 1s.
-    const waitMs = Number(picked.retryAt) - Date.now()
-    const retryAfterSec = Math.max(1, waitMs > 0 ? Math.ceil(waitMs / 1000) : 0)
-    if (!res.headersSent) res.setHeader?.('retry-after', String(retryAfterSec))
-    return json(res, 429, {
-      error: {
-        type: 'rate_limit_error',
-        code: 'pool_overloaded',
-        message: CLIENT_POOL_BUSY_MESSAGE,
-        details: { reason: picked.error },
-      },
-    })
-  }
-  if (picked.error === 'pool_resting') {
-    // Every slot is off-shift: 503 like the Claude pool, timed to the first window open.
-    const waitMs = Number(picked.retryAt) - Date.now()
-    if (!res.headersSent) res.setHeader?.('retry-after', String(Math.max(1, Math.ceil(waitMs / 1000) || 1)))
-    return json(res, 503, {
-      error: {
-        type: 'api_error',
-        code: ErrorCode.POOL_UNAVAILABLE,
-        message: CLIENT_POOL_UNAVAILABLE_MESSAGE,
-        details: { reason: 'pool_resting' },
-      },
-    })
-  }
-  if (picked.error === 'quota_exhausted') {
-    return json(res, 503, {
-      error: { type: 'api_error', code: 'quota_exhausted', message: 'OpenAI 号池额度已耗尽' },
-    })
-  }
-  return json(res, 503, {
-    error: { type: 'api_error', code: picked.error || 'no_codex_vm', message: 'no Codex kernel VM is configured' },
-  })
-}
-
-// Codex web search (`web.run`) is a plain JSON POST to `{base_url}/alpha/search`. Responses-Lite
-// models (gpt-6.1-sol, gpt-6-astra) have no hosted web_search tool, and the CLI fails the whole
-// turn on a non-2xx answer, so a missing route breaks every turn that searches.
 const CODEX_SEARCH_TIMEOUT_MS = 120000
-// The backend answers "Unknown parameter" for these.
 const CODEX_SEARCH_DROP_FIELDS = Object.freeze(['prompt_cache_key', 'prompt_cache_retention', 'store'])
 const searchRefreshes = new Map()
 
@@ -2006,36 +1716,30 @@ function searchCredentials(projectRoot, vm) {
   }
 }
 
-/**
- * Access token to retry with after a 401/403. The kernel refreshes the same rotating
- * refresh token on its own, so first adopt a token it wrote meanwhile; otherwise refresh
- * once per slot, shared by concurrent callers.
- */
-/**
- * Refresh the search/images access token once per slot, shared by concurrent callers.
- * Resolves the new access token, '' when refresh is impossible/failed, or
- * `grant-dead:<code>` when the token endpoint itself answered revocation
- * (`oauth_revoked`) — the caller parks the slot instead of silently failing.
- */
 function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl, refresh }) {
   const now = searchCredentials(projectRoot, vm)
   if (now.access && now.access !== usedAccess) return now.access
   if (!now.refresh) return ''
   let pending = searchRefreshes.get(vm.id)
   if (!pending) {
-    pending = (async () => {
-      const tok = await refresh({ refreshToken: now.refresh, proxyUrl, fetchImpl })
-      // 吊销定论穿透共享缓存：并发等同一个 pending 的调用方都能看到 grant death。
+    pending = withCredentialRefreshLock(`codex:${vm.id}`, async () => {
+      const again = searchCredentials(projectRoot, vm)
+      if (again.access && again.access !== usedAccess) return again.access
+      const tok = await refresh({ refreshToken: again.refresh || now.refresh, proxyUrl, fetchImpl })
       if (!tok?.ok && tok?.error === 'oauth_revoked') return `grant-dead:${tok.error}`
       if (!tok?.ok || !tok.access_token) return ''
+      const latest = readCodexAccounts(projectRoot, vm.id)[0] || {}
+      if (latest.refresh_token && latest.refresh_token !== (again.refresh || now.refresh)) {
+        return latest.access_token || tok.access_token
+      }
       upsertCodexAccount(projectRoot, vm.id, {
         access_token: tok.access_token,
-        refresh_token: tok.refresh_token || now.refresh,
-        id_token: tok.id_token || now.first.id_token,
-        expires_at: tok.expires_at || now.first.expires_at,
+        refresh_token: tok.refresh_token || again.refresh || now.refresh,
+        id_token: tok.id_token || latest.id_token || now.first.id_token,
+        expires_at: tok.expires_at || latest.expires_at || now.first.expires_at,
       })
       return tok.access_token
-    })().finally(() => searchRefreshes.delete(vm.id))
+    }).finally(() => searchRefreshes.delete(vm.id))
     searchRefreshes.set(vm.id, pending)
   }
   return pending
@@ -2046,10 +1750,6 @@ function plainHeaders(headers) {
   return { ...(headers || {}) }
 }
 
-/**
- * One JSON POST to a Codex backend endpoint (search, images) on one slot.
- * Resolves `{ status, text, headers }`, or `{ status: 0, error }`.
- */
 async function postCodexJson({
   url,
   timeoutMs,
@@ -2066,7 +1766,6 @@ async function postCodexJson({
   const doFetch = fetchImpl || makeProxyFetch(proxyUrl, timeoutMs, { maxMs: timeoutMs })
   const creds = searchCredentials(projectRoot, vm)
   const send = async (access) => {
-    // Same identity as the slot's kernel; the backend wants originator, User-Agent and version to agree.
     const headers = {
       authorization: `Bearer ${access}`,
       'content-type': 'application/json',
@@ -2094,8 +1793,6 @@ async function postCodexJson({
   let out = creds.access ? await send(creds.access) : { status: 401 }
   if (out.status === 401 || out.status === 403) {
     const access = await refreshSearchAccess(projectRoot, vm, creds.access, { proxyUrl, fetchImpl, refresh })
-    // Token 端点自己答了吊销：落盘摘池（合成 401 无响应体，词表判定走不到，
-    // 必须在这里短路），死号不再被 search/images 每轮换槽烧刷新 401。
     if (typeof access === 'string' && access.startsWith('grant-dead:')) {
       try {
         persistCodexCredentialState(projectRoot, vm.id, { error: 'oauth_revoked' })
@@ -2117,10 +1814,6 @@ function isSearchFailover(out) {
   return status === 0 || status === 401 || status === 402 || status === 403 || status === 429 || status >= 500
 }
 
-/**
- * search/images JSON 端点的 grant-death 写盘（与主请求路径同语义）：
- * 401 响应体命中吊销文案 → 落盘摘池，防止死号继续换槽烧上游 401。
- */
 export function parkCodexGrantDeadIfHit(projectRoot, vmId, last) {
   if (Number(last?.status) !== 401) return
   const parsed = parseJson(last.text)
@@ -2131,9 +1824,7 @@ export function parkCodexGrantDeadIfHit(projectRoot, vmId, last) {
       description: parsed?.error?.message || parsed?.error?.code || null,
       status: last.status,
     })
-  } catch {
-    /* 写盘 best-effort；换槽逻辑继续 */
-  }
+  } catch {}
 }
 
 function parseJson(text) {
@@ -2144,11 +1835,6 @@ function parseJson(text) {
   }
 }
 
-/**
- * POST /v1/alpha/search for Codex web search. Not inference: no session window, sticky bind
- * or latency report, but the call holds a seat on the slot it runs on. Auth/quota/rate-limit
- * failures move to the next GPT slot; anything else is the backend's answer, passed through.
- */
 export async function handleCodexSearch({
   req,
   res,
@@ -2158,9 +1844,13 @@ export async function handleCodexSearch({
   json,
   routing = {},
   projectRoot,
-  stickyRouter = null,
   ops = {},
+  keyScope = null,
   ownerScope = null,
+  poolAccess = null,
+  originPoolId = null,
+  schedulerRuntime = null,
+  recordFinal400 = null,
 }) {
   logBag.via = 'codex-search'
   const reject = (status, type, code, message) => {
@@ -2175,6 +1865,33 @@ export async function handleCodexSearch({
   if (!body || typeof body !== 'object' || typeof body.model !== 'string' || !body.model.trim()) {
     return reject(400, 'invalid_request_error', 'model_required', 'model is required')
   }
+  const preCheck = validateCodexPreconditions({
+    projectRoot,
+    req,
+    keyScope,
+    ownerScope,
+    pinVmId: null,
+    model: body.model,
+    res,
+    json,
+    stats,
+    logBag,
+  })
+  if (!preCheck.ok) return
+
+  const rt = schedulerRuntime || req?._schedulerRuntime || null
+  if (!rt) {
+    return respondCodexSchedulerError({
+      res,
+      json,
+      stats,
+      logBag,
+      err: new SchedulerUnavailableError('Rust scheduler runtime is unavailable for Codex search', {
+        reason: 'runtime_missing',
+      }),
+    })
+  }
+
   const outbound = { ...body }
   for (const key of CODEX_SEARCH_DROP_FIELDS) delete outbound[key]
   const turnMetadata = headerString(req.headers, 'x-codex-turn-metadata')
@@ -2187,71 +1904,204 @@ export async function handleCodexSearch({
       }
     : null
   if (redaction) Object.assign(outbound, await maskJson(outbound, redaction))
+
   const post = ops.postCodexSearch || postCodexSearch
-  const pickOpts = { stickyRouter, sessions: null, body: outbound, excluded: new Set(), routing, ownerScope }
-  const deadline = Date.now() + codexWaitTimeoutMs(routing)
+  const effectivePoolAccess = poolAccess || req?._poolAccess || null
+  const isSearchManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
+  const baseAcquireParams = {
+    requestId: crypto.randomUUID(),
+    originPoolId:
+      originPoolId ||
+      effectivePoolAccess?.originPool?.id ||
+      effectivePoolAccess?.effectivePool?.id ||
+      preCheck.scope?.vm_pool_id ||
+      VIRTUAL_POOL_IDS.codex,
+    apiKeyRecord: req.apiKeyRecord || null,
+    apiKeyKind: req.apiKeyKind || null,
+    poolAccess: effectivePoolAccess,
+    ownerScope: preCheck.owner,
+    allowedNodeKeys:
+      !isSearchManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
+        ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
+        : undefined,
+    nodeTypes: ['codex_vm'],
+    model: outbound.model,
+    modelFamily: 'openai',
+    protocol: 'openai.search',
+    sessionId: crypto.randomUUID(),
+    isEphemeralProbe: true,
+    noQueue: !queueAllowedByHeaders(req.headers),
+  }
+
+  const excludedNodeKeys = new Set()
   const gone = clientGoneSignal(req, res)
+  let activeLeaseId = null
+  let activeVmId = null
   let last = null
   let attempts = 0
+  const maxSwitches = codexFailoverBudget(routing).maxSwitches
+
+  const releaseActiveLeaseNow = async (payload) => {
+    const lid = activeLeaseId
+    activeLeaseId = null
+    if (!lid) return
+    try {
+      await rt.releaseLease(lid, payload)
+    } catch {}
+  }
+
   try {
+    let acquired
+    try {
+      acquired = await rt.acquireNode(
+        { ...baseAcquireParams, attemptNo: 1, excludeNodes: [...excludedNodeKeys] },
+        { signal: gone.signal },
+      )
+    } catch (err) {
+      if (isAbortErr(err, gone.signal)) {
+        logBag.final_state = 'cancelled'
+        return
+      }
+      return respondCodexSchedulerError({ res, json, stats, logBag, err })
+    }
+    activeLeaseId = acquired.lease_id
+    activeVmId = String(acquired.selected_node?.node_id || '')
+
     for (;;) {
-      const admitted = await admitCodexCandidate(projectRoot, req, pickOpts, {
-        deadline,
-        signal: gone.signal,
-        fetchImpl: ops.quotaFetchImpl || ops.fetchImpl,
-        now: ops.now,
+      const vm = getVm(projectRoot, activeVmId)
+      excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
+      if (!vm || !isCodexVm(vm)) {
+        const prev = activeLeaseId
+        activeLeaseId = null
+        try {
+          const sw = await rt.switchNode(
+            {
+              release_lease_id: prev,
+              failure: { http_status: 503, error_class: 'server5xx', error_signature: 'codex_vm_missing' },
+              next_attempt: { ...baseAcquireParams, attemptNo: attempts + 1, excludeNodes: [...excludedNodeKeys] },
+            },
+            { signal: gone.signal },
+          )
+          activeLeaseId = sw.lease_id
+          activeVmId = String(sw.selected_node?.node_id || '')
+          continue
+        } catch (err) {
+          if (isAbortErr(err, gone.signal)) {
+            logBag.final_state = 'cancelled'
+            return
+          }
+          if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
+            return respondCodexSchedulerError({ res, json, stats, logBag, err })
+          }
+          if (last) break
+          return respondCodexSchedulerError({ res, json, stats, logBag, err })
+        }
+      }
+
+      if (!attempts) {
+        stats.requests++
+        stats.by_route['openai.search'] = (stats.by_route['openai.search'] || 0) + 1
+      }
+      attempts += 1
+      logBag.vm_id = vm.id
+      logBag.account_id = vm.id
+      logBag.attempt_count = attempts
+      last = await post({
+        projectRoot,
+        vm,
+        body: outbound,
+        turnMetadata,
+        fetchImpl: ops.fetchImpl,
+        refresh: ops.refresh,
       })
-      if (!admitted.lease) {
-        if (admitted.picked.error === 'client_cancelled') {
+      logBag.usage_account_id = openaiUsageAccountId(last.accountId)
+      logBag.upstream_status = last.status || null
+      const parsedBody = parseJson(last.text)
+      ingestCodexHop(projectRoot, vm.id, {
+        ok: last.status >= 200 && last.status < 300,
+        status: last.status,
+        headers: last.headers || {},
+        body: parsedBody,
+      })
+      parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
+
+      if (!isSearchFailover(last)) {
+        await rt.commitLease(activeLeaseId).catch(() => {})
+        await releaseActiveLeaseNow({ outcome: 'ok', http_status: last.status || 200 })
+        break
+      }
+
+      const failureReport = buildCodexFailureReport({
+        status: last.status,
+        body: parsedBody,
+        headers: last.headers,
+        error: last.error,
+        grantDead: last.grantDead,
+      })
+      if (attempts > maxSwitches) {
+        await releaseActiveLeaseNow({
+          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+          http_status: failureReport.http_status || undefined,
+          error_class: failureReport.error_class,
+          error_signature: failureReport.error_signature,
+          error_message: failureReport.error_message,
+          retry_after_sec: failureReport.retry_after_sec,
+        })
+        break
+      }
+
+      const prevLeaseId = activeLeaseId
+      activeLeaseId = null
+      try {
+        const sw = await rt.switchNode(
+          {
+            release_lease_id: prevLeaseId,
+            failure: failureReport,
+            next_attempt: {
+              ...baseAcquireParams,
+              attemptNo: attempts + 1,
+              excludeNodes: [...excludedNodeKeys],
+            },
+          },
+          { signal: gone.signal },
+        )
+        activeLeaseId = sw.lease_id
+        activeVmId = String(sw.selected_node?.node_id || '')
+      } catch (switchErr) {
+        if (isAbortErr(switchErr, gone.signal)) {
           logBag.final_state = 'cancelled'
           return
         }
-        if (last) break
-        return rejectCodexAdmission({ req, res, json, stats, logBag, picked: admitted.picked, model: outbound.model })
-      }
-      try {
-        const vm = getVm(projectRoot, admitted.vmId)
-        pickOpts.excluded.add(admitted.vmId)
-        if (!vm || !isCodexVm(vm)) continue
-        if (!attempts) {
-          stats.requests++
-          stats.by_route['openai.search'] = (stats.by_route['openai.search'] || 0) + 1
+        if (
+          switchErr instanceof SchedulerUnavailableError ||
+          switchErr?.code === 'scheduler_unavailable' ||
+          (switchErr instanceof SchedulerApiError && (switchErr.code === 'poison_abort' || switchErr.status === 422))
+        ) {
+          return respondCodexSchedulerError({ res, json, stats, logBag, err: switchErr })
         }
-        attempts += 1
-        logBag.vm_id = vm.id
-        logBag.account_id = vm.id
-        logBag.attempt_count = attempts
-        last = await post({
-          projectRoot,
-          vm,
-          body: outbound,
-          turnMetadata,
-          fetchImpl: ops.fetchImpl,
-          refresh: ops.refresh,
-        })
-        logBag.usage_account_id = openaiUsageAccountId(last.accountId)
-        logBag.upstream_status = last.status || null
-        ingestCodexHop(projectRoot, vm.id, {
-          ok: last.status >= 200 && last.status < 300,
-          status: last.status,
-          headers: last.headers || {},
-          body: parseJson(last.text),
-        })
-        // search/images 路径同样接 grant-death 写盘（与主请求路径同语义）。
-        parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
-        if (!isSearchFailover(last)) break
-      } finally {
-        admitted.lease.release()
+        break
       }
     }
   } finally {
+    if (activeLeaseId) {
+      await releaseActiveLeaseNow({ outcome: gone.signal.aborted ? 'aborted' : 'error' })
+    }
     gone.settle()
   }
-  if (!last.status) {
+
+  if (!last || !last.status) {
     logBag.final_state = 'upstream_error'
-    return reject(502, 'api_error', last.error || 'upstream_transport', 'Codex search upstream request failed')
+    return reject(502, 'api_error', last?.error || 'upstream_transport', 'Codex search upstream request failed')
   }
   const payload = parseJson(last.text)
+  if (last.status === 400 && !gone.signal.aborted) {
+    recordFinal400?.({
+      ok: false,
+      status: 400,
+      upstreamStatus: 400,
+      body: payload ?? last.text,
+    })
+  }
   if (payload === undefined) {
     logBag.final_state = 'upstream_error'
     return reject(
@@ -2270,25 +2120,17 @@ export async function handleCodexSearch({
   return json(res, last.status, responseBody)
 }
 
-// Image generation runs for minutes. codex-proxy-rs sets no total deadline on these JSON endpoints
-// (connect timeout only); the proxy fetch here needs one, so it is generous.
 const CODEX_IMAGES_TIMEOUT_MS = 600000
 const CODEX_IMAGES_URLS = Object.freeze({
   generations: CODEX_IMAGE_GENERATIONS_URL,
   edits: CODEX_IMAGE_EDITS_URL,
 })
 
-/** Official Codex `image_generation_available` excludes Free (codex-proxy-rs credential/selector.rs). */
 function isFreePlanSlot(projectRoot, vm) {
   const plan = vm?.codex?.plan_type || readCodexAccounts(projectRoot, vm.id)[0]?.chatgpt_plan_type || ''
   return String(plan).trim().toLowerCase() === 'free'
 }
 
-/**
- * POST /v1/images/{generations,edits}: native Codex Images JSON, passed through on one slot
- * (codex-proxy-rs `gateway-api/src/openai/images`). No inference session window; an
- * `x-codex-image-turn-id` keeps one edit turn on the slot that served it.
- */
 export async function handleCodexImages({
   req,
   res,
@@ -2299,9 +2141,13 @@ export async function handleCodexImages({
   json,
   routing = {},
   projectRoot,
-  stickyRouter = null,
   ops = {},
+  keyScope = null,
   ownerScope = null,
+  poolAccess = null,
+  originPoolId = null,
+  schedulerRuntime = null,
+  recordFinal400 = null,
 }) {
   logBag.via = 'codex-images'
   const reject = (status, type, code, message) => {
@@ -2328,14 +2174,39 @@ export async function handleCodexImages({
       )
     }
   }
-  const excluded = new Set()
+  const preCheck = validateCodexPreconditions({
+    projectRoot,
+    req,
+    keyScope,
+    ownerScope,
+    pinVmId: null,
+    model,
+    res,
+    json,
+    stats,
+    logBag,
+  })
+  if (!preCheck.ok) return
+
+  const effectivePoolAccess = poolAccess || req?._poolAccess || null
+  const isImageManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
+  const hasFallbackPool = Boolean(isImageManagedPool && effectivePoolAccess?.effectivePool?.fallback_pool_id)
+  const excludedNodeKeys = new Set()
   let usable = 0
+  let freeExcluded = 0
   for (const item of listVms(projectRoot)) {
     if (!isCodexVm(item)) continue
-    if (isFreePlanSlot(projectRoot, getVm(projectRoot, item.id) || item)) excluded.add(item.id)
-    else usable += 1
+    if (preCheck.owner && !vmMatchesOwnerScope(item, preCheck.owner)) continue
+    const inOriginScope = keyAllowsVm(preCheck.scope, item)
+    if (isFreePlanSlot(projectRoot, getVm(projectRoot, item.id) || item)) {
+      // Exclude Free-plan slots globally across origin and any Stage 4 fallback pools.
+      excludedNodeKeys.add(formatNodeKey('codex_vm', item.id))
+      if (inOriginScope) freeExcluded += 1
+    } else if (inOriginScope) {
+      usable += 1
+    }
   }
-  if (!usable && excluded.size) {
+  if (!usable && freeExcluded > 0 && !hasFallbackPool) {
     return reject(
       403,
       'permission_error',
@@ -2343,6 +2214,20 @@ export async function handleCodexImages({
       'Image generation is not available on Free-plan GPT slots',
     )
   }
+
+  const rt = schedulerRuntime || req?._schedulerRuntime || null
+  if (!rt) {
+    return respondCodexSchedulerError({
+      res,
+      json,
+      stats,
+      logBag,
+      err: new SchedulerUnavailableError('Rust scheduler runtime is unavailable for Codex images', {
+        reason: 'runtime_missing',
+      }),
+    })
+  }
+
   const turnMetadata = headerString(req.headers, 'x-codex-turn-metadata')
   const imageTurnId = headerString(req.headers, 'x-codex-image-turn-id')
   const extraHeaders = imageTurnId ? { 'x-codex-image-turn-id': imageTurnId } : {}
@@ -2356,79 +2241,203 @@ export async function handleCodexImages({
     : null
   const outboundBody = redaction ? await maskJson(body, redaction) : body
   const post = ops.postCodexJson || postCodexJson
-  // Selection-only body: the turn id becomes the sticky session; the upstream body is untouched.
-  const pickBody = { model: model || null, ...(imageTurnId ? { session_id: `codex-image-turn:${imageTurnId}` } : {}) }
-  const pickOpts = { stickyRouter, sessions: null, body: pickBody, excluded, routing, ownerScope }
-  const deadline = Date.now() + codexWaitTimeoutMs(routing)
+
+  const baseAcquireParams = {
+    requestId: crypto.randomUUID(),
+    originPoolId:
+      originPoolId ||
+      effectivePoolAccess?.originPool?.id ||
+      effectivePoolAccess?.effectivePool?.id ||
+      preCheck.scope?.vm_pool_id ||
+      VIRTUAL_POOL_IDS.codex,
+    apiKeyRecord: req.apiKeyRecord || null,
+    apiKeyKind: req.apiKeyKind || null,
+    poolAccess: effectivePoolAccess,
+    ownerScope: preCheck.owner,
+    allowedNodeKeys:
+      !isImageManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
+        ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
+        : undefined,
+    nodeTypes: ['codex_vm'],
+    model: model || '',
+    modelFamily: 'openai',
+    protocol: 'openai.images',
+    sessionId: imageTurnId ? deterministicUuidFromSeed(`codex-image-turn:${imageTurnId}`) : crypto.randomUUID(),
+    isEphemeralProbe: !imageTurnId,
+    noQueue: !queueAllowedByHeaders(req.headers),
+  }
+
   const gone = clientGoneSignal(req, res)
+  let activeLeaseId = null
+  let activeVmId = null
   let last = null
   let attempts = 0
+  const maxSwitches = codexFailoverBudget(routing).maxSwitches
+
+  const releaseActiveLeaseNow = async (payload) => {
+    const lid = activeLeaseId
+    activeLeaseId = null
+    if (!lid) return
+    try {
+      await rt.releaseLease(lid, payload)
+    } catch {}
+  }
+
   try {
+    let acquired
+    try {
+      acquired = await rt.acquireNode(
+        { ...baseAcquireParams, attemptNo: 1, excludeNodes: [...excludedNodeKeys] },
+        { signal: gone.signal },
+      )
+    } catch (err) {
+      if (isAbortErr(err, gone.signal)) {
+        logBag.final_state = 'cancelled'
+        return
+      }
+      return respondCodexSchedulerError({ res, json, stats, logBag, err })
+    }
+    activeLeaseId = acquired.lease_id
+    activeVmId = String(acquired.selected_node?.node_id || '')
+
     for (;;) {
-      const admitted = await admitCodexCandidate(projectRoot, req, pickOpts, {
-        deadline,
-        signal: gone.signal,
-        fetchImpl: ops.quotaFetchImpl || ops.fetchImpl,
-        now: ops.now,
+      const vm = getVm(projectRoot, activeVmId)
+      excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
+      if (!vm || !isCodexVm(vm)) {
+        const prev = activeLeaseId
+        activeLeaseId = null
+        try {
+          const sw = await rt.switchNode(
+            {
+              release_lease_id: prev,
+              failure: { http_status: 503, error_class: 'server5xx', error_signature: 'codex_vm_missing' },
+              next_attempt: { ...baseAcquireParams, attemptNo: attempts + 1, excludeNodes: [...excludedNodeKeys] },
+            },
+            { signal: gone.signal },
+          )
+          activeLeaseId = sw.lease_id
+          activeVmId = String(sw.selected_node?.node_id || '')
+          continue
+        } catch (err) {
+          if (isAbortErr(err, gone.signal)) {
+            logBag.final_state = 'cancelled'
+            return
+          }
+          if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
+            return respondCodexSchedulerError({ res, json, stats, logBag, err })
+          }
+          if (last) break
+          return respondCodexSchedulerError({ res, json, stats, logBag, err })
+        }
+      }
+
+      if (!attempts) {
+        stats.requests++
+        stats.by_route['openai.images'] = (stats.by_route['openai.images'] || 0) + 1
+      }
+      attempts += 1
+      logBag.vm_id = vm.id
+      logBag.account_id = vm.id
+      logBag.attempt_count = attempts
+      last = await post({
+        url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
+        timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
+        projectRoot,
+        vm,
+        body: outboundBody,
+        turnMetadata,
+        extraHeaders,
+        fetchImpl: ops.fetchImpl,
+        refresh: ops.refresh,
       })
-      if (!admitted.lease) {
-        if (admitted.picked.error === 'client_cancelled') {
+      logBag.usage_account_id = openaiUsageAccountId(last.accountId)
+      logBag.upstream_status = last.status || null
+      const parsedBody = parseJson(last.text)
+      ingestCodexHop(projectRoot, vm.id, {
+        ok: last.status >= 200 && last.status < 300,
+        status: last.status,
+        headers: last.headers || {},
+        body: parsedBody,
+      })
+      parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
+
+      if (!isSearchFailover(last)) {
+        await rt.commitLease(activeLeaseId).catch(() => {})
+        await releaseActiveLeaseNow({ outcome: 'ok', http_status: last.status || 200 })
+        break
+      }
+
+      const failureReport = buildCodexFailureReport({
+        status: last.status,
+        body: parsedBody,
+        headers: last.headers,
+        error: last.error,
+        grantDead: last.grantDead,
+      })
+      if (attempts > maxSwitches) {
+        await releaseActiveLeaseNow({
+          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+          http_status: failureReport.http_status || undefined,
+          error_class: failureReport.error_class,
+          error_signature: failureReport.error_signature,
+          error_message: failureReport.error_message,
+          retry_after_sec: failureReport.retry_after_sec,
+        })
+        break
+      }
+
+      const prevLeaseId = activeLeaseId
+      activeLeaseId = null
+      try {
+        const sw = await rt.switchNode(
+          {
+            release_lease_id: prevLeaseId,
+            failure: failureReport,
+            next_attempt: {
+              ...baseAcquireParams,
+              attemptNo: attempts + 1,
+              excludeNodes: [...excludedNodeKeys],
+            },
+          },
+          { signal: gone.signal },
+        )
+        activeLeaseId = sw.lease_id
+        activeVmId = String(sw.selected_node?.node_id || '')
+      } catch (switchErr) {
+        if (isAbortErr(switchErr, gone.signal)) {
           logBag.final_state = 'cancelled'
           return
         }
-        if (last) break
-        return rejectCodexAdmission({ req, res, json, stats, logBag, picked: admitted.picked, model })
-      }
-      try {
-        const vm = getVm(projectRoot, admitted.vmId)
-        excluded.add(admitted.vmId)
-        if (!vm || !isCodexVm(vm)) continue
-        if (!attempts) {
-          stats.requests++
-          stats.by_route['openai.images'] = (stats.by_route['openai.images'] || 0) + 1
+        if (
+          switchErr instanceof SchedulerUnavailableError ||
+          switchErr?.code === 'scheduler_unavailable' ||
+          (switchErr instanceof SchedulerApiError && (switchErr.code === 'poison_abort' || switchErr.status === 422))
+        ) {
+          return respondCodexSchedulerError({ res, json, stats, logBag, err: switchErr })
         }
-        attempts += 1
-        logBag.vm_id = vm.id
-        logBag.account_id = vm.id
-        logBag.attempt_count = attempts
-        last = await post({
-          url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
-          timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
-          projectRoot,
-          vm,
-          body: outboundBody,
-          turnMetadata,
-          extraHeaders,
-          fetchImpl: ops.fetchImpl,
-          refresh: ops.refresh,
-        })
-        logBag.usage_account_id = openaiUsageAccountId(last.accountId)
-        logBag.upstream_status = last.status || null
-        ingestCodexHop(projectRoot, vm.id, {
-          ok: last.status >= 200 && last.status < 300,
-          status: last.status,
-          headers: last.headers || {},
-          body: parseJson(last.text),
-        })
-        // search/images 路径同样接 grant-death 写盘（与主请求路径同语义），
-        // 防止死号在 JSON 端点上继续换槽烧 401。
-        parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
-        if (last.status >= 200 && last.status < 300 && stickyRouter?.bind) {
-          for (const key of admitted.picked.stickyKeys || []) stickyRouter.bind(key, { accountId: vm.id, vmId: vm.id })
-        }
-        if (!isSearchFailover(last)) break
-      } finally {
-        admitted.lease.release()
+        break
       }
     }
   } finally {
+    if (activeLeaseId) {
+      await releaseActiveLeaseNow({ outcome: gone.signal.aborted ? 'aborted' : 'error' })
+    }
     gone.settle()
   }
-  if (!last.status) {
+
+  if (!last || !last.status) {
     logBag.final_state = 'upstream_error'
-    return reject(502, 'api_error', last.error || 'upstream_transport', 'Codex images upstream request failed')
+    return reject(502, 'api_error', last?.error || 'upstream_transport', 'Codex images upstream request failed')
   }
   const payload = parseJson(last.text)
+  if (last.status === 400 && !gone.signal.aborted) {
+    recordFinal400?.({
+      ok: false,
+      status: 400,
+      upstreamStatus: 400,
+      body: payload ?? last.text,
+    })
+  }
   if (payload === undefined) {
     logBag.final_state = 'upstream_error'
     return reject(

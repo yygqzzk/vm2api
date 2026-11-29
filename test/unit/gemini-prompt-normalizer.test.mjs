@@ -10,6 +10,7 @@ import {
 } from '../../src/lib/gemini/prompt-normalizer.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import {
   NATIVE_TUI_CAPABILITIES,
   buildGeminiRequest,
@@ -345,6 +346,7 @@ test('end-to-end 4-protocol Codex/Claude/OpenCode requests normalize cleanly thr
   const logEvents = []
 
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
     callHost: async (op) => {
       if (op === 'list') {
         return {
@@ -356,7 +358,7 @@ test('end-to-end 4-protocol Codex/Claude/OpenCode requests normalize cleanly thr
               auth_state: 'authorized',
               auth_method: 'oauth',
               models_discovered: true,
-              models: ['gemini-3-pro'],
+              models: ['gemini-4-neon'],
               capabilities: [...NATIVE_TUI_CAPABILITIES],
             },
           ],
@@ -411,7 +413,7 @@ test('end-to-end 4-protocol Codex/Claude/OpenCode requests normalize cleanly thr
       apiKeyKind: 'managed',
       apiKeyRecord: { id: 'key-norm-1', group_type: 'gemini' },
       body: {
-        model: 'gemini-3-pro',
+        model: 'gemini-4-neon',
         stream: false,
         instructions: 'You are Codex, based on GPT-5. Follow repo rules.',
         input: [

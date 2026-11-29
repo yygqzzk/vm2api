@@ -1,37 +1,36 @@
 import {
   personaInjectFromPreset,
   personaPresetFromCompat,
-  protocolPersonaSaveToast,
 } from '@/lib/persona-template'
-import { cragPersonaFromCompat } from './crag-print-panel'
-import { cragGeminiPersonaFromCompat } from './craggemini-panel'
+import { cragGeminiPersonaFromCompat } from './google-prompt'
+import { anthropicPresetLabel } from './prompt-presentation'
 
 type Compat = Record<string, unknown>
-export type SystemPromptKernelSet = 'cli-node' | 'crag' | 'craggemini'
+export type SystemPromptBrand = 'anthropic' | 'google'
 
 export function systemPromptSaveToast(
-  kernelSet: SystemPromptKernelSet,
+  brand: SystemPromptBrand,
   compat: Compat | undefined,
-  inherited: number,
-  kernel?: { updated?: number } | null
+  sync?: { updated?: number } | null
 ): string {
-  if (kernelSet === 'craggemini') {
+  if (brand === 'google') {
     const label =
-      cragGeminiPersonaFromCompat(compat) === 'zero' ? '0提示词' : '官方提示词'
-    return `已保存 · CRAGGemini · ${label}`
+      cragGeminiPersonaFromCompat(compat) === 'zero' ? '0注入' : '官方提示词'
+    return `已保存 · Google · ${label}`
   }
-  if (kernelSet === 'crag') {
-    const label =
-      cragPersonaFromCompat(compat) === 'zero' ? '0注入' : '官方完整'
-    return `已保存 · CRAG v2 print · ${label}`
+  const label = anthropicPresetLabel(personaPresetFromCompat(compat))
+  if (sync && typeof sync.updated === 'number') {
+    const detail =
+      sync.updated > 0 ? `已热更新 ${sync.updated} 个槽` : '配置已同步'
+    return `已保存 · Anthropic · ${label} · ${detail}`
   }
-  return protocolPersonaSaveToast(compat, inherited, kernel)
+  return `已保存 · Anthropic · ${label}`
 }
 
 /**
  * 系统提示词页保存体：只发 `compatibility` 里改过的键。PUT /routing 按段合并、
  * compatibility 内再浅合并，整份回写会把别处（设置页、其它标签）改过的值回滚。
- * persona_preset / persona_inject 照旧每次都带，后端据此重推内核人设。
+ * persona_preset / persona_inject 照旧每次都带，后端据此统一同步到各运行节点。
  */
 export function compatibilityPatch(
   draft: Compat,
@@ -43,6 +42,7 @@ export function compatibilityPatch(
     persona_preset: preset,
     persona_inject: personaInjectFromPreset(preset, draft.persona_inject),
   }
+  delete full.crag_persona_preset
   const out: Compat = {}
   for (const [key, value] of Object.entries(full)) {
     if (JSON.stringify(value) !== JSON.stringify(server?.[key]))

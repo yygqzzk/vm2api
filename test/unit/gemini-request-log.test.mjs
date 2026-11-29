@@ -10,7 +10,9 @@ import { isErrorRow, isIgnoredClientCancel } from '../../src/lib/admin/error-cla
 import { RequestLogStore, summarizeBody } from '../../src/lib/admin/request-log.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import { readBody } from '../../src/lib/http/respond.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import {
   FULL_GEMINI_CAPABILITIES,
   createGeminiCollector,
@@ -118,6 +120,7 @@ test('Gemini cache + reasoning usage is never double-subtracted in RequestLogSto
   assert.equal(normalized.reasoning_tokens, 80)
 
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
     callHost: async (op) => {
       if (op === 'list') {
         return {
@@ -217,7 +220,7 @@ test('Gemini cache + reasoning usage is never double-subtracted in RequestLogSto
   assert.equal(row.web_search_requests, 1)
   assert.equal(row.reasoning_effort, 'high')
   assert.equal(row.session_id, 'sess-gem-001')
-  assert.match(row.outbound_session_id || '', /^gc_[a-f0-9]{24}$/)
+  assert.match(row.outbound_session_id || '', /^cs_[a-f0-9]{24}$/)
   assert.equal(row.attempt_count, 1)
   assert.equal(row.upstream_status, 200)
   assert.equal(row.has_tools, true)
@@ -383,6 +386,8 @@ test('delegated handle-protocol path captures inbound/outbound debug bodies, tim
     },
   ]
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    rateLimitRetryDelayMs: 0,
     callHost: async (op, payload) => {
       if (op === 'list') return { payload_state: 'installed', environments: envs }
       if (op === 'get') return envs.find((e) => e.id === payload.id)
@@ -520,6 +525,7 @@ test('client cancel logs final_state=cancelled and error-class ignores gemini_in
   })
 
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
     callHost: async (op) => {
       if (op === 'list') {
         return {
@@ -676,6 +682,7 @@ test('API-backend Gemini path records first_byte_ms, first_token_ms, generation_
     stickyRouter: {},
     accountQuota: {},
     apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    schedulerRuntime: createMockSchedulerRuntime(),
     apiScheduler: {
       pick: () => ({
         ok: true,
@@ -684,6 +691,16 @@ test('API-backend Gemini path records first_byte_ms, first_token_ms, generation_
         upstream_model: 'gemini-3-pro',
         key: { id: 'key-upstream-1', api_key: 'secret-gem-key' },
       }),
+      acquire: async () => ({
+        ok: true,
+        leaseId: 'lease-api-gem-1',
+        endpoint: { id: 'ep-gem', kind: 'gemini', protocol: 'gemini', base_url: 'https://gemini.invalid' },
+        requested_model: 'gemini-3-pro-high',
+        upstream_model: 'gemini-3-pro',
+        key: { id: 'key-upstream-1', api_key: 'secret-gem-key' },
+      }),
+      commitLease: async () => {},
+      releaseLease: async () => {},
     },
     apiEndpointStore: {},
     stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
@@ -755,6 +772,8 @@ test('Gemini multi-attempt failover and all-429 errors populate hop_meta.attempt
   ]
 
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    rateLimitRetryDelayMs: 0,
     callHost: async (op, payload) => {
       if (op === 'list') return { payload_state: 'installed', environments: envs }
       if (op === 'get') return envs.find((e) => e.id === payload.id)
@@ -787,16 +806,18 @@ test('Gemini multi-attempt failover and all-429 errors populate hop_meta.attempt
   )
   assert.equal(res.statusCode, 429)
   const row = store.queryNormal({ limit: 5 }).items[0]
-  assert.equal(row.attempt_count, 2)
+  assert.equal(row.attempt_count, 4)
   const dbg = store.getDebug(row.request_id)
   assert.equal(dbg.hop_meta?.via, 'craggemini')
-  assert.equal(dbg.hop_meta?.attempts?.length, 2)
+  assert.equal(dbg.hop_meta?.attempts?.length, 4)
   assert.deepEqual(
     dbg.hop_meta.attempts.map((a) => a.account_id),
-    ['env-hop-a', 'env-hop-b'],
+    ['env-hop-a', 'env-hop-a', 'env-hop-b', 'env-hop-b'],
   )
-  assert.equal(dbg.hop_meta.attempts[0].action, 'failover')
-  assert.equal(dbg.hop_meta.attempts[1].action, 'stop')
+  assert.deepEqual(
+    dbg.hop_meta.attempts.map((a) => a.action),
+    ['retry_restart_resume', 'failover', 'retry_restart_resume', 'stop'],
+  )
 })
 
 test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_mismatch, and non-streaming responses (#1728)', async (t) => {
@@ -809,6 +830,7 @@ test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_misma
   const dispatched = []
   let script = []
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
     callHost: async (op) => {
       if (op === 'list') {
         return {
@@ -961,6 +983,7 @@ test('Gemini thinking-suffix request with bare upstream modelVersion does not fl
 
   let script = []
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
     callHost: async (op) => {
       if (op === 'list') {
         return {
@@ -1058,6 +1081,7 @@ test('Gemini OAuth writes callback conversation_id to outbound_session_id, tags 
   let callIdx = 0
   const callbackConvIds = ['gc_111111111111111111111111', 'gc_222222222222222222222222']
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
     callHost: async (op) => {
       if (op === 'list') {
         return {
@@ -1153,6 +1177,7 @@ test('Gemini zero-token local MCP tool-drain continuations aggregate into parent
   let turnNo = 0
   const scheduler = createGeminiScheduler({
     attemptsRepo,
+    schedulerRuntime: createMockSchedulerRuntime(),
     callHost: async (op) => {
       if (op === 'list') {
         return {
@@ -1380,4 +1405,39 @@ test('Gemini zero-token local MCP tool-drain continuations aggregate into parent
   const attemptRows = store.db.prepare('SELECT request_id FROM request_attempts').all()
   assert.equal(attemptRows.length, 2)
   assert.deepEqual(attemptRows.map((a) => a.request_id).sort(), rows.map((r) => r.request_id).sort())
+})
+
+test('body reader errors are classified as body_too_large (413) or invalid_json (400) before any dispatch', async () => {
+  const logs = []
+  const handler = createGeminiPublicHandler({
+    // Inject a tiny cap so the case does not depend on the route's own body limit.
+    readBody: (req) => readBody(req, 8),
+    scheduler: {
+      catalog: () => assert.fail('must not discover accounts'),
+      stream: () => assert.fail('must not dispatch'),
+    },
+    json: (res, status, body) => Object.assign(res, { statusCode: status, body }),
+    requestLog: {
+      start: () => ({ request_id: 'body-error-test' }),
+      finish: (_context, row) => logs.push(row),
+    },
+  })
+  for (const [raw, status, code] of [
+    [Buffer.from('{"too":"big"}'), 413, 'body_too_large'],
+    [Buffer.from('{'), 400, 'invalid_json'],
+  ]) {
+    const req = Object.assign(Readable.from([raw]), {
+      method: 'POST',
+      url: '/v1/responses',
+      headers: {},
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'test', group_type: 'gemini' },
+    })
+    const res = { setHeader() {} }
+    await handler(req, res)
+    assert.equal(res.statusCode, status)
+    assert.equal(res.body.error.code, code)
+    assert.equal(logs.at(-1).error_code, code)
+    assert.equal(logs.at(-1).attempt_count, 0)
+  }
 })

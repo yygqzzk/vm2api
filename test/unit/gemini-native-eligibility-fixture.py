@@ -96,7 +96,7 @@ account = {
     "auth_state": "authorized",
     "auth_method": "oauth",
     "models_discovered": True,
-    "models": ["gemini-test"],
+    "models": ["gemini-3.8-flash"],
 }
 run_id = "b" * 32
 runs = []
@@ -147,7 +147,7 @@ class Fixture:
             run.native_invocation._process.wait(timeout=5)
             assert (
                 run.native_invocation.poll()["error"]["code"]
-                == "gemini_inference_failed"
+                == "gemini_inference_timeout"
             )
             run.egress = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
             run.native_tui_pid = run.pid = run.terminal = run.network_lock = None

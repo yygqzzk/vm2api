@@ -33,6 +33,7 @@ import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { activeHoursOf, parseActiveHoursInput } from '../pool/active-hours.mjs'
 import { rollWindowHistory } from '../pool/window-history.mjs'
 import { normalizeOwnerId, vmOriginOf, vmOwnerId, VM_ORIGIN } from '../admin/resource-owner.mjs'
+import { fingerprintDir, syncSlotIdentityTimezoneAndPreset } from '../identity/slot-computer.mjs'
 import { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
 import { canClaudeResetCredits } from '../oauth/credential-mode.mjs'
 import { validTimezone } from '../core/timezone.mjs'
@@ -101,6 +102,13 @@ export function summarizeVm(vm, projectRoot = null, routing = null) {
           kernel: vm.kernel_installation.kernel,
           version: vm.kernel_installation.version ?? null,
           ...(vm.kernel_installation.payload_tag ? { payload_tag: vm.kernel_installation.payload_tag } : {}),
+          ...(Array.isArray(vm.kernel_installation.capabilities) && vm.kernel_installation.capabilities.length
+            ? { capabilities: [...vm.kernel_installation.capabilities] }
+            : {}),
+          ...(Number.isInteger(vm.kernel_installation.kernel_generation)
+            ? { kernel_generation: vm.kernel_installation.kernel_generation }
+            : {}),
+          ...(vm.kernel_installation.transport ? { transport: vm.kernel_installation.transport } : {}),
           installed_at: vm.kernel_installation.installed_at,
         }
       : null,
@@ -965,6 +973,11 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
   if (vm.fingerprint && typeof vm.fingerprint === 'object') vm.fingerprint.timezone = zone
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(file, vm)
+  if (fs.existsSync(fingerprintDir(projectRoot, id))) {
+    try {
+      syncSlotIdentityTimezoneAndPreset(projectRoot, vm, { timezone: zone, locale: vm.locale })
+    } catch {}
+  }
   return summarizeVm(vm)
 }
 

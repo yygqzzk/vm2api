@@ -20,6 +20,7 @@ import { isOfficialClaudeCodeTraffic, isProxiedOfficialClaudeCode } from '../../
 const context = { purpose: 'auto_mode_classifier', format: 'xml', stage: 'xml_s1' }
 test('classifier assembly retains caller fields across both outbound paths', () => {
   const input = classifierFixture()
+  input.messages.unshift({ role: 'user', content: [{ ...input.system[0], text: 'Fixture project instructions' }] })
   for (const body of [
     prepareCliHopBody(input, { requestContext: context }),
     prepareOutboundAttempt({ canonicalBody: input, identity: {}, requestContext: context }).body,
@@ -88,11 +89,29 @@ for (const verdict of ['block', 'severity'])
       }
     })
 
+const STRICT_DEVICE_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90'
+const STRICT_SESSION_ID = '11111111-2222-4333-8444-555555555555'
+
 test('#220 severity classifier without billing is official CLI traffic', () => {
   const input = classifierFixture({ verdict: 'severity' })
-  input.metadata = { user_id: { device_id: 'fixture-device', session_id: 'fixture-session' } }
+  input.metadata = { user_id: { device_id: STRICT_DEVICE_ID, session_id: STRICT_SESSION_ID } }
   input.system.push({ type: 'text', text: '## Session Context\nCWD: /work' })
-  const headers = { 'user-agent': 'claude-cli/2.1.283 (external, cli)' }
+  const headers = {
+    'user-agent': 'claude-cli/2.1.283 (external, cli)',
+    'x-app': 'cli',
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+    'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14',
+    'x-stainless-lang': 'js',
+    'x-stainless-os': 'Linux',
+    'x-stainless-arch': 'x64',
+    'x-stainless-runtime': 'node',
+    'x-stainless-runtime-version': 'v26.12.1',
+    'x-stainless-package-version': '0.128.0',
+    'x-stainless-retry-count': '0',
+    'x-stainless-timeout': '600',
+    'x-claude-code-session-id': STRICT_SESSION_ID,
+  }
   assert.equal(isOfficialClaudeCodeTraffic(headers, input), true)
   assert.deepEqual(classifyClaudeRequestPurpose(input, { officialTraffic: true }), context)
   const body = prepareClassifierBody(input)
@@ -139,6 +158,20 @@ test('recognizes the actual string encoding of WebSearch, WebFetch and JSONL act
   assert.equal(classifyClaudeRequestPurpose(input, { officialTraffic: true }), null)
 })
 
+test('a trailing JSONL user record requires a tool record inside the XML transcript', () => {
+  const input = classifierFixture()
+  const user = '{"user":"fixture follow-up"}'
+  const tool = '{"Bash":"date"}'
+  const classify = (content) =>
+    classifyClaudeRequestPurpose({ ...input, messages: [{ role: 'user', content }] }, { officialTraffic: true })
+  for (const history of [user, 'Some ordinary prose', '{"Bash":"date"', '{"Bash":42}']) {
+    assert.equal(classify(`<transcript>\n${history}\n${user}\n</transcript>`), null)
+  }
+  assert.equal(classify(`${tool}\n<transcript>\n${user}\n</transcript>`), null)
+  assert.equal(classify(`<transcript>\n${tool}\n{"user":\n</transcript>`), null)
+  assert.deepEqual(classify(`<transcript>\n${tool}\n${user}\n</transcript>`), context)
+})
+
 test('strong classifier rules identify relayed official traffic without billing', () => {
   for (const [format, verdict] of [
     ['xml', 'block'],
@@ -146,7 +179,7 @@ test('strong classifier rules identify relayed official traffic without billing'
     ['tool', 'block'],
   ]) {
     const input = classifierFixture({ format, verdict })
-    input.metadata = { user_id: { device_id: 'fixture-device', session_id: 'fixture-session' } }
+    input.metadata = { user_id: { device_id: STRICT_DEVICE_ID, session_id: STRICT_SESSION_ID } }
     const headers = { 'user-agent': 'Go-http-client/1.1', 'anthropic-beta': 'claude-code-20250219' }
     assert.equal(isProxiedOfficialClaudeCode(input, headers), true)
     assert.equal(

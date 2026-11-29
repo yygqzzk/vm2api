@@ -65,6 +65,7 @@ class CutoverVerification(unittest.TestCase):
         self.cutover.port = "8787"
         self.cutover.image = "registry.example/vm2api@sha256:manifest"
         self.cutover.browser_image = None
+        self.cutover.postgres = None
         self.cutover.revision = "new-revision"
         cutover.save(self.root / "before.json", self.before)
         cutover.save(self.root / "database.json", self.before["database"])

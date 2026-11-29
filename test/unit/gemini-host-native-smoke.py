@@ -407,11 +407,33 @@ finally:
 # Error mapping checks for all CRAG upstream_status codes
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 429}).code == "gemini_quota_exhausted"
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 403}).code == "gemini_location_unsupported"
+assert (
+    native._map_worker_error(
+        502,
+        {"code": "upstream_http", "upstream_status": 403, "upstream_reason": "UNSUPPORTED_REGION"},
+    ).code
+    == "gemini_location_unsupported"
+)
+assert (
+    native._map_worker_error(
+        502,
+        {"code": "upstream_http", "upstream_status": 403, "upstream_reason": "TOS_VIOLATION"},
+    ).code
+    == "gemini_account_ineligible"
+)
+assert (
+    native._payload_upstream_reason(
+        {"message": "403 UNSUPPORTED_REGION and TOS_VIOLATION"},
+    )
+    == "TOS_VIOLATION"
+)
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 401}).code == "gemini_oauth_required"
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 404}).code == "gemini_model_unavailable"
 assert native._map_worker_error(504, {"code": "first_byte_timeout"}).code == "gemini_inference_timeout"
 assert native._map_worker_error(503, {"code": "queue_full"}).code == "gemini_operation_busy"
 assert native._map_worker_error(503, {"code": "account_circuit_open"}).code == "gemini_native_worker_unavailable"
+assert native._map_worker_error(409, {"code": "tool_continuation_aborted"}).code == "gemini_session_conflict"
+assert native._map_worker_error(409, {"code": "tool_continuation_aborted"}).status == 409
 
 # Pool-mode readiness accepts ready=True + pool.enabled=True + pool.ready=True with native_pid=None
 assert native._worker_ready({"ready": True, "native_pid": 12}) is True

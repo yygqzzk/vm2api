@@ -7,6 +7,7 @@ import path from 'node:path'
 import {
   callGoWorker,
   finalizeWorkerPayload,
+  prepareWorkerPayload,
   streamGoWorker,
   workerEnvelope,
   workerHealth,
@@ -25,6 +26,7 @@ import { forwardApi, readApiJson } from '../../src/lib/transport/api-kernel-clie
 import { normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
 import { publishRedactionForTests } from '../../src/lib/redaction/runtime.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
+import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { classifyUpstreamResult } from '../../src/lib/pool/upstream-error-policy.mjs'
 import { mapUpstreamError } from '../../src/lib/core/errors.mjs'
 import { createAnthropicSseErrorRemapper } from '../../src/lib/protocol/stream-truncation.mjs'
@@ -236,7 +238,15 @@ test('worker canonicalizes passthrough bodies before either kernel', () => {
       cragPrint,
     })
     assert.equal(out.body.settings, undefined)
-    assert.deepEqual(out.body.output_config?.format, { type: 'json_schema', schema: { type: 'object' } })
+    // Only the CRAG boundary rectifier closes object schemas (a schema without
+    // `additionalProperties: false` is rejected upstream with a 400); the cli-node
+    // path keeps the converted schema as is.
+    assert.deepEqual(
+      out.body.output_config?.format,
+      cragPrint
+        ? { type: 'json_schema', schema: { type: 'object', additionalProperties: false } }
+        : { type: 'json_schema', schema: { type: 'object' } },
+    )
     assert.deepEqual(out.body.messages[0].content, [{ type: 'text', text: 'hello' }])
     assert.deepEqual(out.body.crag_prompt, cragPrint ? body.crag_prompt : undefined)
   }
@@ -2064,17 +2074,19 @@ unixTest('redaction 413 stops failover before any worker dispatch for call and s
         ? { input: 'fixture' }
         : { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'fixture' }] }
     let selections = 0
-    const runner = new FailoverRunner({
-      scheduler: {
-        async selectAndReserve() {
-          selections++
-          assert.equal(selections, 1, 'a local size error must not select another account')
-          return { ok: true, accountId: 'fixture', vmId: 'vm-fixture', release() {} }
-        },
-        markCooldown() {
-          assert.fail('a local size error must not cool down an account')
-        },
+    const scheduler = {
+      async selectAndReserve() {
+        selections++
+        assert.equal(selections, 1, 'a local size error must not select another account')
+        return { ok: true, accountId: 'fixture', vmId: 'vm-fixture', release() {} }
       },
+      markCooldown() {
+        assert.fail('a local size error must not cool down an account')
+      },
+    }
+    const runner = new FailoverRunner({
+      scheduler,
+      schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
     })
     const result = await runner.run({
       requestId: `redaction-size-${call.name}`,
@@ -2542,3 +2554,98 @@ unixTest(
     assert.equal(new Set([r1.hopRequestId, r2.hopRequestId, r3.hopRequestId]).size, 3)
   },
 )
+
+test('V4: CRAG V4 happy-path and repaired retries never forward spoofed caller headers unless verified officialTraffic', async () => {
+  const exec = {
+    vmId: 'vm-v4',
+    homeDir: '/tmp/vm-v4-nonexistent',
+    vm: { id: 'vm-v4', dataplane: 'crag', crag_kernel_version: 'v2', claude: {} },
+    workerStatus: {
+      runtime_variant: 'crag-v2',
+      capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'native_handoff_v1'],
+    },
+  }
+  const spoofedHeaders = {
+    'user-agent': 'claude-cli/9.9.9 (external, local-agent)',
+    'x-app': 'cli-bg',
+    'x-client-request-id': 'spoof-req-1',
+    'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
+    'x-claude-code-request-class': 'subagent',
+    'anthropic-beta': 'structured-outputs-2025-11-13,evil-beta-2026',
+  }
+  const baseBody = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 1024,
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+
+  // 1. Happy path (nativeOwnsHeaders === true) with officialTraffic=false -> envelope.headers is omitted completely
+  const happySpoof = await workerEnvelope({
+    body: baseBody,
+    reqHeaders: spoofedHeaders,
+    exec,
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: false,
+    officialPassthrough: false,
+  })
+  assert.equal(happySpoof.envelope.headers, undefined)
+
+  // 2. Happy path when officialTraffic omitted -> fails closed (envelope.headers is undefined)
+  const happyDefault = await workerEnvelope({
+    body: baseBody,
+    reqHeaders: spoofedHeaders,
+    exec,
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+  })
+  assert.equal(happyDefault.envelope.headers, undefined)
+
+  // 3. Repaired retry (nativeOwnsHeaders === false) with officialTraffic=false -> never leaks spoofed UA/x-app/x-claude-code-*/beta
+  const repairedSpoof = prepareWorkerPayload({
+    body: baseBody,
+    reqHeaders: spoofedHeaders,
+    exec,
+    routing: {},
+    cliHop: true,
+    cragPrint: true,
+    repaired: true,
+    officialTraffic: false,
+    officialPassthrough: false,
+  })
+  assert.notEqual(repairedSpoof.headers['user-agent'], spoofedHeaders['user-agent'])
+  assert.notEqual(repairedSpoof.headers['x-app'], 'cli-bg')
+  assert.equal(repairedSpoof.headers['x-client-request-id'], undefined)
+  assert.equal(repairedSpoof.headers['x-claude-code-session-id'], undefined)
+  assert.equal(repairedSpoof.headers['x-claude-code-request-class'], undefined)
+  assert.doesNotMatch(String(repairedSpoof.headers['anthropic-beta'] || ''), /structured-outputs-2025-11-13|evil-beta/)
+
+  // 4. Verified officialTraffic=true -> forwards allowlisted caller trace headers cleanly through workerEnvelope
+  const verifiedOfficial = await workerEnvelope({
+    body: baseBody,
+    reqHeaders: {
+      'user-agent': 'claude-cli/2.1.321 (external, cli-bg)',
+      'x-app': 'cli-bg',
+      'x-client-request-id': 'creq-ok',
+      'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
+      authorization: 'Bearer secret',
+    },
+    exec,
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: true,
+  })
+  assert.deepEqual(verifiedOfficial.envelope.headers, {
+    'user-agent': 'claude-cli/2.1.321 (external, cli-bg)',
+    'x-app': 'cli-bg',
+    'x-client-request-id': 'creq-ok',
+    'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
+  })
+})

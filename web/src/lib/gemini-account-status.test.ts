@@ -1,5 +1,6 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 import {
   DEFAULT_GEMINI_TEST_PROMPT,
   defaultGeminiTestModel,
@@ -234,13 +235,13 @@ describe('Gemini account presentation', () => {
       vmCredDead(slot({ ...candidate, auth_state: 'reauth_required' }))
     ).toBe(true)
     expect(geminiInferenceErrorLabel('gemini_location_unsupported')).toBe(
-      'Google 地区资格受限'
+      'Google 403：地区或账号受限'
     )
     expect(
       geminiInferenceErrorLabel('gemini_account_verification_required')
     ).toBe('Google 账号需先完成浏览器验证')
     expect(geminiInferenceErrorLabel('gemini_account_ineligible')).toBe(
-      'Google 账号不符合 Antigravity 资格'
+      'Google 账号不符合资格或可能已停用'
     )
     expect(geminiInferenceErrorLabel('license_required')).toBe(
       '未绑定 CRAGGemini 订阅席位'
@@ -252,12 +253,36 @@ describe('Gemini account presentation', () => {
       '宿主运行环境故障'
     )
     expect(geminiInferenceErrorLabel('gemini_inference_failed')).toBe(
-      '未知原因'
+      '上游请求失败'
+    )
+    expect(geminiInferenceErrorLabel('gemini_upstream_unavailable')).toBe(
+      '上游服务暂时不可用（503）'
+    )
+    expect(geminiInferenceErrorLabel('gemini_pool_overloaded')).toBe(
+      '号池高负载（全部账号不可调度）'
     )
     expect(geminiInferenceErrorLabel('raw upstream failure or secret')).toBe(
       '未知原因'
     )
     expect(geminiInferenceErrorLabel(null)).toBe('未知原因')
+
+    // 502 persisted unschedulable state projects to unschedulable schedule_state and accurate error text.
+    const parked502 = geminiSlot({
+      ...candidate,
+      unschedulable: {
+        reason: 'upstream_502',
+        detail: '502 bad gateway',
+        at: '2026-11-26T12:00:00Z',
+        upstream_status: 502,
+      },
+    })
+    expect(parked502.schedule_state).toBe('unschedulable')
+    expect(parked502.unschedulable_reason).toBe('upstream_502')
+    expect(parked502.unschedulable_text).toBe('上游 502 异常 · 已暂停调度')
+    expect(parked502.unschedulable_detail).toMatchObject({
+      message: '502 bad gateway',
+      upstream_status: 502,
+    })
   })
 
   it('uses only current inventory evidence after a rebind or restart', () => {
@@ -310,6 +335,20 @@ describe('Gemini account presentation', () => {
     expect(
       defaultGeminiTestModel(['gemini-3-flash', 'gemini-4-neon-medium'])
     ).toBe('gemini-4-neon-medium')
+    expect(
+      defaultGeminiTestModel([
+        'gemini-4-neon-disabled',
+        'tab_flash_lite_preview',
+        'gemini-3.8-flash-medium',
+      ])
+    ).toBe('gemini-3.8-flash-medium')
+    expect(
+      defaultGeminiTestModel([
+        'gemini-4-neon-disabled',
+        'gemini-4-hydrogen-tiered-high',
+        'gemini-4-hydrogen-high',
+      ])
+    ).toBe('gemini-4-hydrogen-high')
     expect(defaultGeminiTestModel(['gemini-3-flash', 'gemini-2.5-pro'])).toBe(
       'gemini-3-flash'
     )
@@ -321,7 +360,16 @@ describe('Gemini account presentation', () => {
       geminiInferenceErrorAction('gemini_account_verification_required')
     ).toContain('验证链接')
     expect(geminiInferenceErrorAction('gemini_location_unsupported')).toContain(
+      '实际对话'
+    )
+    expect(geminiInferenceErrorAction('gemini_location_unsupported')).toContain(
       '代理'
+    )
+    expect(geminiInferenceErrorAction('gemini_account_ineligible')).toContain(
+      'TOS_VIOLATION'
+    )
+    expect(geminiInferenceErrorAction('gemini_account_ineligible')).toContain(
+      '申诉'
     )
     expect(geminiInferenceErrorAction('gemini_quota_exhausted')).toContain(
       '配额'
@@ -331,7 +379,13 @@ describe('Gemini account presentation', () => {
     )
     expect(geminiInferenceErrorAction('gemini_proxy_error')).toContain('SOCKS5')
     expect(geminiInferenceErrorAction('gemini_inference_failed')).toContain(
-      '刷新'
+      '切号重试'
+    )
+    expect(geminiInferenceErrorAction('gemini_inference_failed')).not.toContain(
+      '身份验证'
+    )
+    expect(geminiInferenceErrorAction('gemini_inference_failed')).not.toContain(
+      '风控'
     )
     expect(
       geminiInferenceErrorAction('gemini_native_worker_unavailable')

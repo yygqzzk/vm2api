@@ -12,6 +12,7 @@ import { isCodexStreamCommitEvent } from '../../src/lib/transport/codex-stream-p
 import { handleCodexProtocol, runCodexKernelHop } from '../../src/lib/protocol/handle-codex.mjs'
 import { createRespond } from '../../src/lib/http/respond.mjs'
 import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 const created = { type: 'response.created', response: { id: 'resp_test', status: 'in_progress', model: 'gpt-test' } }
 const delta = { type: 'response.output_text.delta', delta: 'pong' }
@@ -304,6 +305,7 @@ for (const [protocol, stream] of [
         },
       },
       projectRoot: fx.root,
+      schedulerRuntime: createMockSchedulerRuntime({ projectRoot: fx.root }),
       json: () => {},
       writeSSEHeaders: () => {
         res.headersSent = true
@@ -348,6 +350,7 @@ for (const early of [false, true]) {
           ...handlers,
           routing: {},
           projectRoot: fx.root,
+          schedulerRuntime: createMockSchedulerRuntime({ projectRoot: fx.root }),
           requestStartedAt: Date.now(),
           ops: {
             writeCodexKernelConfig: () => ({}),
