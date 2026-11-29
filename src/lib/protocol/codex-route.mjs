@@ -4,11 +4,11 @@
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { normalizeCodexModelMappings, validateCodexModelMappingsPatch } from './codex-model-mapping.mjs'
-import { CODEX_USER_AGENT, normalizeCodexCatalogVersion } from './codex-models.mjs'
+import { normalizeCodexCatalogVersion } from './codex-models.mjs'
 
 export { isCodexVm, normalizeVmKind } from '../vm/vm-kind.mjs'
 
-export const DEFAULT_CODEX_USER_AGENT = CODEX_USER_AGENT
+export const DEFAULT_CODEX_USER_AGENT = 'auto'
 export const CODEX_UPSTREAM_TRANSPORTS = Object.freeze(['prefer_websocket', 'http'])
 
 export const DEFAULT_CODEX_STICKY_WAIT = Object.freeze({
@@ -73,8 +73,11 @@ export function normalizeInferenceWebsocket(raw = {}) {
 
 function normalizeUserAgent(raw) {
   const value = typeof raw === 'string' ? raw.trim() : ''
-  // Saved factory defaults must advance with the client identity required by newer models.
-  return !value || value === 'codex_cli_rs/0.160.0 (linux x86_64)' ? DEFAULT_CODEX_USER_AGENT : value
+  // Treat the old fork's saved factory value as the kernel default.
+  if (!value || value.toLowerCase() === 'auto' || value === 'codex_cli_rs/0.160.0 (linux x86_64)') {
+    return DEFAULT_CODEX_USER_AGENT
+  }
+  return value
 }
 
 function normalizeUpstreamTransport(raw) {
@@ -173,6 +176,10 @@ export function validateInferenceWebsocketPatch(body = {}) {
   if (Object.prototype.hasOwnProperty.call(codex, 'user_agent')) {
     if (typeof codex.user_agent !== 'string' || !codex.user_agent.trim()) {
       throw typedError('codex.user_agent 必须是非空字符串', 'invalid_user_agent')
+    }
+    const ua = codex.user_agent.trim()
+    if (Buffer.byteLength(ua, 'utf8') > 512 || /[\x00-\x08\x0a-\x1f\x7f]/.test(ua)) {
+      throw typedError('codex.user_agent 包含非法字符或超过 512 字节', 'invalid_user_agent')
     }
   }
   if (Object.prototype.hasOwnProperty.call(codex, 'client_features')) {
