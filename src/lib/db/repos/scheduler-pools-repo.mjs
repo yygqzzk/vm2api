@@ -8,11 +8,12 @@
  * - scheduler_sticky_bindings
  * - scheduler_node_penalties
  *
- * Also exposes `bootstrapSchedulerPools({ db, isStandby })` for idempotent
+ * Also exposes `bootstrapSchedulerPools({ db, isStandby, vms })` for idempotent
  * Leader-only backfill from legacy `vm_pools` / `vm_pool_members` /
  * `api_keys.vm_pool_id` (strictly skipped under `KIN_STANDBY=1`).
  */
 import crypto from 'node:crypto'
+import { isCodexVm } from '../../vm/vm-kind.mjs'
 import { getDb, withTransaction } from '../database.mjs'
 
 export const SCHEDULER_POOL_DEFAULTS = Object.freeze({
@@ -935,44 +936,115 @@ function allocateUniqueLower(base, existingLowerSet, disambiguator) {
  * Strictly skips with zero DB reads/writes when `isStandby === true`
  * (blue-green `KIN_STANDBY=1` boot).
  */
-export function bootstrapSchedulerPools({ db = getDb(), isStandby = false } = {}) {
+export function bootstrapSchedulerPools({ db = getDb(), isStandby = false, vms = [] } = {}) {
   if (isStandby === true) {
     return {
       skipped: true,
       reason: 'standby',
       pools: 0,
       members: 0,
+      repairedMembers: 0,
       bindings: 0,
       apiKeysUpdated: 0,
     }
   }
 
   const now = nowIso()
+  const vmById = new Map(vms.map((vm) => [vm.id, vm]))
   let poolsInserted = 0
   let membersInserted = 0
+  let membersRepaired = 0
   let bindingsInserted = 0
   let apiKeysUpdated = 0
 
   withTransaction(db, () => {
-    // 1. Backfill vm_pools -> scheduler_pools (provider_scope='anthropic', system_prompt_mode='inherit_global')
-    const existingPools = db.prepare('SELECT id, slug, name FROM scheduler_pools').all()
-    const existingIds = new Set(existingPools.map((r) => r.id))
+    const existingPools = db
+      .prepare(
+        'SELECT id, slug, name, enabled, provider_scope, system_prompt_mode, config_version, created_at, updated_at FROM scheduler_pools',
+      )
+      .all()
+    const existingById = new Map(existingPools.map((row) => [row.id, row]))
     const usedSlugs = new Set(existingPools.map((r) => String(r.slug || '').toLowerCase()))
     const usedNames = new Set(existingPools.map((r) => String(r.name || '').toLowerCase()))
 
     const legacyPools = db
       .prepare('SELECT id, name, enabled, created_at, updated_at FROM vm_pools ORDER BY created_at, id')
       .all()
+    const legacyMembersByPool = new Map()
+    const legacyMembers = db
+      .prepare('SELECT pool_id, vm_id, created_at FROM vm_pool_members ORDER BY pool_id, vm_id')
+      .all()
+    for (const member of legacyMembers) {
+      const members = legacyMembersByPool.get(member.pool_id) || []
+      members.push({ ...member, nodeType: isCodexVm(vmById.get(member.vm_id)) ? 'codex_vm' : 'claude_vm' })
+      legacyMembersByPool.set(member.pool_id, members)
+    }
 
     const insertPool = db.prepare(`
       INSERT INTO scheduler_pools (
         id, slug, name, enabled, provider_scope, system_prompt_mode, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'anthropic', 'inherit_global', ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (id) DO NOTHING
+    `)
+    const insertMember = db.prepare(`
+      INSERT INTO scheduler_pool_members (
+        pool_id, node_type, node_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (pool_id, node_type, node_id) DO NOTHING
+    `)
+    const readMembers = db.prepare('SELECT * FROM scheduler_pool_members WHERE pool_id = ?')
+    const repairMember = db.prepare(
+      "UPDATE scheduler_pool_members SET node_type = 'codex_vm' WHERE pool_id = ? AND node_id = ? AND node_type = 'claude_vm'",
+    )
+    const repairPool = db.prepare(`
+      UPDATE scheduler_pools
+      SET provider_scope = ?, system_prompt_mode = ?, config_version = config_version + 1, updated_at = ?
+      WHERE id = ?
     `)
 
     for (const lp of legacyPools) {
-      if (existingIds.has(lp.id)) continue
+      const members = legacyMembersByPool.get(lp.id) || []
+      const codex = members.filter((member) => member.nodeType === 'codex_vm')
+      let providerScope = 'anthropic'
+      if (codex.length > 0) providerScope = codex.length === members.length ? 'openai' : 'mixed'
+      const promptMode = defaultSystemPromptModeForProvider(providerScope)
+      const existing = existingById.get(lp.id)
+      if (existing) {
+        // Repair the previous bootstrap's exact rows and preserve edits in the unified scheduler.
+        if (
+          codex.length === 0 ||
+          existing.provider_scope !== 'anthropic' ||
+          existing.system_prompt_mode !== 'inherit_global' ||
+          Number(existing.config_version) !== 1 ||
+          Number(existing.enabled) !== Number(lp.enabled) ||
+          existing.created_at !== lp.created_at ||
+          existing.updated_at !== lp.updated_at
+        )
+          continue
+        const timestamps = new Map(members.map((member) => [member.vm_id, member.created_at]))
+        const stored = readMembers.all(lp.id).map(rowToMember)
+        if (
+          stored.length !== members.length ||
+          stored.some(
+            (member) =>
+              member.node_type !== 'claude_vm' ||
+              !member.enabled ||
+              member.member_role !== 'active' ||
+              member.member_order !== 0 ||
+              member.weight_tier_override !== null ||
+              member.sub_weight_override !== null ||
+              member.created_at !== timestamps.get(member.node_id) ||
+              member.updated_at !== member.created_at,
+          )
+        )
+          continue
+        for (const member of codex) {
+          membersRepaired += Number(repairMember.run(lp.id, member.vm_id).changes)
+        }
+        repairPool.run(providerScope, promptMode, now, lp.id)
+        continue
+      }
+
       const baseSlug = slugifyPoolName(lp.name, lp.id)
       const slug = allocateUniqueLower(baseSlug, usedSlugs, lp.id)
       const rawName = String(lp.name || lp.id).trim() || lp.id
@@ -981,37 +1053,25 @@ export function bootstrapSchedulerPools({ db = getDb(), isStandby = false } = {}
         : (usedNames.add(rawName.toLowerCase()), rawName)
       const createdAt = lp.created_at || now
       const updatedAt = lp.updated_at || createdAt
-      const info = insertPool.run(lp.id, slug, name, Number(lp.enabled) ? 1 : 0, createdAt, updatedAt)
-      if (Number(info.changes) > 0) {
-        poolsInserted += 1
-        existingIds.add(lp.id)
+      const info = insertPool.run(
+        lp.id,
+        slug,
+        name,
+        Number(lp.enabled) ? 1 : 0,
+        providerScope,
+        promptMode,
+        createdAt,
+        updatedAt,
+      )
+      if (!Number(info.changes)) continue
+      poolsInserted += 1
+      for (const member of members) {
+        const ts = member.created_at || now
+        membersInserted += Number(insertMember.run(lp.id, member.nodeType, member.vm_id, ts, ts).changes)
       }
     }
 
-    // 2. Backfill vm_pool_members -> scheduler_pool_members (node_type='claude_vm')
-    const legacyMembers = db
-      .prepare(`
-        SELECT m.pool_id, m.vm_id, m.created_at
-        FROM vm_pool_members m
-        INNER JOIN scheduler_pools p ON p.id = m.pool_id
-        ORDER BY m.pool_id, m.vm_id
-      `)
-      .all()
-
-    const insertMember = db.prepare(`
-      INSERT INTO scheduler_pool_members (
-        pool_id, node_type, node_id, created_at, updated_at
-      ) VALUES (?, 'claude_vm', ?, ?, ?)
-      ON CONFLICT (pool_id, node_type, node_id) DO NOTHING
-    `)
-
-    for (const lm of legacyMembers) {
-      const ts = lm.created_at || now
-      const info = insertMember.run(lm.pool_id, lm.vm_id, ts, ts)
-      if (Number(info.changes) > 0) membersInserted += 1
-    }
-
-    // 3. Backfill api_keys.vm_pool_id -> api_key_pool_bindings (is_default=1) + api_keys.default_pool_id (only when empty)
+    // Keep legacy key bindings unless the operator has configured a different default.
     const legacyBoundKeys = db
       .prepare(`
         SELECT k.id, k.vm_pool_id, k.default_pool_id, k.created_at
@@ -1062,6 +1122,7 @@ export function bootstrapSchedulerPools({ db = getDb(), isStandby = false } = {}
     reason: null,
     pools: poolsInserted,
     members: membersInserted,
+    repairedMembers: membersRepaired,
     bindings: bindingsInserted,
     apiKeysUpdated,
   }

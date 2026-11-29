@@ -426,8 +426,8 @@ if (vmSync.reclaimed_vm_ids.length) {
 }
 // Idempotent Leader-only backfill of legacy vm_pools -> scheduler_pools (skipped under KIN_STANDBY=1 until SIGUSR2).
 runAtActivation('scheduler-pools-bootstrap', () => {
-  const res = bootstrapSchedulerPools({ db: getDb(), isStandby: !standbyActive })
-  if (res.pools || res.members || res.bindings || res.apiKeysUpdated) {
+  const res = bootstrapSchedulerPools({ db: getDb(), isStandby: !standbyActive, vms: listVms(cfg.paths.project) })
+  if (res.pools || res.members || res.repairedMembers || res.bindings || res.apiKeysUpdated) {
     console.log('[db] scheduler pools bootstrapped:', JSON.stringify(res))
   }
 })

@@ -50,8 +50,8 @@ class CutoverVerification(unittest.TestCase):
         self.before = {
             "control": {"Id": "old-control", "Name": "/vm2api", "Image": "sha256:old",
                         "Mounts": [], "Config": {"Labels": {"org.opencontainers.image.revision": "old-revision"},
-                                                 "Env": ["BASE=1", "EXTRA=production"]}},
-            "slots": {}, "files": {}, "database": {"protected": {}},
+                                                 "Env": ["BASE=1", "EXTRA=production"], "Image": "old-image"}},
+            "slots": {}, "files": {}, "database": {"protected": {}}, "observed_at_ms": 1_000,
         }
         self.live = {
             **self.before["control"], "Id": "new-control", "Image": "sha256:new",
@@ -67,6 +67,13 @@ class CutoverVerification(unittest.TestCase):
         self.cutover.browser_image = None
         self.cutover.postgres = None
         self.cutover.revision = "new-revision"
+        self.running_slot = {
+            **dict.fromkeys(("protected_hash", "account_identity_hash", "container_id",
+                             "started_at", "image_id", "container_mounts_hash")),
+            "status": "running", "schedulable": True, "healthy": True, "inflight": 0, "queue_depth": 0,
+            "schedule_config_hash": "schedule-config", "schedule_state": "on",
+            "restriction_reason": None, "restriction_until": None, "unschedulable_reason": None,
+        }
         cutover.save(self.root / "before.json", self.before)
         cutover.save(self.root / "database.json", self.before["database"])
         cutover.save(self.root / "manifest.json", {"database_quick_check": "ok"})
@@ -138,11 +145,8 @@ class CutoverVerification(unittest.TestCase):
                 self.assertEqual(result["image_id"], "sha256:new")
 
     def test_verify_checks_running_kernels_and_preserves_paused_slot_state(self):
-        slot = dict.fromkeys(("protected_hash", "account_identity_hash", "schedule_state", "container_id",
-                              "started_at", "image_id", "container_mounts_hash"))
-        running = {**slot, "status": "running", "schedulable": True, "healthy": True,
-                   "inflight": 0, "queue_depth": 0}
-        paused = {**running, "status": "paused", "schedulable": False}
+        running = self.running_slot
+        paused = {**running, "status": "paused", "schedulable": False, "schedule_state": "off"}
         self.before["slots"] = {"running": running, "paused": paused}
 
         after = {"running": running, "paused": {**paused, "healthy": False}}
@@ -155,6 +159,59 @@ class CutoverVerification(unittest.TestCase):
             self.verify(self.live, slots={**after, "running": {**running, "healthy": False}})
         with self.assertRaisesRegex(RuntimeError, "Protected slot field changed.*:status"):
             self.verify(self.live, slots={**after, "paused": {**paused, "status": "running"}})
+
+    def test_verify_allows_only_live_quota_changes_on_running_schedulable_slots(self):
+        running = self.running_slot
+        quota_limited = {**running, "schedule_state": "restricted",
+                         "restriction_reason": "quota_5h_header", "restriction_until": 2_000}
+        weekly = {**quota_limited, "restriction_reason": "quota_7d_header"}
+        for old, new in [(running, quota_limited), (weekly, running), (quota_limited, weekly)]:
+            with self.subTest(old=old["restriction_reason"], new=new["restriction_reason"]):
+                self.before["slots"] = {"vm": old}
+                self.assertTrue(self.verify(self.live, slots={"vm": new})["passed"])
+        self.before["slots"] = {"vm": running}
+        for overrides, field in [
+            ({"restriction_until": None}, "schedule_state"),
+            ({"restriction_until": 900}, "schedule_state"),
+            ({"restriction_reason": "kernel_faulted"}, "schedule_state"),
+            ({"schedule_state": "off"}, "schedule_state"),
+            ({"schedule_config_hash": "changed"}, "schedule_config_hash"),
+            ({"unschedulable_reason": "no_credential"}, "unschedulable_reason"),
+            ({"schedulable": False}, "schedulable"),
+        ]:
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(RuntimeError, "Protected slot field changed.*:" + field):
+                self.verify(self.live, slots={"vm": {**quota_limited, **overrides}})
+        self.before["slots"] = {"vm": {**running, "schedulable": False}}
+        with self.assertRaisesRegex(RuntimeError, "Protected slot field changed.*:schedule_state"):
+            self.verify(self.live, slots={"vm": {**quota_limited, "schedulable": False}})
+
+    def test_verify_still_compares_display_state_for_legacy_backups(self):
+        old = {k: v for k, v in self.running_slot.items()
+               if k not in ("schedule_config_hash", "restriction_reason", "restriction_until", "unschedulable_reason")}
+        self.before["slots"] = {"vm": old}
+        self.assertTrue(self.verify(self.live, slots={"vm": self.running_slot})["passed"])
+        with self.assertRaisesRegex(RuntimeError, "Protected slot field changed.*:schedule_state"):
+            self.verify(self.live, slots={"vm": {**self.running_slot, "schedule_state": "restricted",
+                                                "restriction_reason": "quota_5h_header", "restriction_until": 2_000}})
+
+    def test_schedule_config_preserves_operator_changes_holds_and_credentials(self):
+        proxy_hold = {"reason": "proxy_cooldown", "detail": {"tag": "proxy"}, "at": "old"}
+        record = {"schedulable": False, "schedule_hold": proxy_hold}
+        fingerprint = cutover.slot_schedule_config_hash(record)
+        self.assertEqual(fingerprint, cutover.slot_schedule_config_hash(
+            {**record, "schedule_hold": {**proxy_hold, "at": "refreshed"}}))
+        for change in [
+            {"schedule_hold": None},
+            {"schedule_hold": {**proxy_hold, "detail": {"tag": "other"}}},
+            {"schedule_hold": {**proxy_hold, "reason": "maintenance"}},
+            {"schedule_off": True, "schedule_off_reason": "disabled"},
+            {"schedule_operator_revision": 1},
+            {"test_schedule_hold": {"reason": "test_auto_pause"}},
+            {"unschedulable": {"reason": "oauth_revoked"}},
+            {"schedule_disabled_reason": "legacy"},
+        ]:
+            with self.subTest(change=change):
+                self.assertNotEqual(fingerprint, cutover.slot_schedule_config_hash({**record, **change}))
 
     def test_verify_still_rejects_wrong_images_revisions_mounts_and_environment(self):
         cases = [
@@ -185,6 +242,9 @@ class CutoverVerification(unittest.TestCase):
              patch.object(cutover.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
             def replace(*args, **kwargs):
                 self.assertEqual(json.loads((self.root / "compose-environment.json").read_text()), {"EXTRA": "production"})
+                rollback = self.root / "rollback.sh"
+                self.assertEqual(rollback.stat().st_mode & 0o777, 0o700)
+                self.assertIn("export VM2API_FORK_IMAGE=old-image", rollback.read_text())
                 return SimpleNamespace(returncode=0)
             run.side_effect = replace
             c.deploy(self.root)

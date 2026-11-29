@@ -14,6 +14,7 @@ import {
   preflightSqliteToPostgres,
 } from '../../scripts/migrate-sqlite-to-pg.mjs'
 import { seedMockSqlite } from '../../scripts/seed-mock-sqlite.mjs'
+import { resolvePoolAccessForKey } from '../../src/lib/admin/key-scope.mjs'
 import { applyMigrations, createDatabase } from '../../src/lib/db/database.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
@@ -499,6 +500,7 @@ test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=
     reason: 'standby',
     pools: 0,
     members: 0,
+    repairedMembers: 0,
     bindings: 0,
     apiKeysUpdated: 0,
   })
@@ -563,6 +565,7 @@ test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=
     reason: null,
     pools: 3,
     members: 3,
+    repairedMembers: 0,
     bindings: 1,
     apiKeysUpdated: 1,
   })
@@ -617,6 +620,7 @@ test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=
     reason: null,
     pools: 0,
     members: 0,
+    repairedMembers: 0,
     bindings: 0,
     apiKeysUpdated: 0,
   })
@@ -639,6 +643,7 @@ test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=
     reason: null,
     pools: 0,
     members: 0,
+    repairedMembers: 0,
     bindings: 0,
     apiKeysUpdated: 0,
   })
@@ -656,6 +661,99 @@ test('bootstrapSchedulerPools skips strictly with zero DB access when isStandby=
     repo.listBindingsByKey('key_active').map((b) => b.pool_id),
     [manualPool.id],
   )
+})
+
+function verifyLegacyCodexPools(db) {
+  const timestamp = '2026-11-27T08:00:00.000Z'
+  const codex = { id: 'vm_migration_codex', platform: 'openai' }
+  const claude = { id: 'vm_migration_claude', platform: 'anthropic' }
+  const staleCodex = { id: 'vm_migration_stale', family: 'codex' }
+  const manualCodex = { id: 'vm_migration_manual', codex_kernel: true }
+  const vms = [codex, claude, staleCodex, manualCodex]
+  const legacyPool = db.prepare(
+    'INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+  )
+  const legacyMember = db.prepare('INSERT INTO vm_pool_members (pool_id, vm_id, created_at) VALUES (?, ?, ?)')
+  const key = db.prepare(
+    'INSERT INTO api_keys (id, name, key, status, vm_pool_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  )
+  const backfilledPool = db.prepare(`
+    INSERT INTO scheduler_pools (id, slug, name, enabled, provider_scope, system_prompt_mode, created_at, updated_at)
+    VALUES (?, ?, ?, 1, 'anthropic', 'inherit_global', ?, ?)
+  `)
+  const backfilledMember = db.prepare(`
+    INSERT INTO scheduler_pool_members (pool_id, node_type, node_id, created_at, updated_at)
+    VALUES (?, 'claude_vm', ?, ?, ?)
+  `)
+  const fresh = 'pool_migration_mixed'
+  const stale = 'pool_migration_stale'
+  const manual = 'pool_migration_manual'
+  for (const [poolId, members] of [
+    [fresh, [codex, claude]],
+    [stale, [staleCodex]],
+    [manual, [manualCodex]],
+  ]) {
+    legacyPool.run(poolId, poolId, timestamp, timestamp)
+    for (const vm of members) legacyMember.run(poolId, vm.id, timestamp)
+  }
+  for (const [poolId, vm] of [
+    [stale, staleCodex],
+    [manual, manualCodex],
+  ]) {
+    backfilledPool.run(poolId, poolId, poolId, timestamp, timestamp)
+    backfilledMember.run(poolId, vm.id, timestamp, timestamp)
+  }
+  key.run('key_migration_mixed', 'Migration Mixed', 'sk-migration-mixed', 'active', fresh, timestamp)
+  key.run('key_migration_stale', 'Migration Stale', 'sk-migration-stale', 'active', stale, timestamp)
+  const repo = new SchedulerPoolsRepo(db)
+  repo.update(manual, { description: 'operator edit' })
+  repo.setMembers(manual, [{ node_id: manualCodex.id, node_type: 'claude_vm', enabled: false }])
+  const manualBefore = repo.get(manual)
+
+  const result = bootstrapSchedulerPools({ db, vms })
+  assert.equal(result.repairedMembers, 1)
+  const freshPool = repo.get(fresh)
+  const repairedPool = repo.get(stale)
+  assert.equal(freshPool.provider_scope, 'mixed')
+  assert.deepEqual(Object.fromEntries(freshPool.members.map((member) => [member.node_id, member.node_type])), {
+    [claude.id]: 'claude_vm',
+    [codex.id]: 'codex_vm',
+  })
+  assert.equal(repairedPool.provider_scope, 'openai')
+  assert.equal(repairedPool.system_prompt_mode, 'passthrough')
+  assert.deepEqual(
+    repairedPool.members.map((member) => [member.node_id, member.node_type]),
+    [[staleCodex.id, 'codex_vm']],
+  )
+  assert.deepEqual(repo.get(manual), manualBefore)
+  for (const [keyId, vmId] of [
+    ['key_migration_mixed', codex.id],
+    ['key_migration_stale', staleCodex.id],
+  ]) {
+    const record = db.prepare('SELECT * FROM api_keys WHERE id = ?').get(keyId)
+    const access = resolvePoolAccessForKey({
+      key: record,
+      apiKeyKind: 'managed',
+      model: 'gpt-5.5',
+      poolsRepo: repo,
+      vms,
+    })
+    assert.equal(access.ok, true)
+    assert.deepEqual(access.allowedCodexVmIds, [vmId])
+  }
+
+  assert.equal(bootstrapSchedulerPools({ db, vms }).repairedMembers, 0)
+  assert.deepEqual(repo.get(fresh), freshPool)
+  assert.deepEqual(repo.get(stale), repairedPool)
+  assert.deepEqual(repo.get(manual), manualBefore)
+}
+
+test('legacy Codex pool bootstrap preserves provider membership and repairs an untouched prior backfill', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-codex-pool-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+  t.after(() => db.close())
+  verifyLegacyCodexPools(db)
 })
 
 test('SQL translation for SchedulerPoolsRepo queries produces valid PostgreSQL SQL and server.mjs wires Leader-only bootstrap', () => {
@@ -678,7 +776,7 @@ test('SQL translation for SchedulerPoolsRepo queries produces valid PostgreSQL S
   )
   assert.match(
     serverSrc,
-    /runAtActivation\(\s*'scheduler-pools-bootstrap'[\s\S]*?bootstrapSchedulerPools\(\{\s*db:\s*getDb\(\),\s*isStandby:\s*!standbyActive\s*\}\)/,
+    /runAtActivation\(\s*'scheduler-pools-bootstrap'[\s\S]*?bootstrapSchedulerPools\(\{[\s\S]*?vms:\s*listVms\(cfg\.paths\.project\)/,
   )
 })
 
@@ -799,6 +897,7 @@ test('PostgreSQL 008 migration, SchedulerPoolsRepo, bootstrapSchedulerPools, and
     assert.equal(created.session_busy_wait_ms, 0)
     const boot = bootstrapSchedulerPools({ db: syncDb, isStandby: false })
     assert.equal(boot.skipped, false)
+    verifyLegacyCodexPools(syncDb)
   } finally {
     syncDb.close()
   }

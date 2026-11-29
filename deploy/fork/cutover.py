@@ -68,6 +68,29 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def slot_schedule_config_hash(record):
+    fields = ("schedulable", "schedule_manual", "schedule_disabled_reason", "schedule_disabled_detail",
+              "schedule_off", "schedule_off_reason", "schedule_operator_revision", "schedule_hold",
+              "test_schedule_hold", "unschedulable")
+    state = {field: record.get(field) for field in fields}
+    hold = state["schedule_hold"]
+    if hold and hold.get("reason") == "proxy_cooldown":
+        # Reapplying the same proxy hold can refresh its timestamp.
+        state["schedule_hold"] = {key: value for key, value in hold.items() if key != "at"}
+    return digest(state)
+
+
+def can_vary_with_quota(slot, observed_at_ms):
+    if slot["status"] != "running" or slot["schedulable"] is not True:
+        return False
+    if slot["schedule_state"] == "on":
+        return slot["restriction_reason"] is None
+    until = slot["restriction_until"]
+    return (slot["schedule_state"] == "restricted"
+            and slot["restriction_reason"] in ("quota_5h_header", "quota_7d_header")
+            and isinstance(until, (int, float)) and until > observed_at_ms)
+
+
 def file_hash(file):
     h = hashlib.sha256()
     with open(file, "rb") as stream:
@@ -208,6 +231,7 @@ class Cutover:
         print(json.dumps(result))
 
     def snapshot(self):
+        observed_at_ms = time.time_ns() // 1_000_000
         listing = self.api("/api/panel/vms")
         rows = listing if isinstance(listing, list) else listing["items"]
         slots = {}
@@ -227,7 +251,12 @@ class Cutover:
             slots[vid] = {
                 "protected_hash": digest({f: record.get(f) for f in protected}),
                 "account_identity_hash": digest(identities),
-                "status": row.get("status"), "schedulable": row.get("schedulable"), "schedule_state": row.get("schedule_state"),
+                "status": row.get("status"), "schedulable": row.get("schedulable"),
+                "schedule_config_hash": slot_schedule_config_hash(record),
+                "schedule_state": row.get("schedule_state"),
+                "restriction_reason": row.get("restriction_reason"),
+                "restriction_until": row.get("restriction_until"),
+                "unschedulable_reason": row.get("unschedulable_reason"),
                 "inflight": row.get("inflight") or 0, "queue_depth": row.get("queue_depth") or 0,
                 "healthy": health.get("status") == 200 and health.get("healthy") is True and health.get("process_up") is True,
                 "container_id": ci["Id"], "started_at": ci["State"]["StartedAt"], "image_id": ci["Image"],
@@ -238,7 +267,8 @@ class Cutover:
         paths.extend(f for f in self.protected_vm_files())
         database = self.database_state()
         control = inspect_container(self.control["Name"].lstrip("/"))
-        return {"control": control, "slots": slots, "files": {str(f): file_hash(f) for f in paths}, "database": database}
+        return {"control": control, "slots": slots, "files": {str(f): file_hash(f) for f in paths},
+                "database": database, "observed_at_ms": observed_at_ms}
 
     def protected_vm_files(self):
         yield from protected_vm_files(self.vmroot)
@@ -491,11 +521,24 @@ for (const id of IDS) {
         actual_env = dict(item.split("=", 1) for item in after["control"]["Config"]["Env"] if "=" in item)
         require(actual_env == expected_env, "Effective container environment differs from Compose and image")
         require(set(after["slots"]) == set(before["slots"]), "Slot set changed")
+        quota_state_changes = 0
         for vid, old in before["slots"].items():
-            for field in ("protected_hash", "account_identity_hash", "status", "schedulable", "schedule_state",
-                          "container_id", "started_at", "image_id", "container_mounts_hash"):
-                require(after["slots"][vid][field] == old[field],
-                        "Protected slot field changed: " + hashlib.sha256(vid.encode()).hexdigest()[:12] + ":" + field)
+            live = after["slots"][vid]
+            slot_hash = hashlib.sha256(vid.encode()).hexdigest()[:12]
+            fields = ("protected_hash", "account_identity_hash", "status", "schedulable",
+                      "container_id", "started_at", "image_id", "container_mounts_hash")
+            comparable_state = ("schedule_state",)
+            has_schedule_metadata = "schedule_config_hash" in old
+            if has_schedule_metadata:
+                fields += ("schedule_config_hash", "unschedulable_reason")
+                comparable_state += ("restriction_reason",)
+            for field in fields:
+                require(live[field] == old[field], f"Protected slot field changed: {slot_hash}:{field}")
+            if any(live[field] != old[field] for field in comparable_state):
+                require(has_schedule_metadata and can_vary_with_quota(old, before["observed_at_ms"])
+                        and can_vary_with_quota(live, after["observed_at_ms"]),
+                        f"Protected slot field changed: {slot_hash}:schedule_state")
+                quota_state_changes += 1
         summary = self.fleet_summary(after)
         require(summary["healthy_required_kernels"] == summary["required_kernels"], "Not all required kernels healthy")
         expected_db = json.loads((folder / "database.json").read_text())
@@ -513,12 +556,15 @@ for (const id of IDS) {
                 "mounts_and_compose_environment_preserved": True, "protected_configuration_preserved": True,
                 "account_identity_and_fingerprints_preserved": True, "slot_containers_unchanged": True,
                 "protected_rows_unchanged": True, "business_additions_during_window": additions,
+                "quota_state_changes": quota_state_changes,
                 **summary}
 
     def rollback_script(self, folder):
         prefix = self.compose_prefix()
         script = folder / "rollback.sh"
+        old_reference = self.control["Config"]["Image"]
         script.write_text("#!/bin/sh\nset -eu\n# Restores the previous program only; the business database is kept.\ncd " + shlex.quote(str(self.root)) + "\n"
+                          + "export VM2API_FORK_IMAGE=" + shlex.quote(old_reference) + "\n"
                           + shlex.join(prefix + ["up", "-d", "--no-deps", "--pull", "never", "vm2api"]) + "\n")
         script.chmod(0o700)
         return script
@@ -542,6 +588,7 @@ for (const id of IDS) {
         require(image["Config"]["Labels"].get("org.opencontainers.image.revision") == self.revision, "Candidate revision mismatch")
         candidate = self.candidate_file(folder) if self.candidate_file(folder).exists() else self.write_candidate(folder)
         save(folder / "compose-environment.json", self.validate_compose(folder))
+        rollback = self.rollback_script(folder)
         prefix = self.compose_prefix() + ["-f", str(candidate)]
         old_image = before["control"]["Image"]
         old_revision = before["control"]["Config"]["Labels"].get("org.opencontainers.image.revision")
@@ -574,7 +621,7 @@ for (const id of IDS) {
                 self._release_hold(folder)
                 raise
             with (folder / "rollback.log").open("a") as log:
-                reverted = subprocess.run([str(self.rollback_script(folder))], cwd=self.root, stdout=log, stderr=log, timeout=180)
+                reverted = subprocess.run([str(rollback)], cwd=self.root, stdout=log, stderr=log, timeout=180)
             require(reverted.returncode == 0, "Rollback command failed; see restricted log")
             self.wait_health()
             self.warm_kernels(folder, before)
