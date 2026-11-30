@@ -2843,3 +2843,84 @@ async fn host_memory_pressure_keeps_pinned_conversations_and_refuses_new_ones() 
     )
     .await;
 }
+
+#[tokio::test]
+async fn business_memory_is_pool_serial_but_leaves_a_foreground_seat() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let nt = NodeType::CodexVm;
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: "p".into(),
+                slug: "business".into(),
+                provider_scope: ProviderScope::Openai,
+                session_queue_timeout_ms: 10,
+                queue_wait_ms: 0,
+                members: vec![member_cfg("codex_vm:a", nt, "a", 1)],
+                ..Default::default()
+            }],
+            nodes: vec![node_cfg("codex_vm:a", nt, "a", Provider::Openai, 1, 2, 20)],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+    });
+    let req = |id, sid, memory| {
+        let mut r = base_req(id, "p", "gpt", ModelFamily::Openai, sid, None);
+        r.session_id_source = Some(if memory { "codex_memory" } else { "explicit" }.into());
+        r.protocol = "openai.responses".into();
+        r
+    };
+    let m = eng
+        .acquire(req("first-memory", "isolated-a", true))
+        .await
+        .unwrap();
+    let err = eng
+        .acquire(req("other-tenant", "isolated-b", true))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::SessionQueueTimeout);
+    let holder = err.to_envelope().error.gate_holder.unwrap();
+    assert_eq!(holder.scheduler_request_id, "first-memory");
+    assert_eq!(holder.work_class, "memory");
+    assert!(holder.held_ms >= 10);
+    let user = eng.acquire(req("foreground", "main", false)).await.unwrap();
+    let err = eng
+        .acquire(req("follow-up", "main", false))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::SessionQueueTimeout);
+    assert_eq!(
+        err.to_envelope()
+            .error
+            .gate_holder
+            .unwrap()
+            .scheduler_request_id,
+        "foreground"
+    );
+
+    release_ok(&eng, &m.lease_id);
+    let mut limited = req("limit", "isolated-c", true);
+    limited.no_queue = true;
+    assert!(
+        eng.acquire(limited).await.is_err(),
+        "memory must leave the last physical seat free"
+    );
+    let other = eng
+        .acquire(req("second-user", "other", false))
+        .await
+        .unwrap();
+    release_ok(&eng, &user.lease_id);
+    release_ok(&eng, &other.lease_id);
+    let next = eng
+        .acquire(req("after-release", "isolated-c", true))
+        .await
+        .unwrap();
+    release_ok(&eng, &next.lease_id);
+    assert_eq!(eng.health().active_session_gates, 0);
+}

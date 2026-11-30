@@ -307,7 +307,8 @@ pub fn filter_members_for<'a>(
                 }
             }
 
-            let snap_m = st.snapshot_metrics(&node.capacity);
+            let mut snap_m = st.snapshot_metrics(&node.capacity);
+            snap_m.max_concurrency = req.concurrency_limit(snap_m.max_concurrency);
 
             if st.node_cooldown_until_ms > now_ms {
                 let left = st.node_cooldown_until_ms.saturating_sub(now_ms);
@@ -372,7 +373,7 @@ pub fn filter_members_for<'a>(
             }
             NodeMetricsSnapshot {
                 in_flight: 0,
-                max_concurrency: node.capacity.max_concurrency,
+                max_concurrency: req.concurrency_limit(node.capacity.max_concurrency),
                 active_sessions: 0,
                 max_sessions: node.capacity.max_sessions,
                 quota_util_5h_pct: 0.0,

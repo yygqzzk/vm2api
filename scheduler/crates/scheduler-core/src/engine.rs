@@ -474,18 +474,19 @@ impl SchedulerEngine {
 
         // 3. ★ Entry Atomic FIFO SessionGate (BEFORE any candidate filtering or slot reservation!) ★
         //    Key uses `start_pool.id` so Turn 1 fallback to P2 and Turn 2 share the exact same gate.
-        let gate_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
+        let gate_key = req.gate_key(&start_pool.id);
         let mut gate_wait_ms = 0u64;
         let gate_guard: Option<GateHoldGuard> =
             if !dry_run && !req.is_ephemeral_probe && !req.skip_session_gate {
                 let t_gate = Instant::now();
                 let g = self
                     .session_gates
-                    .acquire(
+                    .acquire_for(
                         &gate_key,
                         req.no_queue,
                         start_pool.session_queue_max,
                         start_pool.session_queue_timeout_ms,
+                        &req.request_id,
                     )
                     .await?;
                 gate_wait_ms = t_gate.elapsed().as_millis() as u64;
@@ -674,7 +675,7 @@ impl SchedulerEngine {
         explain.session_gate.wait_ms = gate_wait_ms;
 
         if dry_run && !req.is_ephemeral_probe && !req.skip_session_gate {
-            let gk = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
+            let gk = req.gate_key(&start_pool.id);
             let (busy, depth) = self.session_gates.peek(&gk);
             explain.set_gate_peek(busy, depth);
         }
@@ -1218,7 +1219,7 @@ impl SchedulerEngine {
             }
 
             // Concurrency limit
-            if cap.max_concurrency == 0 || st.effective_in_flight() >= cap.max_concurrency {
+            if st.effective_in_flight() >= req.concurrency_limit(cap.max_concurrency) {
                 return None;
             }
 

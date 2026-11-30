@@ -606,3 +606,221 @@ test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, an
   assert.deepEqual(attempt?.uds_packed, { used: true, delta: true, retriedFull: false })
   assert.equal(attempt?.node?.first_generated_event_type, 'response.completed')
 })
+
+test('business memory uses a separate scheduler and upstream session without changing foreground continuity', async (t) => {
+  const sessions = []
+  const fx = fixture(t, {
+    body: { input: [{ role: 'user', content: 'history to summarize' }], store: false },
+    headers: {
+      'session-id': 'interactive',
+      'x-codex-turn-metadata': JSON.stringify({ request_kind: 'memory', thread_source: 'memory_consolidation' }),
+    },
+    hop: async ({ envelope }) => {
+      sessions.push(envelope)
+      return { ok: true, status: 200, terminalState: 'verified', body: response }
+    },
+  })
+  const a = fx.args
+  a.routing = { sticky: { outbound_session: 'passthrough' } }
+  a.historyTenant = 'key:test'
+  a.poolAccess = {
+    legacy: false,
+    originPool: { id: 'p', slug: 'business' },
+    effectivePool: { id: 'p', slug: 'business', provider_scope: 'openai' },
+  }
+  const acquired = []
+  const orig = a.schedulerRuntime.acquireNode
+  a.schedulerRuntime.acquireNode = async (p) => {
+    acquired.push(p)
+    return orig(p)
+  }
+  for (const slug of ['business', 'business', 'other']) {
+    a.poolAccess.effectivePool.slug = slug
+    await handleCodexProtocol(a)
+  }
+  assert.equal(acquired[0].sessionIdSource, 'codex_memory')
+  assert.equal(acquired[0].isEphemeralProbe, false)
+  assert.equal(acquired[0].sessionId, acquired[1].sessionId)
+  assert.notEqual(acquired[0].sessionId, 'interactive')
+  assert.equal(acquired[2].sessionId, 'interactive')
+  assert.notEqual(sessions[0].session.session_id, 'interactive')
+  assert.equal(sessions[0].session.session_id, sessions[1].session.session_id)
+  assert.equal(sessions[0].body.prompt_cache_key, sessions[0].session.session_id)
+  assert.equal(sessions[2].session.session_id, 'interactive')
+})
+
+test('memory trial preserves state-bound, unclassified and out-of-scope calls', async (t) => {
+  const metadata = { request_kind: 'memory', thread_source: 'memory_consolidation' }
+  for (const variant of [
+    'previous',
+    'turn-state',
+    'body-state',
+    'conversation',
+    'tool-result',
+    'file',
+    'encrypted',
+    'item-reference',
+    'stored',
+    'missing-session',
+    'malformed',
+    'wrong-kind',
+    'wrong-source',
+    'downgrade',
+    'fallback',
+    'other-provider',
+    'disabled',
+  ]) {
+    const fx = fixture(t, {
+      body: { input: [{ type: 'message', role: 'user', content: 'summarize' }], store: false },
+      headers: { 'session-id': 'user-session', 'x-codex-turn-metadata': JSON.stringify(metadata) },
+    })
+    const a = fx.args,
+      headers = a.req.headers,
+      body = a.inbound
+    a.historyTenant = 'key:canary'
+    a.poolAccess = { legacy: false, effectivePool: { id: 'p', slug: 'business', provider_scope: 'openai' } }
+    if (variant === 'previous') body.previous_response_id = 'resp_previous'
+    if (variant === 'turn-state') headers['x-codex-turn-state'] = 'opaque'
+    if (variant === 'body-state') body.client_metadata = { 'x-codex-turn-state': 'opaque' }
+    if (variant === 'conversation') body.conversation = 'conv-1'
+    if (variant === 'tool-result') body.input = [{ type: 'function_call_output', call_id: 'missing', output: 'data' }]
+    if (variant === 'file') body.input = [{ role: 'user', content: [{ type: 'input_file', file_id: 'f' }] }]
+    if (variant === 'encrypted') body.input = [{ type: 'reasoning', encrypted_content: 'opaque' }]
+    if (variant === 'item-reference') body.input = [{ type: 'item_reference', id: 'prior' }]
+    if (variant === 'stored') body.store = true
+    if (variant === 'missing-session') delete headers['session-id']
+    if (variant === 'wrong-kind')
+      headers['x-codex-turn-metadata'] = JSON.stringify({ ...metadata, request_kind: 'turn' })
+    if (variant === 'wrong-source')
+      headers['x-codex-turn-metadata'] = JSON.stringify({ ...metadata, thread_source: 'user' })
+    if (variant === 'malformed') headers['x-codex-turn-metadata'] = '{'
+    if (variant === 'downgrade') a.jevDowngradePoolId = 'd'
+    if (variant === 'fallback') a.poolAccess.effectivePool.fallback_pool_id = 'other'
+    if (variant === 'other-provider') a.poolAccess.effectivePool.provider_scope = 'anthropic'
+    const acquire = a.schedulerRuntime.acquireNode
+    let seen
+    a.schedulerRuntime.acquireNode = (p) => {
+      seen = p
+      return acquire(p)
+    }
+    const old = process.env.VM2API_CODEX_MEMORY_LANE
+    try {
+      if (variant === 'disabled') process.env.VM2API_CODEX_MEMORY_LANE = '0'
+      await handleCodexProtocol(a)
+    } finally {
+      if (old == null) delete process.env.VM2API_CODEX_MEMORY_LANE
+      else process.env.VM2API_CODEX_MEMORY_LANE = old
+    }
+    assert.ok(seen, variant)
+    assert.notEqual(seen.sessionIdSource, 'codex_memory', variant)
+  }
+})
+
+test('FIFO rejection retains holder evidence in debug only and does not start inference', async (t) => {
+  const fx = fixture(t, { hop: () => assert.fail('rejected waiter reached kernel') })
+  const holder = { scheduler_request_id: 'held-request', work_class: 'memory', held_ms: 61000 }
+  fx.args.schedulerRuntime.acquireNode = async () => {
+    throw new SchedulerApiError({
+      status: 429,
+      code: 'session_queue_timeout',
+      message: 'session FIFO queue wait timed out',
+      rawBody: { error: { gate_holder: holder } },
+    })
+  }
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 429)
+  assert.equal(fx.res._kinGatewayRetry, 'never')
+  assert.equal(fx.args.logBag.attempt_count, 0)
+  const metrics = fx.args.logBag.hop_meta.codex_history
+  assert.deepEqual(metrics.gate_holder, holder)
+  assert.ok(metrics.scheduler_request_id)
+  assert.ok(metrics.acquire_elapsed_ms >= 0)
+  assert.ok(!JSON.stringify(fx.res.body).includes('held-request'))
+})
+
+const quotaReceipt = {
+  ok: false,
+  status: 400,
+  committed: false,
+  upstreamSent: '1',
+  body: { error: { code: 'upstream_status', message: 'The usage limit has been reached' } },
+  upstreamError: { stage: 'websocket_first_event', type: 'usage_limit_reached', retry_after: '180' },
+}
+
+for (const [name, body, headers, change] of [
+  ['turn state', {}, { 'x-codex-turn-state': 'state' }],
+  ['previous response', { previous_response_id: 'r' }],
+  ['server conversation', { conversation: 'c' }],
+  ['item reference', { input: [{ type: 'item_reference', id: 'i' }] }],
+  ['file reference', { input: [{ role: 'user', content: [{ type: 'input_file', file_id: 'f' }] }] }],
+  ['unfinished tool call', { input: [{ type: 'function_call', call_id: 'c', name: 'example', arguments: '{}' }] }],
+  ['committed output', {}, {}, { committed: true }],
+  ['unknown delivery', {}, {}, { upstreamSent: 'unknown' }],
+]) {
+  test(`Codex quota parks the account and preserves replay boundary: ${name}`, async (t) => {
+    let calls = 0
+    const fx = fixture(t, {
+      body,
+      headers,
+      hop: async () => {
+        calls++
+        return { ...quotaReceipt, ...change }
+      },
+    })
+    let failure
+    fx.args.schedulerRuntime.releaseLease = async (_lease, report) => {
+      failure = report
+    }
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 429)
+    assert.equal(fx.res.body.error.code, 'usage_limit_reached')
+    assert.equal(calls, 1)
+    assert.equal(fx.res._kinGatewayRetry, 'never')
+    assert.equal(failure.error_class, 'quota_exhausted')
+    assert.ok(failure.retry_after_sec >= 179)
+  })
+}
+
+test('quota text in an ordinary 400 does not penalize the account', async (t) => {
+  const fx = fixture(t, { hop: async () => ({ ...quotaReceipt, upstreamError: undefined }) })
+  let telemetry = 0
+  fx.args.schedulerRuntime.enqueueCodexVmTelemetry = () => {
+    telemetry++
+  }
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 400)
+  assert.equal(fx.args.logBag.attempt_count, 1)
+  assert.equal(telemetry, 0)
+})
+
+test('when all permitted accounts reject quota before output the caller receives one 429', async (t) => {
+  const seen = []
+  const fx = fixture(t, {
+    body: { stream: true },
+    hop: async ({ exec }) => {
+      seen.push(exec.vmId)
+      return quotaReceipt
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 429)
+  assert.equal(fx.res.body.error.code, 'usage_limit_reached')
+  assert.deepEqual(fx.chunks, [])
+  assert.deepEqual(seen, ['gpt-a', 'gpt-b'])
+})
+
+test('a streaming client sees only the replacement account response after a first-event rejection', async (t) => {
+  const fx = fixture(t, {
+    body: { stream: true },
+    hop: async ({ exec, onEvent }) => {
+      if (exec.vmId === 'gpt-a') return quotaReceipt
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, terminalState: 'verified' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.match(fx.chunks.join(''), /response.completed/)
+  assert.doesNotMatch(fx.chunks.join(''), /usage_limit_reached|The usage limit has been reached/)
+  assert.equal(fx.args.logBag.attempt_count, 2)
+})

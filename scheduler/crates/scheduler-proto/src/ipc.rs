@@ -230,6 +230,27 @@ pub struct AcquireRequest {
     pub skip_session_gate: bool,
 }
 
+impl AcquireRequest {
+    // Assigned by the controller after pool authorization and stateless-input validation.
+    pub fn is_codex_memory(&self) -> bool {
+        self.model_family == ModelFamily::Openai
+            && self.session_id_source.as_deref() == Some("codex_memory")
+    }
+
+    pub fn concurrency_limit(&self, configured: u32) -> u32 {
+        configured.saturating_sub(u32::from(self.is_codex_memory()))
+    }
+
+    pub fn gate_key(&self, pool_id: &PoolId) -> ScopedSessionKey {
+        if self.is_codex_memory() {
+            // Authorized pools have nonempty IDs. This namespace cannot collide with a caller's session.
+            ScopedSessionKey::new("", self.model_family, pool_id)
+        } else {
+            ScopedSessionKey::new(pool_id, self.model_family, &self.session_id)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SelectedNodeInfo {
     pub node_key: NodeKey,

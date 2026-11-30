@@ -54,6 +54,13 @@ impl ErrorCode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GateHolder {
+    pub scheduler_request_id: crate::RequestId,
+    pub work_class: compact_str::CompactString,
+    pub held_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub code: ErrorCode,
     pub message: String,
@@ -65,6 +72,8 @@ pub struct ErrorBody {
     pub current_epoch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_holder: Option<GateHolder>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_seq: Option<u64>,
 }
@@ -94,7 +103,7 @@ pub enum ScheduleError {
     },
     SessionInFlight,
     SessionQueueFull,
-    SessionQueueTimeout,
+    SessionQueueTimeout(Option<GateHolder>),
     SessionNodeBusy {
         retry_after_sec: u64,
         explain: Box<DecisionExplain>,
@@ -131,7 +140,7 @@ impl ScheduleError {
             Self::NodeBusy { .. } => ErrorCode::NodeBusy,
             Self::SessionInFlight => ErrorCode::SessionInFlight,
             Self::SessionQueueFull => ErrorCode::SessionQueueFull,
-            Self::SessionQueueTimeout => ErrorCode::SessionQueueTimeout,
+            Self::SessionQueueTimeout(_) => ErrorCode::SessionQueueTimeout,
             Self::SessionNodeBusy { .. } => ErrorCode::SessionNodeBusy,
             Self::PoolQueueFull { .. } => ErrorCode::PoolQueueFull,
             Self::PoolExhausted { .. } => ErrorCode::PoolExhausted,
@@ -151,7 +160,7 @@ impl ScheduleError {
             } => Some(*retry_after_sec),
             Self::SessionInFlight
             | Self::SessionQueueFull
-            | Self::SessionQueueTimeout
+            | Self::SessionQueueTimeout(_)
             | Self::PoolQueueFull { .. }
             | Self::NotBootstrapped
             | Self::ConfigVersionTimeout { .. }
@@ -184,6 +193,10 @@ impl ScheduleError {
         ErrorEnvelope {
             error: ErrorBody {
                 code: self.code(),
+                gate_holder: match self {
+                    Self::SessionQueueTimeout(holder) => holder.clone(),
+                    _ => None,
+                },
                 message: self.to_string(),
                 retry_after_sec,
                 explain,
@@ -217,7 +230,7 @@ impl fmt::Display for ScheduleError {
             Self::NodeBusy { node_key, .. } => write!(f, "pinned node {node_key} is busy"),
             Self::SessionInFlight => write!(f, "session already has an in-flight request"),
             Self::SessionQueueFull => write!(f, "session FIFO queue is full"),
-            Self::SessionQueueTimeout => write!(f, "session FIFO queue wait timed out"),
+            Self::SessionQueueTimeout(_) => write!(f, "session FIFO queue wait timed out"),
             Self::SessionNodeBusy { .. } => {
                 write!(f, "strict session sticky node is busy")
             }

@@ -4,13 +4,14 @@
  */
 import crypto from 'node:crypto'
 import path from 'node:path'
+import { isClientCancelledResult, retryAfterSeconds } from '../core/errors.mjs'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { gatewayRetryDecision, poolAdmissionRetry } from '../fork/gateway-retry.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
 import { getVm, listVms, persistCodexUsage } from '../vm/vm-registry.mjs'
-import { codexImageStats, hasSelfContainedInput, replayBinding } from './codex-history.mjs'
+import { codexImageStats, hasSelfContainedInput, isBusinessMemoryTurn, replayBinding } from './codex-history.mjs'
 import { computedUpstreamTransport, isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { ownerScopeFromRequest, pinnedVmIdFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
@@ -307,17 +308,44 @@ function stripIncompatibleCodexMessageIds(input) {
   return normalized ?? input
 }
 
+// A Codex WS first-event rejection can arrive as a generic kernel HTTP 400.
+// Use the structured receipt. Model output and the human-readable message are never evidence.
+function normalizeCodexAccountQuota(result) {
+  if (result?.ok !== false || result.transportError || isClientCancelledResult(result)) return result
+  const status = Number(result.status)
+  const error = result.body?.error
+  const receipt = result.upstreamError
+  if (status !== 400 && status !== 429) return result
+  const typed = (value) => (value?.code || value?.type) === 'usage_limit_reached'
+  const httpQuota = typed(error)
+  const wsQuota = error?.code === 'upstream_status' && receipt?.stage === 'websocket_first_event' && typed(receipt)
+  if (!httpQuota && !wsQuota) return result
+  return {
+    ...result,
+    accountQuotaRejected: true,
+    status: 429,
+    upstreamStatus: 429,
+    body: { ...result.body, error: { ...error, code: 'usage_limit_reached' } },
+  }
+}
+
 function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null, schedulerRuntime = null) {
   const headers = result?.headers || {}
   const extra = extraFromCodexHeaders(headers, now)
   let limitedUntil = null
+  let resetAt = 0
   let quotaExceeded = false
   if (
-    isCodexFailoverError(result) &&
-    (Number(result?.status) === 429 || /usage_limit_reached/.test(String(result?.body?.error?.code || '')))
+    result?.accountQuotaRejected ||
+    (isCodexFailoverError(result) &&
+      (Number(result?.status) === 429 || result?.body?.error?.code === 'usage_limit_reached'))
   ) {
-    const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + CODEX_DEFAULT_PARK_MS }
-    limitedUntil = park.until || now + CODEX_DEFAULT_PARK_MS
+    const retry = retryAfterSeconds(
+      headers['retry-after'] ?? headers['Retry-After'] ?? result.upstreamError?.retry_after,
+      now,
+    )
+    resetAt = Math.max(extra ? codexQuotaPark(extra, now).until || 0 : 0, retry ? now + retry * 1000 : 0)
+    limitedUntil = resetAt || now + CODEX_DEFAULT_PARK_MS
     quotaExceeded = String(result?.body?.error?.code || result?.error_code || '') === 'usage_limit_reached'
   }
   if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
@@ -329,7 +357,13 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   ) {
     schedulerRuntime.enqueueCodexVmTelemetry(updated, { now })
   }
-  return updated
+  if (!result?.accountQuotaRejected) return null
+  const persisted = Date.parse(updated?.codex?.extra?.codex_limited_until || '') || limitedUntil
+  // Leave the scheduler's cooldown ladder active when the provider gives no reset clock.
+  return {
+    limitedUntil: new Date(persisted).toISOString(),
+    retryAfterSec: resetAt || persisted > limitedUntil ? Math.max(1, Math.ceil((persisted - now) / 1000)) : undefined,
+  }
 }
 
 function execFor(projectRoot, vm) {
@@ -971,8 +1005,7 @@ export async function handleCodexProtocol({
     !req._responsesWsReplay &&
     !effectiveIdentity.isEphemeralProbe &&
     ['derived_multi_turn', 'derived_first_turn', 'generated_random'].includes(effectiveIdentity.sessionSource)
-  const canTrack =
-    history &&
+  const selfContained =
     historyTenant &&
     !stateBound &&
     (!req._responsesWsReplay || (callerSession && !req._responsesWsReplay.previous_response_id)) &&
@@ -985,8 +1018,32 @@ export async function handleCodexProtocol({
     !inbound?.conversation &&
     !inbound?.previous_response_id &&
     hasSelfContainedInput(converted.body)
+  const memoryLane = Boolean(
+    selfContained &&
+      protocol === 'openai.responses' &&
+      inboundSession.session_id &&
+      !effectivePoolAccess?.legacy &&
+      !effectivePoolAccess?.isDowngraded &&
+      !jevDowngradePoolId &&
+      !isAdminDiagnostic &&
+      isBusinessMemoryTurn(effectivePoolAccess?.effectivePool, req.headers) &&
+      hasSelfContainedInput(converted.body, { crossAccount: true }),
+  )
+  const memorySession = memoryLane
+    ? uuidFromSeed(
+        JSON.stringify([
+          'codex_memory',
+          historyTenant,
+          resolvedOriginPoolId,
+          callerSession || inboundSession.session_id,
+        ]),
+      )
+    : null
   const turn =
-    canTrack && (inferBranch || callerSession || effectiveIdentity.sessionSource === 'explicit')
+    history &&
+    selfContained &&
+    !memoryLane &&
+    (inferBranch || callerSession || effectiveIdentity.sessionSource === 'explicit')
       ? history.begin(
           [
             historyTenant,
@@ -1000,9 +1057,10 @@ export async function handleCodexProtocol({
           inferBranch,
         )
       : null
-  const branchId = turn?.sessionId
+  const branchId = memorySession || turn?.sessionId
   const historyMetrics = codexImageStats(input)
-  if (branchId) historyMetrics.branch_reused = turn.matchedBranch
+  if (turn?.sessionId) historyMetrics.branch_reused = turn.matchedBranch
+  historyMetrics.work_class = memoryLane ? 'memory' : 'interactive_or_unclassified'
   logBag.hop_meta = { ...logBag.hop_meta, codex_history: historyMetrics }
   const stickyKeys =
     !branchId && typeof stickyRouter?.collectPoolKeys === 'function'
@@ -1037,9 +1095,13 @@ export async function handleCodexProtocol({
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
     sessionId: branchId || effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
-    sessionIdSource: branchId ? 'history_prefix' : effectiveIdentity?.sessionSource || null,
+    sessionIdSource: memoryLane
+      ? 'codex_memory'
+      : branchId
+        ? 'history_prefix'
+        : effectiveIdentity?.sessionSource || null,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
-    isEphemeralProbe: Boolean(effectiveIdentity?.isEphemeralProbe),
+    isEphemeralProbe: !memoryLane && Boolean(effectiveIdentity?.isEphemeralProbe),
     noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),
     isAdminDiagnostic: isAdminDiagnostic !== undefined ? Boolean(isAdminDiagnostic) : Boolean(preCheck.pin),
     pinNodeKey: preCheck.pin ? formatNodeKey('codex_vm', preCheck.pin) : null,
@@ -1062,6 +1124,7 @@ export async function handleCodexProtocol({
   let commitPromise = null
   let releaseLocalInFlight = null
   let last = null
+  let quotaReplayBlocked = false
   let gatewayOutcomeUnknown = false
   let hops = 0
   let attempts = 0
@@ -1095,6 +1158,7 @@ export async function handleCodexProtocol({
 
   try {
     let acquired
+    const acquireStart = Date.now()
     try {
       acquired = await rt.acquireNode(
         { ...baseAcquireParams, attemptNo: 1, excludeNodes: [...excludedNodeKeys] },
@@ -1105,10 +1169,17 @@ export async function handleCodexProtocol({
         logBag.final_state = 'cancelled'
         return
       }
+      if (err?.code === 'session_queue_timeout') {
+        historyMetrics.scheduler_request_id = err.schedulerRequestId ?? baseAcquireParams.requestId
+        const holder = err.rawBody?.error?.gate_holder
+        if (holder) historyMetrics.gate_holder = holder
+        historyMetrics.acquire_elapsed_ms = Date.now() - acquireStart
+      }
       res._kinGatewayRetry = stateBound ? 'never' : poolAdmissionRetry(formatSchedulerError(err).code)
       return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
 
+    historyMetrics.scheduler_request_id = acquired._request?.request_id ?? baseAcquireParams.requestId
     historyMetrics.session_gate_wait_ms = acquired.session_gate_wait_ms ?? null
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
@@ -1304,9 +1375,13 @@ export async function handleCodexProtocol({
       let outboundBody = applyCodexRebuildBody(
         { ...converted.body, input, ...(compatibleTools && { tools: compatibleTools }), stream: true },
         outboundSessionId,
-        sessionMode,
+        memoryLane ? 'rebuild' : sessionMode,
       )
       const outboundHeaders = codexKernelHeaders(req.headers, outboundBody, session)
+      if (memoryLane) {
+        if (outboundHeaders['thread-id']) outboundHeaders['thread-id'] = outboundSessionId
+        if (outboundBody.thread_id) outboundBody.thread_id = outboundSessionId
+      }
       if (captureOutbound) logBag.outbound_body = outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)
       let hopEmitted = false
@@ -1429,7 +1504,7 @@ export async function handleCodexProtocol({
               res.write(named)
             }
           },
-        })
+        }).then(normalizeCodexAccountQuota)
 
       const runAttempt = async () => {
         let result = await runHop()
@@ -1503,7 +1578,14 @@ export async function handleCodexProtocol({
       if (result?.transportError === true || Number(result?.status) === 0) {
         invalidateCodexKernelHealthCache(vm.id)
       }
-      ingestCodexHop(projectRoot, vm.id, result, Date.now(), normalizeCodexRouting(routing.codex).quota, rt)
+      const quotaPark = ingestCodexHop(
+        projectRoot,
+        vm.id,
+        result,
+        Date.now(),
+        normalizeCodexRouting(routing.codex).quota,
+        rt,
+      )
       if (result?.hopRequestId) {
         logBag.hop_meta = { ...logBag.hop_meta, hop_request_id: result.hopRequestId }
       }
@@ -1648,6 +1730,34 @@ export async function handleCodexProtocol({
       }
 
       const failureReport = buildCodexFailureReport(result)
+      let quotaDecision
+      if (quotaPark) {
+        if (quotaPark.retryAfterSec) failureReport.retry_after_sec = quotaPark.retryAfterSec
+        quotaDecision = { limited_until: quotaPark.limitedUntil, action: 'exhausted' }
+        codexTimingAttempts.at(-1).account_quota = quotaDecision
+        if (res.headersSent || hopEmitted || result.committed) quotaDecision.action = 'committed'
+        else if (
+          stateBound ||
+          req._responsesWsReplay?.previous_response_id ||
+          inbound?.conversation ||
+          inbound?.previous_response_id ||
+          inbound?.turn_state ||
+          inbound?.client_metadata?.['x-codex-turn-state'] ||
+          converted.body.turn_state ||
+          converted.body.client_metadata?.['x-codex-turn-state'] ||
+          !hasSelfContainedInput(converted.body, { crossAccount: true })
+        )
+          quotaDecision.action = 'state_bound'
+        else if (
+          policyRefusal ||
+          upstreamSentOf(result) === 'unknown' ||
+          gone.signal.aborted ||
+          gatewayOutcomeUnknown ||
+          gatewayRetryDecision(result) !== 'next-channel'
+        )
+          quotaDecision.action = 'unsafe_to_replay'
+        quotaReplayBlocked = quotaDecision.action !== 'exhausted'
+      }
       if (res.headersSent || hopEmitted) {
         if (!gone.signal.aborted) recordFinal400?.(result)
         await releaseActiveLeaseNow({
@@ -1666,9 +1776,12 @@ export async function handleCodexProtocol({
         return json(res, result?.status >= 400 ? result.status : 502, result?.body)
       }
 
-      if (!policyRefusal && isCodexFailoverError(result)) {
+      if (!policyRefusal && !quotaReplayBlocked && isCodexFailoverError(result)) {
         const sw = await switchCodexNode(failureReport)
-        if (sw.ok) continue
+        if (sw.ok) {
+          if (quotaDecision) quotaDecision.action = 'switched'
+          continue
+        }
         if (sw.aborted) {
           logBag.final_state = 'cancelled'
           return
@@ -1702,7 +1815,10 @@ export async function handleCodexProtocol({
   logBag.error_code = last?.body?.error?.code || 'codex_upstream'
   logBag.error_message ||= last?.body?.error?.message || null
   logBag.upstream_status = last?.status || 0
-  res._kinGatewayRetry = gatewayRetryDecision({ ...last, gatewayOutcomeUnknown }, { stateBound })
+  res._kinGatewayRetry = gatewayRetryDecision(
+    { ...last, gatewayOutcomeUnknown },
+    { stateBound: stateBound || quotaReplayBlocked },
+  )
   return json(res, last?.status || 502, last?.body || { error: { type: 'api_error', code: 'codex_upstream' } })
 }
 

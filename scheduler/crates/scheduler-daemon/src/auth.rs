@@ -45,6 +45,7 @@ pub async fn require_internal_token(
                     explain: None,
                     current_epoch: None,
                     oldest_seq: None,
+                    gate_holder: None,
                     latest_seq: None,
                 },
             };

@@ -318,7 +318,9 @@ export function persistCodexUsage(
   }
   const merged = { ...cached, ...(fromHeaders || {}), ...(extra || {}) }
   if (limitedUntil) {
-    merged.codex_limited_until = new Date(limitedUntil).toISOString()
+    merged.codex_limited_until = new Date(
+      Math.max(limitedUntil, Date.parse(cached.codex_limited_until) || 0),
+    ).toISOString()
     // The refusal outranks any credits reading until a newer one arrives.
     delete vm.codex.credits
   } else {

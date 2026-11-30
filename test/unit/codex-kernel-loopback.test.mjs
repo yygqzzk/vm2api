@@ -12,6 +12,8 @@ import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import {
@@ -147,6 +149,7 @@ function writeLoopbackVm(root, id, token) {
 let sharedRoot = null
 let sharedSched = null
 let activeRoot = null
+let db = null
 
 before(async () => {
   if (!CAN_RUN_LOOPBACK) return
@@ -154,6 +157,7 @@ before(async () => {
   sharedSched = createSchedulerRuntime({
     cfg: { paths: { data: sharedRoot, project: sharedRoot } },
     getVms: () => (activeRoot && fs.existsSync(activeRoot) ? listVms(activeRoot) : []),
+    getDb: () => db,
     getRoutingConfig: () => ({}),
     telemetryIntervalMs: 0,
     clientOptions: {
@@ -170,6 +174,7 @@ before(async () => {
 after(async () => {
   resetCodexKernelClientCachesForTests()
   if (sharedSched) await sharedSched.shutdown({ drain: false, stopProcess: true })
+  db?.close()
   if (sharedRoot) fs.rmSync(sharedRoot, { recursive: true, force: true })
 })
 
@@ -179,6 +184,9 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   const httpSeen = []
   const wsConnections = []
   const wsReceivedMessages = []
+  let quotaRefusals = 0
+  const heldMemory = Promise.withResolvers()
+  const releaseMemory = Promise.withResolvers()
   const heldChat = Promise.withResolvers()
   const releaseChat = Promise.withResolvers()
 
@@ -250,6 +258,19 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
         if (msg.type === 'response.create') {
           const turnNum = wsReceivedMessages.filter((m) => m.type === 'response.create').length
           const textInput = JSON.stringify(msg.input || [])
+          if (textInput.includes('first-event quota') && quotaRefusals++ === 0) {
+            ws.send(
+              JSON.stringify({
+                type: 'error',
+                error: { type: 'usage_limit_reached', message: 'The usage limit has been reached' },
+              }),
+            )
+            return
+          }
+          if (textInput.includes('hold memory job')) {
+            heldMemory.resolve()
+            await releaseMemory.promise
+          }
           if (textInput.includes('hold branch A')) {
             heldChat.resolve()
             await releaseChat.promise
@@ -572,13 +593,27 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   t.after(() => stickyRouter.db?.close?.())
   const wsRoutingPath = path.join(rootWs, 'routing.json')
   fs.writeFileSync(wsRoutingPath, JSON.stringify(wsRouting))
+  db = createDatabase({ dbPath: path.join(sharedRoot, 'test-pools.db') })
+  const poolsRepo = new SchedulerPoolsRepo(db)
+  const pool = poolsRepo.insert({
+    id: 'trial',
+    slug: 'business',
+    name: 'business',
+    provider_scope: 'openai',
+    session_queue_timeout_ms: 1000,
+  })
+  poolsRepo.setMembers(pool.id, [{ node_id: 'gpt-loop-ws', node_type: 'codex_vm' }])
   activeRoot = rootWs
   await sharedSched.syncConfigNow('loopback_ws')
   await sharedSched.pushTelemetryNow()
   await sharedSched.unrestNode(formatNodeKey('codex_vm', 'gpt-loop-ws')).catch(() => {})
 
+  const readyByVm = new Map([
+    ['gpt-loop-ws', { ok: true, socketPath: vmWs.socketPath, token: tokenWs, health: kernelWs.health }],
+  ])
   const finishBags = []
   const { handleProtocol } = createHandleProtocol({
+    poolsRepo,
     json(res, status, body) {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify(body))
@@ -616,12 +651,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     groupsRepo: { rateMultiplier: () => 1 },
     codexOps: {
       writeCodexKernelConfig() {},
-      ensureCodexKernel: async () => ({
-        ok: true,
-        socketPath: vmWs.socketPath,
-        token: tokenWs,
-        health: kernelWs.health,
-      }),
+      ensureCodexKernel: async (exec) => readyByVm.get(exec.vmId),
     },
   })
 
@@ -827,4 +857,84 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     releaseChat.resolve()
     await pending
   }
+  async function businessTurn(session, text, memory) {
+    const meta = memory
+      ? { request_kind: 'memory', thread_source: 'memory_consolidation' }
+      : { request_kind: 'turn', thread_source: 'user' }
+    const res = await fetch(`http://127.0.0.1:${gwPort}/v1/responses`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(6000),
+      headers: {
+        'content-type': 'application/json',
+        'x-vm2api-pool': pool.id,
+        'session-id': session,
+        'x-codex-turn-metadata': JSON.stringify(meta),
+      },
+      body: JSON.stringify({ model: 'gpt-5.4', input: [user(text)], store: false, stream: false }),
+    })
+    return { status: res.status, body: await res.json() }
+  }
+  const memory = businessTurn('official-session', 'hold memory job', true)
+  try {
+    await Promise.race([heldMemory.promise, memory.then((r) => assert.fail(`memory not held: ${JSON.stringify(r)}`))])
+    assert.equal((await businessTurn('official-session', 'interactive while memory runs', false)).status, 200)
+    const blocked = await businessTurn('another-session', 'second memory job', true)
+    assert.equal(blocked.status, 429)
+    assert.equal(blocked.body.error.code, 'session_queue_timeout')
+    assert.equal(blocked.body.error.gate_holder, undefined)
+    const metrics = finishBags.at(-1).hop_meta.codex_history
+    assert.equal(metrics.gate_holder.work_class, 'memory')
+    assert.ok(metrics.gate_holder.held_ms >= 1000)
+    assert.ok(!JSON.stringify(wsReceivedMessages).includes('second memory job'))
+  } finally {
+    releaseMemory.resolve()
+    assert.equal((await memory).status, 200)
+  }
+  const holder = finishBags.find((b) => b.hop_meta?.codex_history?.gate_holder)?.hop_meta.codex_history.gate_holder
+  assert.equal(finishBags.at(-1).hop_meta.codex_history.scheduler_request_id, holder.scheduler_request_id)
+  assert.equal((await businessTurn('another-session', 'next memory job', true)).status, 200)
+
+  // Establish a real sticky binding before adding a second healthy account.
+  const session = 'quota-session'
+  assert.equal((await businessTurn(session, 'warm session', false)).status, 200)
+  const backupId = 'gpt-loop-backup'
+  const backup = writeLoopbackVm(rootWs, backupId, tokenWs)
+  fs.writeFileSync(
+    backup.configPath,
+    JSON.stringify({
+      ...JSON.parse(fs.readFileSync(vmWs.configPath, 'utf8')),
+      vm_id: backupId,
+      socket_path: backup.socketPath,
+      credential_path: backup.credPath,
+    }),
+  )
+  const kernelBackup = await spawnKernel({
+    binPath: KERNEL_BIN,
+    configPath: backup.configPath,
+    healthExec: backup.healthExec,
+  })
+  t.after(() => kernelBackup.stop())
+  readyByVm.set(backupId, { ok: true, socketPath: backup.socketPath, token: tokenWs, health: kernelBackup.health })
+  poolsRepo.setMembers(
+    pool.id,
+    ['gpt-loop-ws', backupId].map((node_id) => ({ node_id, node_type: 'codex_vm' })),
+  )
+  await sharedSched.syncConfigNow('loopback_quota')
+  await sharedSched.pushTelemetryNow()
+  const recovered = await businessTurn(session, 'first-event quota', false)
+  assert.equal(recovered.status, 200, JSON.stringify(recovered.body))
+  const attempts = finishBags.at(-1).hop_meta.codex_vm_timing.attempts
+  assert.deepEqual(
+    attempts.map((a) => a.vm_id),
+    ['gpt-loop-ws', backupId],
+  )
+  assert.equal(attempts[0].account_quota.action, 'switched')
+  assert.equal(attempts[0].upstream_error.type, 'usage_limit_reached')
+  assert.equal(attempts[0].upstream_error.stage, 'websocket_first_event')
+  assert.equal(attempts[0].node.client_first_write_ms, null)
+  assert.equal((await businessTurn(session, 'after quota migration', false)).status, 200)
+  assert.deepEqual(
+    finishBags.at(-1).hop_meta.codex_vm_timing.attempts.map((a) => a.vm_id),
+    [backupId],
+  )
 })
