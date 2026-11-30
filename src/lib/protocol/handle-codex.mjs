@@ -10,7 +10,8 @@ import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
 import { getVm, listVms, persistCodexUsage } from '../vm/vm-registry.mjs'
-import { isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
+import { codexImageStats, hasSelfContainedInput, replayBinding } from './codex-history.mjs'
+import { computedUpstreamTransport, isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { ownerScopeFromRequest, pinnedVmIdFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { restrictCodexClient } from './codex-restriction.mjs'
@@ -85,6 +86,7 @@ import {
   outboundSessionMode,
   resolveOutboundSessionId,
   resolveSchedulerIdentity,
+  uuidFromSeed,
 } from '../identity/identity-rewrite.mjs'
 import { clientIp } from '../pool/sticky-router.mjs'
 import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
@@ -613,7 +615,15 @@ export function reasoningHistoryFallback(args, result) {
   if (!keep.size || keep.size === history.length) return null
   const nextBody = { ...body, input: body.input.filter((item, i) => !encrypted(item) || keep.has(i)) }
   return {
-    args: { ...args, body: nextBody, envelope: { ...args.envelope, body: nextBody } },
+    args: {
+      ...args,
+      body: nextBody,
+      envelope: {
+        ...args.envelope,
+        body: nextBody,
+        ...(args.envelope?.options?.ws_replay && { options: { ...args.envelope.options, ws_replay: {} } }),
+      },
+    },
     info: {
       original_array_bytes: originalBytes,
       retained_array_bytes: retainedBytes,
@@ -688,6 +698,8 @@ export async function handleCodexProtocol({
   allowQueue = undefined,
   schedulerRuntime = null,
   cfg = null,
+  history = null,
+  historyTenant = '',
 }) {
   const pfMode = protoFrontMode()
   const codex = normalizeCodexRouting(routing.codex)
@@ -926,19 +938,6 @@ export async function handleCodexProtocol({
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
   const stickyBody = body || converted.body || inbound || {}
-  const stickyKeys =
-    typeof stickyRouter?.collectPoolKeys === 'function'
-      ? stickyRouter.collectPoolKeys(req, stickyBody, { platform: 'openai' }) || []
-      : []
-  if (stickyKeys.length > 0 && typeof stickyRouter?.prewarmKeys === 'function') {
-    await stickyRouter.prewarmKeys(stickyKeys)
-  }
-  const stickyKey =
-    (typeof stickyRouter?.extractPoolKey === 'function'
-      ? stickyRouter.extractPoolKey(req, stickyBody, { platform: 'openai' })
-      : null) ||
-    stickyKeys[0] ||
-    null
   const hop = ops.streamCodexKernel || streamCodexKernel
   const writeCfg = ops.writeCodexKernelConfig || writeCodexKernelConfig
   const ensure = ops.ensureCodexKernel || ensureCodexKernel
@@ -964,6 +963,60 @@ export async function handleCodexProtocol({
     effectivePoolAccess?.effectivePool?.id ||
     preCheck.scope?.vm_pool_id ||
     VIRTUAL_POOL_IDS.codex
+  const input = Array.isArray(converted.body.input)
+    ? stripIncompatibleCodexMessageIds(converted.body.input)
+    : converted.body.input
+  const inferBranch =
+    !callerSession &&
+    !req._responsesWsReplay &&
+    !effectiveIdentity.isEphemeralProbe &&
+    ['derived_multi_turn', 'derived_first_turn', 'generated_random'].includes(effectiveIdentity.sessionSource)
+  const canTrack =
+    history &&
+    historyTenant &&
+    !stateBound &&
+    (!req._responsesWsReplay || (callerSession && !req._responsesWsReplay.previous_response_id)) &&
+    (protocol === 'openai.responses' || protocol === 'openai.chat') &&
+    !inbound?.background &&
+    inbound?.generate !== false &&
+    inbound?.store !== true &&
+    !inbound?.turn_state &&
+    !inbound?.client_metadata?.['x-codex-turn-state'] &&
+    !inbound?.conversation &&
+    !inbound?.previous_response_id &&
+    hasSelfContainedInput(converted.body)
+  const turn =
+    canTrack && (inferBranch || callerSession || effectiveIdentity.sessionSource === 'explicit')
+      ? history.begin(
+          [
+            historyTenant,
+            resolvedOriginPoolId,
+            jevDowngradePoolId,
+            converted.body.model,
+            effectiveIdentity.machineId,
+            inferBranch ? null : callerSession || effectiveIdentity.sessionId,
+          ],
+          input,
+          inferBranch,
+        )
+      : null
+  const branchId = turn?.sessionId
+  const historyMetrics = codexImageStats(input)
+  if (branchId) historyMetrics.branch_reused = turn.matchedBranch
+  logBag.hop_meta = { ...logBag.hop_meta, codex_history: historyMetrics }
+  const stickyKeys =
+    !branchId && typeof stickyRouter?.collectPoolKeys === 'function'
+      ? stickyRouter.collectPoolKeys(req, stickyBody, { platform: 'openai' }) || []
+      : []
+  if (stickyKeys.length > 0 && typeof stickyRouter?.prewarmKeys === 'function') {
+    await stickyRouter.prewarmKeys(stickyKeys)
+  }
+  const stickyKey =
+    (!branchId && typeof stickyRouter?.extractPoolKey === 'function'
+      ? stickyRouter.extractPoolKey(req, stickyBody, { platform: 'openai' })
+      : null) ||
+    stickyKeys[0] ||
+    null
   const isManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
   const resolvedAllowedNodeKeys =
     !isManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
@@ -983,8 +1036,8 @@ export async function handleCodexProtocol({
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
-    sessionId: effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
-    sessionIdSource: effectiveIdentity?.sessionSource || null,
+    sessionId: branchId || effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
+    sessionIdSource: branchId ? 'history_prefix' : effectiveIdentity?.sessionSource || null,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
     isEphemeralProbe: Boolean(effectiveIdentity?.isEphemeralProbe),
     noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),
@@ -1056,6 +1109,7 @@ export async function handleCodexProtocol({
       return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
 
+    historyMetrics.session_gate_wait_ms = acquired.session_gate_wait_ms ?? null
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
     activeStoodIn = acquired.stood_in === true
@@ -1217,8 +1271,9 @@ export async function handleCodexProtocol({
               ])
             : `${attemptStartedAt}:${vm.id}:${hops}`,
       }
-      const outboundSessionId =
-        sessionMode === 'passthrough'
+      const outboundSessionId = branchId
+        ? uuidFromSeed(JSON.stringify([branchId, vm.id]))
+        : sessionMode === 'passthrough'
           ? inboundSession.session_id ||
             resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: 'passthrough', officialClient: true })
           : resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: sessionMode })
@@ -1247,11 +1302,10 @@ export async function handleCodexProtocol({
       logBag.outbound_session_id = sessionIdForLog(outboundSessionId)
       // OpenAI / Codex nodes strictly enforce passthrough (zero Anthropic prompt injection).
       let outboundBody = applyCodexRebuildBody(
-        { ...converted.body, ...(compatibleTools && { tools: compatibleTools }), stream: true },
+        { ...converted.body, input, ...(compatibleTools && { tools: compatibleTools }), stream: true },
         outboundSessionId,
         sessionMode,
       )
-      if (Array.isArray(outboundBody.input)) outboundBody.input = stripIncompatibleCodexMessageIds(outboundBody.input)
       const outboundHeaders = codexKernelHeaders(req.headers, outboundBody, session)
       if (captureOutbound) logBag.outbound_body = outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)
@@ -1260,9 +1314,18 @@ export async function handleCodexProtocol({
       const hopExec = ready?.health
         ? { ...execFor(projectRoot, vm), workerStatus: ready.health, _codexInFlightTracked: true }
         : { ...execFor(projectRoot, vm), _codexInFlightTracked: true }
-      const wsReplay =
-        req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
+      const autoReplay = turn && computedUpstreamTransport(routing) === 'prefer_websocket'
+      const binding = autoReplay
+        ? replayBinding(outboundBody, vm.id, logBag.usage_account_id, logBag.resolved_pool_id, outboundHeaders)
+        : null
+      let wsReplay =
+        req._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
+      if (binding) {
+        wsReplay = turn.receipt?.binding === binding ? { previous_response_id: turn.receipt.id } : {}
+      }
       const recordTimingAttempt = (attemptResult) => {
+        historyMetrics.upstream_request_bytes = attemptResult?.turnTiming?.request_bytes ?? null
+        historyMetrics.request_mode = attemptResult?.turnTiming?.request_mode ?? null
         gatewayOutcomeUnknown ||= gatewayRetryDecision(attemptResult) === 'outcome-unknown'
         const firstTextMs = Number.isFinite(attemptResult?.firstTokenAt)
           ? Math.max(0, attemptResult.firstTokenAt - requestStartedAt)
@@ -1388,6 +1451,7 @@ export async function handleCodexProtocol({
         ) {
           compatibleTools = codexCompatibleFunctionTools(outboundBody.tools)
           if (compatibleTools) {
+            if (autoReplay) wsReplay = {}
             attempts += 1
             logBag.attempt_count += 1
             outboundBody = { ...outboundBody, tools: compatibleTools }
@@ -1455,6 +1519,22 @@ export async function handleCodexProtocol({
       const delivered = !policyRefusal && !conversionError && result?.ok
 
       if (delivered) {
+        if (
+          turn &&
+          result.terminalState === 'verified' &&
+          result.body?.status === 'completed' &&
+          !gone.signal.aborted
+        ) {
+          const canRemember =
+            binding &&
+            result.turnTiming?.transport === 'websocket' &&
+            !compatibleTools &&
+            !result.reasoning_history_retried &&
+            typeof result.body.id === 'string' &&
+            result.body.id.length > 0 &&
+            result.body.id.length <= 256
+          turn.finish(result.body.output, canRemember ? { binding, id: result.body.id } : null)
+        }
         const serviceTier = normalizeServiceTier(outboundBody.service_tier)
         logBag.upstream_service_tier = responseServiceTier
         const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: serviceTier } : usage)

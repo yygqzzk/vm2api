@@ -66,6 +66,7 @@ import {
 } from './seed-policy.mjs'
 import { fingerprintRequest } from './client-fingerprint.mjs'
 import { validateOfficialModel } from './models.mjs'
+import { CodexHistory } from './codex-history.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from './handle-codex.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
@@ -393,6 +394,7 @@ export function prepareInboundProtocolContext({
 
 export function createHandleProtocol(deps) {
   const issuedTools = createIssuedToolReplay()
+  const codexHistory = new CodexHistory()
   const json = (...args) => deps.json(...args)
   const writeSSEHeaders = (...args) => deps.writeSSEHeaders(...args)
   const readBody = (...args) => deps.readBody(...args)
@@ -2332,6 +2334,8 @@ export function createHandleProtocol(deps) {
     if (platform.platform === 'openai' && inferenceBackend !== 'api') {
       const routing = getRouting() || {}
       const codexSticky = {
+        history: codexHistory,
+        historyTenant: authenticatedTenant(req),
         cfg,
         requestStartedAt: logCtx.t0,
         stickyRouter,
