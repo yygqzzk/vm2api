@@ -252,7 +252,15 @@ export function classifyErrorClass({
   if (/jev_block|jev_intercept|intercept_block/.test(sig)) return 'jev_blocked'
   if (/refusal/.test(sig)) return 'refusal'
   if (/context_length|context_too_long|prompt_too_long|too_many_tokens/.test(sig)) return 'context_too_long'
-  if (st === 529 || /overload/.test(sig)) return 'overloaded529'
+  if (
+    st === 529 ||
+    (/overload/.test(sig) &&
+      !/continuation_storage_error|tool_grant_storage_error|tool_grant_wal_error|storage_unavailable|runtime_queue_full|runtime_queue_timeout|slot_busy|worker_process_exit/.test(
+        sig,
+      ))
+  ) {
+    return 'overloaded529'
+  }
   if (/quota_exhausted|account_quota_exhausted|insufficient_quota|usage_limit/.test(sig)) return 'quota_exhausted'
   if (st === 429 || /rate_limit/.test(sig)) return 'rate_limit429'
   if (st === 401 || st === 403 || /auth_error|authentication|unauthorized|permission_denied|oauth_required/.test(sig)) {
@@ -2948,6 +2956,7 @@ export class SchedulerRuntime {
     const legacyPolicy = !isMaster && apiKeyRecord ? keyTierPolicyFromRecord(apiKeyRecord) : null
     const allowUnprefixedGemini3p =
       Boolean(poolAccess?.allowUnprefixedGemini3p) ||
+      Boolean(pinned && (!typeFilter || typeFilter.has('gemini_env'))) ||
       (!isMaster && normalizeGroupType(apiKeyRecord?.group_type) === 'gemini')
 
     // Fast path: if snapshot has no inventory indexed yet, preserve explicit list as-is.
@@ -3188,7 +3197,15 @@ export class SchedulerRuntime {
       })
     }
 
-    api_key_scope = this.#applyGeminiQuotaScope(api_key_scope, model, params.requestedEffort ?? params.requested_effort)
+    const isAdminDiagnostic = Boolean(params.isAdminDiagnostic ?? params.is_admin_diagnostic ?? false)
+    const isAdminPin = isAdminDiagnostic && Boolean(pinNodeKey)
+    if (!isAdminPin) {
+      api_key_scope = this.#applyGeminiQuotaScope(
+        api_key_scope,
+        model,
+        params.requestedEffort ?? params.requested_effort,
+      )
+    }
 
     const rawRequestId = String(params.requestId ?? params.request_id ?? '').trim() || crypto.randomUUID()
     const resolvedProtocol =
@@ -3200,7 +3217,6 @@ export class SchedulerRuntime {
           : modelFamily === 'gemini'
             ? 'google'
             : 'http')
-    const isAdminDiagnostic = Boolean(params.isAdminDiagnostic ?? params.is_admin_diagnostic ?? false)
     const requestId = scopeSchedulerRequestId(rawRequestId, {
       api_key_scope,
       origin_pool_id: originPoolId,
@@ -3290,7 +3306,9 @@ export class SchedulerRuntime {
       if (err?.code === 'session_queue_timeout') err.schedulerRequestId = req.request_id
       this.#rethrowGated(err, req)
     }
-    await this.#validateGeminiLeaseQuota(res, req, params.requestedEffort ?? params.requested_effort)
+    if (!(req.is_admin_diagnostic && req.pin_node_key)) {
+      await this.#validateGeminiLeaseQuota(res, req, params.requestedEffort ?? params.requested_effort)
+    }
     return { ...res, _request: req }
   }
 

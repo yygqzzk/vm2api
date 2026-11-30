@@ -26,6 +26,10 @@ export const SLOT_PERSONA_PRESETS = Object.freeze(['official', 'official_full', 
 export const OFFICIAL_CC_INFERENCES = Object.freeze(['http', 'cli-hop'])
 export const KERNEL_DATAPLANES = Object.freeze(['wrap', 'cc', 'crag'])
 export const CRAG_KERNEL_VERSIONS = Object.freeze(['v2'])
+export const CRAG_SHM_PROFILES = Object.freeze(['co_located_256m', 'native_multisession'])
+export const CO_LOCATED_SHM_PROFILE = 'co_located_256m'
+export const NATIVE_MULTISESSION_PROFILE = 'native_multisession'
+export const DEFAULT_CRAG_SHM_PROFILE = NATIVE_MULTISESSION_PROFILE
 export const CONTAINER_CLI_NODE_BIN = '/home/kincli/.kin/cli-node'
 export const CONTAINER_CC_NODE_BIN = '/home/kincli/.kin/cc-node'
 // Image copies under /opt/kin stay for old containers. New commands and the
@@ -51,6 +55,10 @@ export const CONTAINER_CRAG_V2_CLAUDE = LOCAL_CRAG_CLAUDE
 
 export function isHeadlessBridgeCaps(caps) {
   return Array.isArray(caps) && caps.includes('headless_claude_bridge_v1')
+}
+
+export function isNativeMultisessionCaps(caps) {
+  return Array.isArray(caps) && caps.includes('native_multisession_v51')
 }
 
 /**
@@ -280,6 +288,7 @@ export function normalizeInferenceConfig(raw = {}) {
     session_idle_ttl_seconds: normalizeSessionIdleTtlSeconds(raw.session_idle_ttl_seconds),
     dataplane: normalizeKernelDataplane(raw.dataplane),
     crag_kernel_version: normalizeCragKernelVersion(raw.crag_kernel_version) || 'v2',
+    shm_profile: normalizeCragShmProfile(raw.shm_profile) || DEFAULT_CRAG_SHM_PROFILE,
   }
 }
 
@@ -335,6 +344,106 @@ export function resolveCragKernelVersion(vm, routing = {}) {
   const fromRouting = normalizeCragKernelVersion(routing?.inference?.crag_kernel_version, { inherit: true })
   if (fromRouting) return fromRouting
   return 'v2'
+}
+
+export function normalizeCragShmProfile(value, { inherit = false } = {}) {
+  const raw = String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replaceAll('-', '_')
+  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default' || raw === 'auto') {
+    return inherit ? '' : DEFAULT_CRAG_SHM_PROFILE
+  }
+  if (raw === 'co_located_256m' || raw === 'co_located') return CO_LOCATED_SHM_PROFILE
+  if (raw === 'native_multisession' || raw === 'multisession') return NATIVE_MULTISESSION_PROFILE
+  return null
+}
+
+export function parseCragShmProfilePatch(value) {
+  if (value == null || value === '') return { ok: true, value: '' }
+  const parsed = normalizeCragShmProfile(value, { inherit: true })
+  if (parsed == null) {
+    return { ok: false, error: 'shm_profile must be co_located_256m or native_multisession' }
+  }
+  if (!parsed) return { ok: true, value: '' }
+  return { ok: true, value: parsed }
+}
+
+function hasExplicitCragRuntimeSignal(vm, options) {
+  if (
+    isNativeMultisessionCaps(options?.capabilities) ||
+    isNativeMultisessionCaps(vm?.capabilities) ||
+    isNativeMultisessionCaps(vm?.runtime?.capabilities) ||
+    isNativeMultisessionCaps(vm?.workerStatus?.capabilities) ||
+    isNativeMultisessionCaps(vm?.worker_status?.capabilities) ||
+    isNativeMultisessionCaps(vm?.kernel_installation?.capabilities)
+  ) {
+    return true
+  }
+  return (
+    vm?.runtime?.transport === 'native_shm' ||
+    vm?.workerStatus?.transport === 'native_shm' ||
+    vm?.kernel_installation?.transport === 'native_shm' ||
+    vm?.runtime?.runtime_variant === 'crag-v2' ||
+    vm?.kernel_installation?.kernel === 'crag'
+  )
+}
+
+/**
+ * Resolve CRAG SHM profile for a slot. CRAG v2 slots default to
+ * `native_multisession` unless explicitly opted out to `co_located_256m`
+ * (`shm_profile: 'co_located_256m'` or `native_multisession: false`).
+ * Non-CRAG (`wrap`/`cc`) and Codex slots never activate `native_multisession`.
+ */
+export function resolveSlotShmProfile(vm = null, routing = {}, options = null) {
+  if (isCodexVm(vm)) return null
+  const explicitPlane =
+    normalizeKernelDataplane(vm?.dataplane, { inherit: true }) ||
+    normalizeKernelDataplane(routing?.inference?.dataplane, { inherit: true })
+  if (explicitPlane && explicitPlane !== 'crag') return CO_LOCATED_SHM_PROFILE
+  if (options) {
+    if (options.nativeMultisession === false || options.native_multisession === false) {
+      return CO_LOCATED_SHM_PROFILE
+    }
+    const optProfile = normalizeCragShmProfile(options.shmProfile ?? options.shm_profile, { inherit: true })
+    if (optProfile) return optProfile
+    if (options.nativeMultisession === true || options.native_multisession === true) {
+      return NATIVE_MULTISESSION_PROFILE
+    }
+  }
+  const explicitDisable =
+    vm?.native_multisession === false ||
+    vm?.policy?.native_multisession === false ||
+    vm?.policy?.nativeMultisession === false ||
+    vm?.runtime?.native_multisession === false
+  if (explicitDisable) return CO_LOCATED_SHM_PROFILE
+
+  for (const candidate of [
+    vm?.shm_profile,
+    vm?.policy?.shm_profile,
+    vm?.policy?.shmProfile,
+    vm?.runtime?.shm_profile,
+  ]) {
+    const parsed = normalizeCragShmProfile(candidate, { inherit: true })
+    if (parsed) return parsed
+  }
+  if (
+    vm?.native_multisession === true ||
+    vm?.policy?.native_multisession === true ||
+    vm?.policy?.nativeMultisession === true ||
+    vm?.runtime?.native_multisession === true
+  ) {
+    return NATIVE_MULTISESSION_PROFILE
+  }
+  const fromRouting = normalizeCragShmProfile(routing?.inference?.shm_profile, { inherit: true })
+  if (fromRouting === CO_LOCATED_SHM_PROFILE) return CO_LOCATED_SHM_PROFILE
+  const isCragSlot = explicitPlane === 'crag' || hasExplicitCragRuntimeSignal(vm, options)
+  if (fromRouting && isCragSlot) return fromRouting
+  return isCragSlot ? DEFAULT_CRAG_SHM_PROFILE : CO_LOCATED_SHM_PROFILE
+}
+
+export function isNativeMultisessionSlot(vm = null, routing = {}, options = null) {
+  return resolveSlotShmProfile(vm, routing, options) === NATIVE_MULTISESSION_PROFILE
 }
 
 /** Resolve the CLI that serves inference for this kernel; native OAuth is independent. */
@@ -531,8 +640,12 @@ export function parseSlotEnginePolicyPatch(body = {}) {
   const hasPersona = Object.prototype.hasOwnProperty.call(body, 'persona_preset')
   const hasDataplane = Object.prototype.hasOwnProperty.call(body, 'dataplane')
   const hasCragVersion = Object.prototype.hasOwnProperty.call(body, 'crag_kernel_version')
-  if (!hasEngine && !hasPersona && !hasDataplane && !hasCragVersion) {
-    return { ok: false, error: 'inference_engine, persona_preset, dataplane or crag_kernel_version required' }
+  const hasShmProfile = Object.prototype.hasOwnProperty.call(body, 'shm_profile')
+  if (!hasEngine && !hasPersona && !hasDataplane && !hasCragVersion && !hasShmProfile) {
+    return {
+      ok: false,
+      error: 'inference_engine, persona_preset, dataplane, crag_kernel_version or shm_profile required',
+    }
   }
   const patch = {}
   if (hasEngine) {
@@ -554,6 +667,11 @@ export function parseSlotEnginePolicyPatch(body = {}) {
     const parsed = parseCragKernelVersionPatch(body.crag_kernel_version)
     if (!parsed.ok) return parsed
     patch.crag_kernel_version = parsed.value
+  }
+  if (hasShmProfile) {
+    const parsed = parseCragShmProfilePatch(body.shm_profile)
+    if (!parsed.ok) return parsed
+    patch.shm_profile = parsed.value
   }
   return { ok: true, patch }
 }
@@ -628,6 +746,11 @@ export function validateInferenceRoutingPatch(body = {}) {
     const parsed = parseCragKernelVersionPatch(body.inference.crag_kernel_version)
     if (!parsed.ok) errors.push(parsed.error)
     else if (!parsed.value) errors.push('inference.crag_kernel_version 必须是 v2')
+  }
+  if (Object.prototype.hasOwnProperty.call(body.inference, 'shm_profile')) {
+    const parsed = parseCragShmProfilePatch(body.inference.shm_profile)
+    if (!parsed.ok) errors.push(parsed.error)
+    else if (!parsed.value) errors.push('inference.shm_profile 必须是 co_located_256m 或 native_multisession')
   }
   return errors
 }

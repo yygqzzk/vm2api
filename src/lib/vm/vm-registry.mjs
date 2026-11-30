@@ -55,7 +55,8 @@ import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/opena
 import { runtimeKind } from './runtime-kind.mjs'
 import { hasBoundExit } from './egress.mjs'
 import { openAIRuntimeSignals } from '../pool/openai-account-runtime.mjs'
-import { ensureSlotSmbios } from './machine-spec.mjs'
+import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
+import { ensureSlotSmbios, VM_DISK_GB_MAX_TIER } from './machine-spec.mjs'
 
 export { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
 
@@ -101,6 +102,9 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     persona_preset: vm.persona_preset || null,
     dataplane: vm.dataplane || null,
     crag_kernel_version: vm.crag_kernel_version || null,
+    ...(vm.shm_profile ? { shm_profile: vm.shm_profile } : {}),
+    ...(typeof vm.native_multisession === 'boolean' ? { native_multisession: vm.native_multisession } : {}),
+    ...(vm.native_multisession_memory ? { native_multisession_memory: vm.native_multisession_memory } : {}),
     kernel_installation: vm.kernel_installation
       ? {
           kernel: vm.kernel_installation.kernel,
@@ -273,9 +277,15 @@ export function persistAccountTier(projectRoot, vmId, tier, { source = null } = 
   if (source === 'profile' || source === 'usage') {
     ensureSlotSubscriptionType(path.join(projectRoot, 'vms', vmId, 'cli-home'), key, { source })
   }
-  if (vm.claude.account_tier === key && (vm.claude.account_tier_source || null) === source) return vm
+  const hasMachine = vm.machine && typeof vm.machine === 'object'
+  const currentDisk = Number.isInteger(vm.machine?.disk_gb) ? vm.machine.disk_gb : 0
+  const diskNeedsBump = key === 'max' && (hasMachine || vm.runtime?.type === 'kvm') && currentDisk < VM_DISK_GB_MAX_TIER
+  if (vm.claude.account_tier === key && (vm.claude.account_tier_source || null) === source && !diskNeedsBump) return vm
   vm.claude.account_tier = key
   vm.claude.account_tier_source = source
+  if (diskNeedsBump) {
+    vm.machine = { ...(hasMachine ? vm.machine : {}), disk_gb: VM_DISK_GB_MAX_TIER }
+  }
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(file, vm, { mode: 0o600 })
   return vm
@@ -605,6 +615,10 @@ function applySlotEnginePatch(vm, patch = {}) {
     if (patch.crag_kernel_version) vm.crag_kernel_version = patch.crag_kernel_version
     else delete vm.crag_kernel_version
   }
+  if (Object.prototype.hasOwnProperty.call(patch, 'shm_profile')) {
+    if (patch.shm_profile) vm.shm_profile = patch.shm_profile
+    else delete vm.shm_profile
+  }
 }
 
 export function persistSlotEnginePolicy(projectRoot, vmId, patch = {}) {
@@ -910,7 +924,7 @@ export async function waitForSlotDrain(poolScheduler, ids, { timeoutMs = 120000 
     for (const [vmId, value] of poolScheduler?.vmInflight || []) {
       if (wanted.has(String(vmId))) inflight += Number(value) || 0
     }
-    for (const id of wanted) inflight += openAIRuntimeSignals(id).inFlight
+    for (const id of wanted) inflight += Math.max(getCodexKernelInFlight(id), openAIRuntimeSignals(id).inFlight)
     return inflight
   }
   const deadline = Date.now() + timeoutMs

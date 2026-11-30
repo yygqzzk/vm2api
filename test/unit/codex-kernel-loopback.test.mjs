@@ -15,7 +15,7 @@ import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/s
 import { createDatabase } from '../../src/lib/db/database.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
-import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { listVms, waitForSlotDrain } from '../../src/lib/vm/vm-registry.mjs'
 import {
   codexKernelHealth,
   resetCodexKernelClientCachesForTests,
@@ -187,6 +187,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   let quotaRefusals = 0
   const heldMemory = Promise.withResolvers()
   const releaseMemory = Promise.withResolvers()
+  const finishStream = Promise.withResolvers()
   const heldChat = Promise.withResolvers()
   const releaseChat = Promise.withResolvers()
 
@@ -300,6 +301,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
             content: [{ type: 'output_text', text: replyText }],
           }
           ws.send(JSON.stringify({ type: 'response.created', response: { id: respId, output: [] } }))
+          if (textInput.includes('stream across drain')) await finishStream.promise
           ws.send(JSON.stringify({ type: 'response.output_item.done', output_index: 0, item }))
           ws.send(
             JSON.stringify({
@@ -857,6 +859,34 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     releaseChat.resolve()
     await pending
   }
+  // Once a real client sees response.created, maintenance must wait for the same stream to finish.
+  const streaming = await fetch(`http://127.0.0.1:${gwPort}/v1/responses`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(6000),
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gpt-5.4', stream: true, input: [user('stream across drain')] }),
+  })
+  const reader = streaming.body.getReader()
+  const decoder = new TextDecoder()
+  let events = ''
+  try {
+    while (!events.includes('response.created')) {
+      const { done, value } = await reader.read()
+      assert.equal(done, false)
+      events += decoder.decode(value, { stream: true })
+    }
+    const pendingDrain = await waitForSlotDrain(null, ['gpt-loop-ws'], { timeoutMs: 0 })
+    assert.equal(pendingDrain.ok, false)
+  } finally {
+    finishStream.resolve()
+  }
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    events += decoder.decode(value, { stream: true })
+  }
+  assert.match(events, /event: response.completed/)
+  assert.equal((await waitForSlotDrain(null, ['gpt-loop-ws'], { timeoutMs: 2000 })).ok, true)
   async function businessTurn(session, text, memory) {
     const meta = memory
       ? { request_kind: 'memory', thread_source: 'memory_consolidation' }

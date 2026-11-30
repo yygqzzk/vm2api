@@ -1096,3 +1096,115 @@ export function filterModelsForPoolAccess(
     }),
   )
 }
+
+export const AGENT_SESSION_SCOPES = Object.freeze(['agent:sessions', 'agent_sessions', 'native_multisession'])
+
+export function parseKeyScopes(value) {
+  return parseAllowedVms(value).map((scope) => scope.toLowerCase())
+}
+
+function configuredAgentSessionAllowlist(routing, env) {
+  const fromRouting = parseAllowedIds(
+    routing?.agent_sessions?.allowed_key_ids ?? routing?.inference?.agent_sessions_allowed_key_ids,
+  )
+  const fromEnv = parseAllowedIds(env?.KIN_AGENT_SESSIONS_ALLOWLIST_KEYS)
+  return new Set([...fromRouting, ...fromEnv])
+}
+
+function agentSessionsGloballyDisabled(routing, env) {
+  if (routing?.agent_sessions?.enabled === false) return true
+  const raw = String(env?.KIN_AGENT_SESSIONS_ENABLED ?? '')
+    .trim()
+    .toLowerCase()
+  return raw === '0' || raw === 'false'
+}
+
+/**
+ * Default-open authorization for `POST /v1/agent/sessions` for authenticated
+ * Claude-eligible callers (managed `all|anthropic` non-API keys, `master`, and
+ * `panelRole === 'admin'`), while preserving strict platform/category isolation
+ * and explicit per-key / global opt-out controls.
+ */
+export function keyAllowsAgentSessions(req, { routing = null, env = process.env } = {}) {
+  const denied = (code = 'agent_sessions_forbidden', message = 'API key is not authorized for /v1/agent/sessions') => ({
+    allowed: false,
+    code,
+    message,
+  })
+  if (!req || typeof req !== 'object') return denied()
+
+  const globallyDisabled = agentSessionsGloballyDisabled(routing, env)
+
+  if (req.apiKeyKind === 'managed' || req.apiKeyRecord) {
+    const rec = req.apiKeyRecord
+    if (!rec || typeof rec !== 'object') return denied()
+    const groupType = normalizeGroupType(rec.group_type, { fallback: 'all' }) || 'all'
+    if (groupType === 'gemini' || groupType === 'openai') {
+      return denied('key_group_mismatch', 'This key cannot access Claude agent sessions')
+    }
+    const category = normalizeKeyCategory(rec.category, { fallback: 'oauth' }) || 'oauth'
+    if (category === 'api') {
+      return denied('agent_sessions_forbidden', 'API-only key is not authorized for CRAG agent sessions')
+    }
+    if (
+      globallyDisabled ||
+      rec.allow_agent_sessions === false ||
+      rec.allow_agent_sessions === 0 ||
+      rec.agent_sessions === false ||
+      rec.agent_sessions === 0
+    ) {
+      return denied()
+    }
+    if (
+      rec.allow_agent_sessions === true ||
+      rec.allow_agent_sessions === 1 ||
+      rec.agent_sessions === true ||
+      rec.agent_sessions === 1
+    ) {
+      return { allowed: true, reason: 'key_flag' }
+    }
+    const scopes = parseKeyScopes(rec.scopes ?? rec.allowed_scopes)
+    if (scopes.some((s) => AGENT_SESSION_SCOPES.includes(s))) {
+      return { allowed: true, reason: 'key_scope' }
+    }
+    const allowlist = configuredAgentSessionAllowlist(routing, env)
+    if (rec.id && allowlist.has(String(rec.id).trim())) {
+      return { allowed: true, reason: 'key_allowlist' }
+    }
+    return { allowed: true, reason: 'default_open' }
+  }
+
+  if (req.apiKeyKind === 'master') {
+    if (
+      globallyDisabled ||
+      routing?.agent_sessions?.allow_master === false ||
+      String(env?.KIN_AGENT_SESSIONS_ALLOW_MASTER ?? '').trim() === '0'
+    ) {
+      return denied()
+    }
+    if (
+      routing?.agent_sessions?.allow_master === true ||
+      env?.KIN_AGENT_SESSIONS_ALLOW_MASTER === '1' ||
+      req.agentSessionsAllowed === true
+    ) {
+      return { allowed: true, reason: 'master_allowlisted' }
+    }
+    return { allowed: true, reason: 'master_default' }
+  }
+
+  if (req.panelRole === 'admin') {
+    if (
+      globallyDisabled ||
+      routing?.agent_sessions?.allow_panel_admin === false ||
+      String(env?.KIN_AGENT_SESSIONS_ALLOW_PANEL_ADMIN ?? '').trim() === '0'
+    ) {
+      return denied()
+    }
+    if (routing?.agent_sessions?.allow_panel_admin === true || env?.KIN_AGENT_SESSIONS_ALLOW_PANEL_ADMIN === '1') {
+      return { allowed: true, reason: 'panel_admin_allowlisted' }
+    }
+    return { allowed: true, reason: 'panel_admin_default' }
+  }
+
+  return denied()
+}

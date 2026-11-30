@@ -45,8 +45,44 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.11.30-crag-4.0.4',
+    label: '4.0.4（推荐）内嵌 2.1.321 协议规范 SSOT、静默剥离超版本未知字段并强制原子 Feature↔Beta 配对',
+    size: 170015568,
+    manifestSha256: '322d7b63cf6be816784b5937a6c9d2730c7927d4d7be156c63d43ccba1918a67',
+    sha256: '8d8671687ac2ef442e13dc5a79a382e7a6acddef94472975ff6228b0ef802445',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.3',
+    label: '4.0.3（历史·建议改用 4.0.4）修复 Mode B 缺失 safeguards 及 15+ 请求体 Beta 推导并保留调用方 anthropic-beta',
+    size: 169907349,
+    manifestSha256: 'aa3d9fcb1a852d6c0331ad3414101d4e9f2b835bc1674e494349b75f3faf8dde',
+    sha256: '8a882eebcf84ca0a1c1b0b8b8000acc4ee9aed54f16e83b08198ec854737d4dd',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.2',
+    label:
+      '4.0.2（历史·建议改用 4.0.3）默认 native_multisession 与 KVM 沙箱加固（Mode B 缺 safeguards 等请求体 Beta 推导）',
+    size: 169904599,
+    manifestSha256: '4c3c84480621f77b0592eab3511602c61a152eed27af39154c79c3fdc5c5c481',
+    sha256: '6b9527c48362e43bc84fb720ea3a8327d249dafa58111dcf9d54779b5bf29fa8',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.1',
+    label: '4.0.1（历史·建议改用 4.0.2）修复 crag-debian13 KVM `/run` noexec 下原生资产回退至可执行 `work_dir`',
+    size: 169747934,
+    manifestSha256: '90f10cd63537fc33587de57d9c436496f50df8ab20b7427f9d439eab876300c7',
+    sha256: '3a194c5c9755b7a0c08ce3b2e7c67a505eba82038cbdaf784e4940cf4afa17fa',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.0',
+    label: '4.0.0（历史·建议改用 4.0.1）V5.1 native_shm 双平面接管（KVM 缺 noexec 资产目录回退）',
+    size: 169859835,
+    manifestSha256: '4cd3395f31a65066b437221d40e12f2a725a721c6849565132e27bd9e7c070c2',
+    sha256: '9d9f63cdd545099cf7f605c21888cdf91f7606581cc6d1c6d0bc495c0169c66a',
+  },
+  {
     tag: 'payload-2026.11.28-crag-3.1.31',
-    label: '3.1.31（推荐）收口 wire.rs Beta SSOT、门控 diagnostics 注入并移除重复 runtime beta 推导',
+    label: '3.1.31（历史·V4 Headless Bridge）收口 wire.rs Beta SSOT、门控 diagnostics 注入并移除重复 runtime beta 推导',
     size: 168956657,
     manifestSha256: '270fcd28e6e61e597d5425f861c4c7dcda532b7991c31fabcf35ffb552c81cd0',
     sha256: '58ef8c34d2a8d13451ad221113b7eb17288dfa3600f6fd740e41601c843c51a9',
