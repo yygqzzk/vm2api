@@ -8,6 +8,7 @@ import { applyIntercept } from '../core/intercept.mjs'
 import { resolveStreamIdleTimeoutMs, inboundBodyLimit, queueKeepaliveDelayMs } from '../core/config.mjs'
 import { hashKey } from '../core/security.mjs'
 import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
+import { CLAUDE_CODE_SPEC_VERSION, formatSpecStrippedHeader } from './claude-code-spec.mjs'
 import {
   defaultMaxTokensForModel,
   getCapabilities,
@@ -129,6 +130,7 @@ import {
   makeError,
   mapUpstreamError,
   passthroughUpstreamError,
+  rewriteClient503To429,
   rewritePoolErrorForClient,
   validateRequestBody,
   mapModelError,
@@ -650,25 +652,38 @@ export function createHandleProtocol(deps) {
     }
   }
 
-  function mapProtocolClientError(result, logBag, fallbackCode, { strictPassthrough = false } = {}) {
+  function mapProtocolClientError(
+    result,
+    logBag,
+    fallbackCode,
+    { strictPassthrough = false, panelDiagnostics = false } = {},
+  ) {
     const opaqueCrag429 = result?.policy?.reason === 'crag_opaque_429'
     const explicitCode = opaqueCrag429 ? result.policy.reason : result?.body?.error?.code || null
     const originalMessage = result?.body?.error?.message || null
     if (explicitCode === 'scheduler_unavailable') {
       logBag.error_code = 'scheduler_unavailable'
       logBag.error_message = originalMessage || 'Rust scheduler sidecar is unavailable'
-      return {
-        status: 503,
-        retryAfterSec: 1,
-        body: {
-          type: 'error',
-          error: {
-            type: 'api_error',
-            code: 'scheduler_unavailable',
-            message: logBag.error_message,
+      logBag.error_details = {
+        sub_category: 'scheduler_unavailable',
+        root_cause: logBag.error_message,
+        source: 'local_scheduler',
+      }
+      return rewriteClient503To429(
+        {
+          status: 503,
+          retryAfterSec: 1,
+          body: {
+            type: 'error',
+            error: {
+              type: 'api_error',
+              code: 'scheduler_unavailable',
+              message: logBag.error_message,
+            },
           },
         },
-      }
+        { panelDiagnostics },
+      )
     }
     if (explicitCode === 'poison_abort') {
       logBag.error_code = 'poison_abort'
@@ -731,6 +746,7 @@ export function createHandleProtocol(deps) {
       mappedCode,
       upstreamType: upstream_type,
       fallbackCode,
+      subCategory: error_details?.sub_category,
     })
     logBag.upstream_type = upstream_type
     logBag.error_details = error_details
@@ -742,7 +758,8 @@ export function createHandleProtocol(deps) {
       logBag.error_message = logBag.error_message || originalMessage || mapped.body?.error?.message || null
     } else {
       logBag.error_code = loggedCode
-      logBag.error_message = summary || originalMessage || mapped.body?.error?.message || null
+      logBag.error_message =
+        summary || error_details?.root_cause || originalMessage || mapped.body?.error?.message || null
     }
     if (logBag.classifier) {
       logBag.classifier.error = {
@@ -761,11 +778,12 @@ export function createHandleProtocol(deps) {
     if (!policyRefusal && Number(result?.retryAfterSec) > 0) {
       mapped.retryAfterSec = Math.max(1, Math.ceil(Number(result.retryAfterSec)))
     }
+    const clientMapped = rewriteClient503To429(mapped, { panelDiagnostics })
     if (!policyRefusal && result?.headers && typeof result.headers === 'object') {
-      mapped.headers = result.headers
+      clientMapped.headers = result.headers
     }
-    mapped.gatewayRetry = gatewayRetryDecision(result)
-    return mapped
+    clientMapped.gatewayRetry = gatewayRetryDecision(result)
+    return clientMapped
   }
 
   function sendMapped(res, mapped) {
@@ -777,6 +795,14 @@ export function createHandleProtocol(deps) {
       res.setHeader?.('retry-after', String(mapped.retryAfterSec))
     }
     return json(res, mapped.status, mapped.body, forwardHeaders)
+  }
+
+  function sendClientOrDiagnostic503(res, status, body, { panelDiagnostics = false, retryAfterSec = null } = {}) {
+    if (!panelDiagnostics && status === 503) {
+      return sendMapped(res, rewriteClient503To429({ status, body, retryAfterSec }, { panelDiagnostics }))
+    }
+    if (retryAfterSec != null && !res.headersSent) res.setHeader?.('retry-after', String(retryAfterSec))
+    return json(res, status, body)
   }
 
   function acceptAssistantHop(result) {
@@ -1751,7 +1777,7 @@ export function createHandleProtocol(deps) {
       const errBody = healthUnavailableError(healthDecision.snapshot, logCtx.request_id)
       logBag.error_code = ErrorCode.HEALTH_UNAVAILABLE
       logBag.error_message = errBody.error?.message || 'health probe unavailable'
-      return json(res, 503, { error: errBody.error })
+      return sendClientOrDiagnostic503(res, 503, { error: errBody.error }, { panelDiagnostics })
     }
     if (healthDecision?.action === 'cache') {
       const hpCfg = getHealthMonitor().getConfig()
@@ -1993,10 +2019,15 @@ export function createHandleProtocol(deps) {
       stats.errors++
       logBag.error_code = apiPicked.code
       logBag.error_message = apiPicked.message
-      return json(res, apiPicked.code === 'model_not_found' ? 404 : 503, {
-        type: 'error',
-        error: { type: 'api_error', code: apiPicked.code, message: apiPicked.message },
-      })
+      return sendClientOrDiagnostic503(
+        res,
+        apiPicked.code === 'model_not_found' ? 404 : 503,
+        {
+          type: 'error',
+          error: { type: 'api_error', code: apiPicked.code, message: apiPicked.message },
+        },
+        { panelDiagnostics },
+      )
     }
     const imageModel = inferenceBackend === 'api' ? null : canonicalImageToolModel(ctx.body?.model)
     const platform = apiPicked
@@ -2225,7 +2256,7 @@ export function createHandleProtocol(deps) {
         stats.errors++
         logBag.error_code = 'risk_route_unavailable'
         logBag.error_message = '审核指定的降级路线不可用；未使用原路线。'
-        return json(
+        return sendClientOrDiagnostic503(
           res,
           503,
           makeError({
@@ -2234,6 +2265,7 @@ export function createHandleProtocol(deps) {
             message: logBag.error_message,
             status: 503,
           }).body,
+          { panelDiagnostics },
         )
       }
       if (route.kind === 'pool') {
@@ -3065,24 +3097,35 @@ export function createHandleProtocol(deps) {
         if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
           logBag.error_code = 'scheduler_unavailable'
           logBag.error_message = err?.message || 'Rust scheduler sidecar is unavailable'
+          logBag.error_details = {
+            sub_category: 'scheduler_unavailable',
+            root_cause: logBag.error_message,
+            source: 'local_scheduler',
+          }
           logBag.final_state = 'scheduler_unavailable'
-          res.setHeader?.('retry-after', '1')
-          return json(res, 503, {
-            type: 'error',
-            error: {
-              type: 'api_error',
-              code: 'scheduler_unavailable',
-              message: logBag.error_message,
+          return sendClientOrDiagnostic503(
+            res,
+            503,
+            {
+              type: 'error',
+              error: {
+                type: 'api_error',
+                code: 'scheduler_unavailable',
+                message: logBag.error_message,
+              },
             },
-          })
+            { panelDiagnostics, retryAfterSec: 1 },
+          )
         }
         const formatted = formatSchedulerError(err)
         logBag.error_code = formatted.code
         logBag.error_message = formatted.body?.error?.message || null
         if (formatted.explain) logBag.scheduler_explain = formatted.explain
         logBag.final_state = formatted.status === 422 ? 'poison_abort' : 'failed'
-        if (formatted.retryAfterSec != null) res.setHeader?.('retry-after', String(formatted.retryAfterSec))
-        return json(res, formatted.status, formatted.body)
+        return sendClientOrDiagnostic503(res, formatted.status, formatted.body, {
+          panelDiagnostics,
+          retryAfterSec: formatted.retryAfterSec,
+        })
       }
 
       try {
@@ -3126,10 +3169,15 @@ export function createHandleProtocol(deps) {
           stats.errors++
           logBag.error_code = activeApiSelection?.code || 'no_ready_api_key'
           logBag.error_message = activeApiSelection?.message || 'No ready API endpoint'
-          return json(res, activeApiSelection?.code === 'model_not_found' ? 404 : 503, {
-            type: 'error',
-            error: { type: 'api_error', code: logBag.error_code, message: logBag.error_message },
-          })
+          return sendClientOrDiagnostic503(
+            res,
+            activeApiSelection?.code === 'model_not_found' ? 404 : 503,
+            {
+              type: 'error',
+              error: { type: 'api_error', code: logBag.error_code, message: logBag.error_message },
+            },
+            { panelDiagnostics },
+          )
         }
         activeApiLeaseId = activeApiSelection.leaseId
         if (activeApiSelection.resolvedPoolId) logBag.resolved_pool_id = activeApiSelection.resolvedPoolId
@@ -3368,12 +3416,12 @@ export function createHandleProtocol(deps) {
         if (result?.ok && !logBag.risk_upstream_reason) rememberPublic(publicStream?.completedContent())
         if (isClientCancelledResult(result)) return finishClientCancel(res, result, logBag)
         if (!res.headersSent) {
-          const mapped = mapProtocolClientError(result, logBag, 'api_pool_exhausted')
+          const mapped = mapProtocolClientError(result, logBag, 'api_pool_exhausted', { panelDiagnostics })
           if (!isClientCancelledResult(result)) stats.errors++
           return sendMapped(res, mapped)
         }
         if (logBag.risk_upstream_reason && !apiNonAnthropic && protocol !== 'anthropic.messages') {
-          const mapped = mapProtocolClientError(result, logBag, 'upstream_error')
+          const mapped = mapProtocolClientError(result, logBag, 'upstream_error', { panelDiagnostics })
           res.write(`data: ${JSON.stringify(mapped.body)}\n\n`)
           return res.end()
         }
@@ -3384,7 +3432,9 @@ export function createHandleProtocol(deps) {
         if (isClientCancelledResult(result)) return finishClientCancel(res, result, logBag)
         const failed =
           !apiGemini && isIncompleteAssistantMessage(result) ? incompleteAssistantClientError(result) : result
-        const mapped = mapProtocolClientError(failed, logBag, failed?.body?.error?.code || 'upstream_error')
+        const mapped = mapProtocolClientError(failed, logBag, failed?.body?.error?.code || 'upstream_error', {
+          panelDiagnostics,
+        })
         stats.errors++
         return sendMapped(res, mapped)
       }
@@ -3508,12 +3558,35 @@ export function createHandleProtocol(deps) {
     }
     // Keep the envelope separately; only the CLI send boundary owns final headers.
     // Clear each attempt so a failed retry cannot retain the previous hop's snapshot.
-    const noteOutboundEnvelope = (envelope) => {
+    const noteOutboundEnvelope = (envelope, meta = null) => {
       if (logCtx.capture_outbound) logBag.outbound_body = envelope?.body ?? null
       if (envelope?.body) logBag.reasoning_effort = loggedReasoningEffort(envelope.body)
       logBag.worker_envelope_headers = envelope?.headers ? redactHeaders(envelope.headers) : null
       logBag.outbound_headers = null
       logBag.outbound_headers_source = 'unavailable'
+      const stripped = Array.isArray(meta?.specStrippedFields) ? meta.specStrippedFields : []
+      if (stripped.length > 0) {
+        const hdr = formatSpecStrippedHeader(stripped)
+        if (hdr) res._kinSpecStripped = hdr
+        logBag.spec_version = meta?.specVersion || CLAUDE_CODE_SPEC_VERSION
+        logBag.spec_stripped_fields = stripped
+        if (logBag.crag_print && typeof logBag.crag_print === 'object') {
+          logBag.crag_print = {
+            ...logBag.crag_print,
+            spec_version: logBag.spec_version,
+            spec_stripped_fields: stripped,
+          }
+        }
+        if (isDebugLog || process.env.KIN_DEBUG_SPEC_STRIP === '1') {
+          console.debug(
+            `[claude-spec ${logBag.spec_version}] request ${logCtx.request_id} stripped out-of-spec fields: ${stripped.join(', ')}`,
+          )
+        }
+      } else {
+        delete res._kinSpecStripped
+        delete logBag.spec_stripped_fields
+        delete logBag.spec_version
+      }
     }
     const noteOutboundHeaders = (headers, extra = {}) => {
       if (!logCtx.capture_outbound) return
@@ -4599,12 +4672,13 @@ export function createHandleProtocol(deps) {
       if (!res.headersSent) {
         const mapped = mapProtocolClientError(result, logBag, result?.body?.error?.code || 'upstream_error', {
           strictPassthrough: strictPassthroughAtIngress,
+          panelDiagnostics,
         })
         if (!isClientCancelledResult(result) && mapped.body?.error?.code !== 'client_cancelled') stats.errors++
         return sendMapped(res, mapped)
       }
       if (logBag.risk_upstream_reason && protocol !== 'anthropic.messages') {
-        const mapped = mapProtocolClientError(result, logBag, 'upstream_error')
+        const mapped = mapProtocolClientError(result, logBag, 'upstream_error', { panelDiagnostics })
         res.write(`data: ${JSON.stringify(mapped.body)}\n\n`)
         return res.end()
       }
@@ -4617,13 +4691,23 @@ export function createHandleProtocol(deps) {
         logBag.error_code = resolveLoggedErrorCode({
           explicitCode: result?.body?.error?.code,
           upstreamType: streamErr.upstream_type,
+          subCategory: streamErr.error_details?.sub_category,
           fallbackCode: 'stream_incomplete',
         })
         logBag.upstream_type = streamErr.upstream_type
         logBag.error_details = streamErr.error_details
-        logBag.error_message = result?.body?.error?.message || 'Stream did not reach a verified terminal state'
+        logBag.error_message =
+          streamErr.error_details?.root_cause ||
+          result?.body?.error?.message ||
+          'Stream did not reach a verified terminal state'
         if (protocol === 'openai.responses' && !res.writableEnded) {
-          const { code, message, param = null } = mapProtocolClientError(result, logBag, logBag.error_code).body.error
+          const {
+            code,
+            message,
+            param = null,
+          } = mapProtocolClientError(result, logBag, logBag.error_code, {
+            panelDiagnostics,
+          }).body.error
           res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', code, message, param })}\n\n`)
           return res.end()
         }
@@ -4632,7 +4716,7 @@ export function createHandleProtocol(deps) {
             logBag.error_code === ErrorCode.SLOT_OAUTH_UNAVAILABLE) &&
           !res.writableEnded
         ) {
-          const { body } = mapProtocolClientError(result, logBag, logBag.error_code)
+          const { body } = mapProtocolClientError(result, logBag, logBag.error_code, { panelDiagnostics })
           if (protocol === 'anthropic.messages') {
             if (!streamTracker?.isFinished()) res.write(buildAnthropicSseError(body.error))
           } else {
@@ -4648,6 +4732,7 @@ export function createHandleProtocol(deps) {
         else if (protocol === 'anthropic.messages' && !res.writableEnded && !streamTracker?.isFinished()) {
           const mapped = mapProtocolClientError(result, logBag, logBag.error_code, {
             strictPassthrough: strictPassthroughAtIngress,
+            panelDiagnostics,
           })
           const mappedErr = mapped.body?.error || {}
           if (strictPassthroughAtIngress) {
@@ -4691,6 +4776,7 @@ export function createHandleProtocol(deps) {
       const failed = isIncompleteAssistantMessage(result) ? incompleteAssistantClientError(result) : result
       const mapped = mapProtocolClientError(failed, logBag, failed?.body?.error?.code || 'upstream_error', {
         strictPassthrough: strictPassthroughAtIngress,
+        panelDiagnostics,
       })
       if (mapped.body?.error?.code !== 'client_cancelled') stats.errors++
       return sendMapped(res, mapped)
