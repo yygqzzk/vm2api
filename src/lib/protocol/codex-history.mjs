@@ -55,33 +55,73 @@ export function codexImageStats(input) {
   return { image_count: imageCount, inline_image_bytes: bytes }
 }
 
-export function hasSelfContainedInput(body) {
+// Classify only the paired Codex signals. A model or user-agent can serve both workloads.
+export function isBusinessMemoryTurn(pool, headers) {
+  if (
+    process.env.VM2API_CODEX_MEMORY_LANE === '0' ||
+    pool?.slug !== 'business' ||
+    pool.provider_scope !== 'openai' ||
+    pool.fallback_pool_id
+  )
+    return false
+  const raw = headers?.['x-codex-turn-metadata']
+  if (typeof raw !== 'string' || raw.length > 16_384) return false
+  try {
+    const meta = JSON.parse(raw)
+    return meta?.request_kind === 'memory' && meta.thread_source === 'memory_consolidation'
+  } catch {
+    return false
+  }
+}
+
+export function hasSelfContainedInput(body, { crossAccount = false } = {}) {
+  const input = crossAccount && typeof body.input === 'string' && body.input.length ? [body.input] : body.input
   if (
     body.conversation ||
     body.previous_response_id ||
     body.generate === false ||
     body.background ||
     body.store === true ||
-    !Array.isArray(body.input) ||
-    !body.input.length
+    !Array.isArray(input) ||
+    !input.length
+  )
+    return false
+  if (
+    crossAccount &&
+    (body.prompt?.id ||
+      (Array.isArray(body.tools) &&
+        body.tools.some(
+          (tool) =>
+            tool?.vector_store_ids?.length || tool?.container?.file_ids?.length || typeof tool?.container === 'string',
+        )))
   )
     return false
   const calls = new Set()
-  for (const item of body.input) {
+  for (const item of input) {
+    if (
+      crossAccount &&
+      (item?.encrypted_content ||
+        [item?.content, item?.output].some((parts) =>
+          (Array.isArray(parts) ? parts : [parts]).some(
+            (part) => part?.file_id || part?.image_file?.file_id || part?.file?.file_id,
+          ),
+        ))
+    )
+      return false
     if (typeof item === 'string' || (item?.role && item.content != null && (!item.type || item.type === 'message')))
       continue
     if (['reasoning', 'compaction'].includes(item?.type) && item.encrypted_content) continue
     if (!item?.call_id) return false
     if (['function_call', 'custom_tool_call', 'computer_call'].includes(item.type)) {
       calls.add(item.type + ':' + item.call_id)
-    } else if (
-      typeof item.type !== 'string' ||
-      !item.type.endsWith('_output') ||
-      !calls.has(item.type.slice(0, -7) + ':' + item.call_id)
-    )
-      return false
+    } else {
+      if (typeof item.type !== 'string' || !item.type.endsWith('_output')) return false
+      const key = item.type.slice(0, -7) + ':' + item.call_id
+      if (!calls.has(key)) return false
+      if (crossAccount) calls.delete(key)
+    }
   }
-  return true
+  return !crossAccount || calls.size === 0
 }
 
 export class CodexHistory {

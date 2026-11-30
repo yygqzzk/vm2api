@@ -12,17 +12,18 @@
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::{Entry, OccupiedEntry};
-use scheduler_proto::{ScheduleError, ScopedSessionKey};
+use scheduler_proto::{GateHolder, RequestId, ScheduleError, ScopedSessionKey};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct GateToken(pub u64);
 
 struct GateWaiter {
+    request_id: RequestId,
     waiter_id: u64,
     tx: oneshot::Sender<GateToken>,
 }
@@ -30,6 +31,8 @@ struct GateWaiter {
 /// Stored by value in `DashMap<ScopedSessionKey, SessionGateState>`.
 pub struct SessionGateState {
     holder: Option<GateToken>,
+    holder_request_id: RequestId,
+    holder_since: Instant,
     waiters: VecDeque<GateWaiter>,
 }
 
@@ -93,6 +96,18 @@ impl SessionGateTable {
         queue_max: u32,
         timeout_ms: u64,
     ) -> Result<GateHoldGuard, ScheduleError> {
+        self.acquire_for(key, no_queue, queue_max, timeout_ms, "")
+            .await
+    }
+
+    pub async fn acquire_for(
+        self: &Arc<Self>,
+        key: &ScopedSessionKey,
+        no_queue: bool,
+        queue_max: u32,
+        timeout_ms: u64,
+        request_id: &str,
+    ) -> Result<GateHoldGuard, ScheduleError> {
         let wait_rx = {
             // Single shard lock critical section: zero `.await`, zero nested locks.
             match self.gates.entry(key.clone()) {
@@ -100,6 +115,8 @@ impl SessionGateTable {
                     let tok = self.alloc_token();
                     vacant.insert(SessionGateState {
                         holder: Some(tok),
+                        holder_request_id: request_id.into(),
+                        holder_since: Instant::now(),
                         waiters: VecDeque::new(),
                     });
                     return Ok(GateHoldGuard::new(Arc::clone(self), key.clone(), tok));
@@ -109,6 +126,8 @@ impl SessionGateTable {
                     if state.holder.is_none() {
                         let tok = self.alloc_token();
                         state.holder = Some(tok);
+                        state.holder_request_id = request_id.into();
+                        state.holder_since = Instant::now();
                         return Ok(GateHoldGuard::new(Arc::clone(self), key.clone(), tok));
                     }
                     if no_queue {
@@ -125,7 +144,11 @@ impl SessionGateTable {
                     }
                     let waiter_id = self.alloc_waiter_id();
                     let (tx, rx) = oneshot::channel();
-                    state.waiters.push_back(GateWaiter { waiter_id, tx });
+                    state.waiters.push_back(GateWaiter {
+                        request_id: request_id.into(),
+                        waiter_id,
+                        tx,
+                    });
                     (waiter_id, rx)
                 }
             }
@@ -148,7 +171,22 @@ impl SessionGateTable {
                 // `wait_guard` drops here: closes `rx` first, then either removes itself from
                 // `waiters` or relays an already-handed-off token inside the same shard lock.
                 self.metrics.reject_timeout.fetch_add(1, Ordering::Relaxed);
-                Err(ScheduleError::SessionQueueTimeout)
+                let holder = self.gates.get(key).and_then(|entry| {
+                    (entry.holder.is_some()
+                        && !entry.holder_request_id.is_empty()
+                        && entry.holder_request_id != request_id)
+                        .then(|| GateHolder {
+                            scheduler_request_id: entry.holder_request_id.clone(),
+                            work_class: if key.pool_id.is_empty() {
+                                "memory"
+                            } else {
+                                "interactive_or_unclassified"
+                            }
+                            .into(),
+                            held_ms: entry.holder_since.elapsed().as_millis() as u64,
+                        })
+                });
+                Err(ScheduleError::SessionQueueTimeout(holder))
             }
         }
     }
@@ -187,6 +225,8 @@ fn handoff_or_remove_occupied(
         let next_tok = GateToken(next_token.fetch_add(1, Ordering::Relaxed));
         if waiter.tx.send(next_tok).is_ok() {
             state.holder = Some(next_tok);
+            state.holder_request_id = waiter.request_id;
+            state.holder_since = Instant::now();
             return;
         }
         // Waiter already cancelled and closed `rx`; skip to next FIFO waiter.

@@ -3287,6 +3287,7 @@ export class SchedulerRuntime {
     try {
       res = await this.#client.acquire(req, callOpts)
     } catch (err) {
+      if (err?.code === 'session_queue_timeout') err.schedulerRequestId = req.request_id
       this.#rethrowGated(err, req)
     }
     await this.#validateGeminiLeaseQuota(res, req, params.requestedEffort ?? params.requested_effort)
