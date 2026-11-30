@@ -133,6 +133,38 @@ test('Codex Responses accepts a messages body while preserving explicit tool str
   assert.ok(sent[1].tools.every((tool) => tool.parameters === toolParameters))
 })
 
+test('Codex Responses removes incompatible IDs from inline message history', async (t) => {
+  const assistant = {
+    type: 'message',
+    role: 'assistant',
+    content: [{ type: 'output_text', text: 'Earlier answer' }],
+  }
+  const user = { type: 'message', role: 'user', id: 'msg_keep', content: 'Continue' }
+  const reference = { type: 'item_reference', id: 'msg_referenced' }
+  const call = { type: 'function_call', id: 'fc_keep', call_id: 'call_keep', name: 'lookup', arguments: '{}' }
+  const result = { type: 'function_call_output', call_id: call.call_id, output: 'Found' }
+  const legacyId = 'item_0123456789abcdef01234567'
+  const input = [user, call, result, reference, { ...assistant, id: legacyId }]
+  const sent = []
+  const fx = fixture(t, {
+    body: { input, store: false, stream: true },
+    hop: async ({ envelope, onEvent }) => {
+      sent.push(envelope.body.input)
+      if (envelope.body.input[4].id) {
+        return { ok: false, status: 400, body: { error: { code: 'invalid_id_prefix' } } }
+      }
+      await onEvent('data: ' + JSON.stringify({ type: 'response.completed', response }) + '\n\n')
+      return { ok: true, status: 200, body: response, terminalState: 'verified' }
+    },
+  })
+
+  await handleCodexProtocol(fx.args)
+
+  assert.equal(fx.res.statusCode, 200)
+  assert.deepEqual(sent, [[user, call, result, reference, assistant]])
+  assert.deepEqual(input[4], { ...assistant, id: legacyId })
+})
+
 for (const boundary of ['explicit strict', 'event', 'committed', 'attempt budget']) {
   test(`Codex schema recovery skips retry with ${boundary}`, async (t) => {
     let hops = 0

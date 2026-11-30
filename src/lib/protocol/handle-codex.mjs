@@ -284,6 +284,27 @@ function applyCodexRebuildBody(body, sessionId, mode) {
   return out
 }
 
+function stripIncompatibleCodexMessageIds(input) {
+  const referencedIds = new Set()
+  for (const item of input) {
+    if (item?.type === 'item_reference') referencedIds.add(item.id)
+  }
+
+  let normalized
+  for (const [index, item] of input.entries()) {
+    if (item?.type !== 'message' || typeof item.id !== 'string' || item.id.startsWith('msg_')) continue
+    if (referencedIds.has(item.id)) continue
+    if (!(Array.isArray(item.content) || typeof item.content === 'string') || !item.content.length) continue
+
+    // Inline history already has the message body. Omit incompatible IDs instead of inventing an upstream reference.
+    normalized ??= input.slice()
+    const message = { ...item }
+    delete message.id
+    normalized[index] = message
+  }
+  return normalized ?? input
+}
+
 function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null, schedulerRuntime = null) {
   const headers = result?.headers || {}
   const extra = extraFromCodexHeaders(headers, now)
@@ -1230,6 +1251,7 @@ export async function handleCodexProtocol({
         outboundSessionId,
         sessionMode,
       )
+      if (Array.isArray(outboundBody.input)) outboundBody.input = stripIncompatibleCodexMessageIds(outboundBody.input)
       const outboundHeaders = codexKernelHeaders(req.headers, outboundBody, session)
       if (captureOutbound) logBag.outbound_body = outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)

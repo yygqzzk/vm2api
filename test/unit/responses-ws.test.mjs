@@ -1034,6 +1034,68 @@ test('decodeResponseInterrupt and accepted frame helpers mirror CPR envelope fie
   })
 })
 
+test('real handleProtocol: WebSocket replay sends inline assistant history without its incompatible ID', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-message-id-'))
+  writeGptVm(root, 'vm-gpt-a')
+  const assistant = {
+    type: 'message',
+    role: 'assistant',
+    content: [{ type: 'output_text', text: 'Earlier answer' }],
+  }
+  const output = [{ ...assistant, id: 'item_previous' }]
+  const sent = []
+  const live = await listenWithHandleProtocol(root, {
+    requestLog: {
+      start: () => ({ request_id: 'ws-message-id', t0: Date.now() }),
+      finish() {},
+    },
+    apiKeyStore: { acquire: () => ({ ok: true }), recordUsage() {}, release() {} },
+    codexOps: {
+      streamCodexKernel: async ({ envelope, onEvent }) => {
+        sent.push(envelope)
+        if (envelope.body.input.some((item) => item.type === 'message' && item.id === output[0].id)) {
+          return { ok: false, status: 400, body: { error: { code: 'invalid_id_prefix' } } }
+        }
+        const response = { id: 'resp_message_' + sent.length, status: 'completed', output }
+        await onEvent('data: ' + JSON.stringify({ type: 'response.completed', response }) + '\n\n')
+        return { ok: true, status: 200, body: response, terminalState: 'verified' }
+      },
+    },
+  })
+  let opened
+  try {
+    opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+    const isTerminal = (frame) => frame.type === 'response.completed' || frame.type === 'error'
+    const first = nextFrame(ws, isTerminal)
+    ws.send(JSON.stringify({ type: 'response.create', model: 'gpt-5.4', input: 'First', store: false }))
+    const completed = await first
+    assert.equal(completed.type, 'response.completed')
+    assert.deepEqual(completed.response.output, output)
+
+    const followUp = nextFrame(ws, isTerminal)
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: completed.response.id,
+        input: 'Continue',
+        store: false,
+      }),
+    )
+    const continued = await followUp
+    assert.equal(continued.type, 'response.completed', continued.error?.code)
+    assert.equal(sent.length, 2)
+    assert.deepEqual(sent[1].body.input[1], assistant)
+    assert.deepEqual(sent[1].options.ws_replay, { previous_response_id: completed.response.id })
+  } finally {
+    opened?.ws?.close()
+    await live.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('real handleProtocol: one in-flight interrupt yields a single cancelled finish without usage billing', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-cancel-'))
   writeGptVm(root, 'vm-gpt-a')
