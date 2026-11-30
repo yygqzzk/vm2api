@@ -3,9 +3,9 @@
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
 import crypto from 'node:crypto'
-import { gatewayRetryDecision, poolAdmissionRetry } from '../fork/gateway-retry.mjs'
 import path from 'node:path'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
+import { gatewayRetryDecision, poolAdmissionRetry } from '../fork/gateway-retry.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
@@ -32,7 +32,11 @@ import {
   CODEX_DEFAULT_PARK_MS,
 } from './codex-usage.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
-import { streamCodexKernel } from '../transport/codex-kernel-client.mjs'
+import {
+  acquireCodexKernelInFlight,
+  invalidateCodexKernelHealthCache,
+  streamCodexKernel,
+} from '../transport/codex-kernel-client.mjs'
 import { ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtime.mjs'
 import {
   codexKernelRequestOptions,
@@ -67,6 +71,8 @@ import {
   refreshCodexAccessToken,
 } from './codex-models.mjs'
 import { codexSlotAllowsModel, isCodexFailoverError } from '../pool/codex-slot-pool.mjs'
+import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
 import { isImageToolModelEnabled, resolveGptFastAlias } from './gpt-model-policy.mjs'
@@ -77,7 +83,6 @@ import {
   extractFirstUserIdentity,
   firstUserIdentityText,
   outboundSessionMode,
-  rebuildOutboundSession,
   resolveOutboundSessionId,
   resolveSchedulerIdentity,
 } from '../identity/identity-rewrite.mjs'
@@ -110,6 +115,56 @@ const CODEX_KERNEL_HEADER_ALLOWLIST = Object.freeze([
   'x-openai-memgen-request',
   'x-openai-subagent',
 ])
+
+const CODEX_OBS_MAX_CONCURRENCY = 10_000
+const CODEX_OBS_SLOT_TTL_SEC = 300
+
+/**
+ * Non-blocking, fail-open Codex hop observability:
+ * - Optionally guards local `kin-codex-kernel` process recycling (`acquireCodexKernelInFlight`).
+ * - Mirrors active hop slot + minute-bucket RPM into `ConcurrencyCache` (Redis ZSET/bucket in
+ *   cluster mode, local Map fallback otherwise) so panels across all instances see real cluster
+ *   `inflight` & `rpm`. Rust `kin-scheduler` stays the sole admission authority.
+ */
+function beginCodexHopObservability(vmId, { trackKernelInFlight = false } = {}) {
+  const releaseKernel = trackKernelInFlight ? acquireCodexKernelInFlight(vmId) : null
+  const concurrency = vmId ? getCacheRuntime()?.concurrency || null : null
+  let released = false
+  let acquiredPromise = null
+  const scope = vmId ? `codex:${vmId}` : ''
+  const slotReqId = concurrency && scope ? crypto.randomUUID() : ''
+  if (concurrency && scope) {
+    try {
+      acquiredPromise = Promise.resolve(
+        concurrency.acquire(scope, slotReqId, CODEX_OBS_MAX_CONCURRENCY, CODEX_OBS_SLOT_TTL_SEC),
+      ).catch(() => false)
+      if (typeof concurrency.recordRpmObservation === 'function') {
+        Promise.resolve(concurrency.recordRpmObservation('codex', vmId)).catch(() => {})
+      }
+    } catch {}
+  }
+  const release = () => {
+    if (released) return
+    released = true
+    releaseKernel?.()
+    if (!concurrency || !scope || !slotReqId) return
+    if (!concurrency.cache?.hasRedis) {
+      Promise.resolve(concurrency.release(scope, slotReqId)).catch(() => {})
+      return
+    }
+    if (acquiredPromise) {
+      acquiredPromise
+        .then((acquired) => {
+          if (acquired) return concurrency.release(scope, slotReqId)
+        })
+        .catch(() => {})
+    }
+  }
+  // `ensureCodexKernel` recognises only the handle `acquireCodexKernelInFlight` registered, not
+  // this wrapper (`ownsCodexKernelInFlight`), so expose it for the caller to pass as `requestLease`.
+  release.kernelLease = releaseKernel
+  return release
+}
 
 function headerString(headers, name) {
   const value = headers?.[name]
@@ -229,7 +284,7 @@ function applyCodexRebuildBody(body, sessionId, mode) {
   return out
 }
 
-function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null) {
+function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null, schedulerRuntime = null) {
   const headers = result?.headers || {}
   const extra = extraFromCodexHeaders(headers, now)
   let limitedUntil = null
@@ -243,7 +298,15 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
     quotaExceeded = String(result?.body?.error?.code || result?.error_code || '') === 'usage_limit_reached'
   }
   if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
-  return persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy })
+  const updated = persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy })
+  if (
+    updated &&
+    schedulerRuntime?.enqueueCodexVmTelemetry &&
+    (limitedUntil || quotaExceeded || updated.temp_unschedulable_until || updated.codex?.extra?.codex_limited_until)
+  ) {
+    schedulerRuntime.enqueueCodexVmTelemetry(updated, { now })
+  }
+  return updated
 }
 
 function execFor(projectRoot, vm) {
@@ -403,7 +466,7 @@ function buildCodexFailureReport(result) {
   }
 }
 
-function respondCodexSchedulerError({ res, json, stats, logBag, err, continuesResponse = false }) {
+function respondCodexSchedulerError({ res, json, stats, logBag, err }) {
   stats.errors++
   if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
     logBag.error_code = 'scheduler_unavailable'
@@ -420,20 +483,6 @@ function respondCodexSchedulerError({ res, json, stats, logBag, err, continuesRe
     })
   }
   const formatted = formatSchedulerError(err)
-  if (
-    continuesResponse &&
-    formatted.explain?.affinity?.notes?.some((note) => note.why === 'session_node_unavailable')
-  ) {
-    logBag.error_code = 'response_not_portable'
-    logBag.final_state = 'failed'
-    return json(res, 409, {
-      error: {
-        type: 'invalid_request_error',
-        code: 'response_not_portable',
-        message: '原 GPT 槽不可用，请携带完整上下文重新发起',
-      },
-    })
-  }
   logBag.error_code = formatted.code
   logBag.error_message = formatted.body?.error?.message || null
   if (formatted.explain) logBag.scheduler_explain = formatted.explain
@@ -583,136 +632,6 @@ export async function runCodexKernelHop({ hop, args = {}, onEvent, onReasoningFa
   return result
 }
 
-const NON_TEXT_MEDIA_TYPES = new Set([
-  'image',
-  'image_url',
-  'input_image',
-  'input_audio',
-  'audio',
-  'input_file',
-  'file',
-  'computer_screenshot',
-])
-const NON_TEXT_KEYS = new Set(['image_url', 'b64_json', 'file_data', 'encrypted_content', 'audio'])
-const INLINE_DATA_URI_BASE64_RE = /data:[^;,\s]{1,128};base64,[A-Za-z0-9+/=\r\n]+/gi
-const TEXT_ESTIMATE_FIELDS = ['instructions', 'system', 'prompt', 'input', 'messages', 'tools']
-
-export function codexStickyCanaryBucket(sessionKey) {
-  return (
-    crypto
-      .createHash('sha256')
-      .update(`codex-sticky-wait:${String(sessionKey || '')}`)
-      .digest()
-      .readUInt32BE(0) % 100
-  )
-}
-
-function textBytesOfString(value) {
-  if (!value) return 0
-  if (/^\s*data:[^,]{0,128};base64,/i.test(value)) return 0
-  if (value.length >= 1024 && value.includes(';base64,')) {
-    const stripped = value.replace(INLINE_DATA_URI_BASE64_RE, '')
-    return stripped ? Buffer.byteLength(stripped, 'utf8') : 0
-  }
-  return Buffer.byteLength(value, 'utf8')
-}
-
-export function estimateCodexNonImageTextBytes(body, stopAtBytes = Number.POSITIVE_INFINITY) {
-  if (!body || typeof body !== 'object') return 0
-  const cap = Number.isFinite(stopAtBytes) && stopAtBytes > 0 ? stopAtBytes : Number.POSITIVE_INFINITY
-  let total = 0
-  const walk = (node, depth) => {
-    if (total >= cap || depth > 12 || node == null) return
-    if (typeof node === 'string') {
-      total += textBytesOfString(node)
-      return
-    }
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        walk(item, depth + 1)
-        if (total >= cap) return
-      }
-      return
-    }
-    if (typeof node !== 'object') return
-    const type = typeof node.type === 'string' ? node.type.trim().toLowerCase() : ''
-    if (NON_TEXT_MEDIA_TYPES.has(type)) return
-    if (node.source && typeof node.source === 'object' && node.source.type === 'base64') return
-    for (const [k, v] of Object.entries(node)) {
-      if (NON_TEXT_KEYS.has(k)) continue
-      walk(v, depth + 1)
-      if (total >= cap) return
-    }
-  }
-  for (const field of TEXT_ESTIMATE_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(body, field)) {
-      walk(body[field], 0)
-      if (total >= cap) break
-    }
-  }
-  return total
-}
-
-export function formatCodexAttemptSelectionReason(decision = {}) {
-  const outcome = decision?.outcome || 'unknown'
-  if (outcome === 'sticky_hit') return 'sticky'
-  if (outcome === 'sticky_hit_after_wait') return 'sticky:after_wait'
-  return `${outcome}|key=${decision?.key_source || 'none'}|blk=${decision?.blocker || 'none'}`
-}
-
-export function codexStickyWaitPolicy({ config, sticky, identity, body, rawBodyBytes, noQueue, stateBound }) {
-  if (noQueue || stateBound || identity?.isEphemeralProbe || !identity?.sessionId) return { waitMs: 0 }
-  if (sticky?.enabled === false || (sticky?.mode || 'conversation') !== 'conversation') return { waitMs: 0 }
-  if (!['explicit', 'subagent', 'derived_first_turn', 'derived_multi_turn'].includes(identity.sessionSource)) {
-    return { waitMs: 0 }
-  }
-  if (!config.enabled || !config.timeout_ms || !config.sample_pct) return { waitMs: 0 }
-  if (Number.isFinite(rawBodyBytes) && rawBodyBytes < config.min_text_bytes) return { waitMs: 0 }
-  const textBytes = estimateCodexNonImageTextBytes(body, config.min_text_bytes)
-  if (textBytes < config.min_text_bytes) return { waitMs: 0, textBytes }
-  const canaryBucket = codexStickyCanaryBucket(identity.sessionId)
-  return { waitMs: canaryBucket < config.sample_pct ? config.timeout_ms : 0, canaryBucket, textBytes }
-}
-
-function codexScheduleDecision(acquired, identity, stickyWait, rawBodyBytes, pinned, failover = false) {
-  const affinity = acquired.explain?.affinity
-  const why = affinity?.why
-  const home = affinity?.notes?.find((note) => note.why === 'session_spill_busy')?.node
-  const selected = acquired.selected_node?.node_id || null
-  const stickyHit = why === 'session_hit' || why === 'session_hit_after_wait'
-  const waited = affinity?.codex_sticky_wait_ms
-  const contention = affinity?.codex_sticky_contention === true
-  let outcome = 'placed_new'
-  if (why === 'session_hit_after_wait') outcome = 'sticky_hit_after_wait'
-  else if (stickyHit) outcome = 'sticky_hit'
-  else if (failover) outcome = 'failover'
-  else if (home) {
-    if (waited != null) outcome = 'borrowed_after_wait'
-    else if (contention) outcome = stickyWait.waitMs ? 'borrowed_queue_full' : 'borrowed_canary_control'
-    else outcome = 'borrowed'
-  } else if (pinned) outcome = 'pinned'
-  let keySource = 'none'
-  if (['explicit', 'subagent'].includes(identity?.sessionSource)) keySource = 'session'
-  else if (identity?.sessionSource?.startsWith('derived_')) keySource = 'fingerprint'
-  return {
-    outcome,
-    key_source: keySource,
-    key_fp:
-      keySource === 'none'
-        ? null
-        : crypto.createHash('sha256').update(`p:openai:${identity.sessionId}`).digest('hex').slice(0, 8),
-    home_vm_id: home?.replace(/^codex_vm:/, '') || (stickyHit ? selected : null),
-    selected_vm_id: selected,
-    blocker: contention ? 'concurrency_limit' : null,
-    text_bytes: stickyWait.textBytes ?? null,
-    canary_bucket: contention ? (stickyWait.canaryBucket ?? null) : null,
-    body_bytes: rawBodyBytes ?? null,
-    sticky_wait_ms: waited ?? 0,
-    pool_wait_ms: acquired.session_gate_wait_ms ?? 0,
-    scheduling_ms: Math.round((acquired.explain?.decide_us || 0) / 1000),
-  }
-}
-
 export async function handleCodexProtocol({
   req,
   res,
@@ -726,11 +645,10 @@ export async function handleCodexProtocol({
   routing = {},
   projectRoot,
   ops = {},
+  stickyRouter = null,
   body = null,
   captureOutbound = false,
   requestStartedAt = Date.now(),
-  requestId = null,
-  attemptsRepo = null,
   preDispatchDecision = null,
   settings = null,
   refusalGuards = null,
@@ -975,6 +893,9 @@ export async function handleCodexProtocol({
     pfMode === 'go' &&
     (protocol === 'anthropic.messages' || protocol === 'google.gemini' || (protocol === 'openai.completions' && stream))
   const inboundSession = sessionFrom(req, converted.body)
+  const stateBound = Boolean(
+    inboundSession.previous_response_id || headerString(req.headers, 'x-codex-turn-state') || preCheck.pin,
+  )
   const sessionMode = outboundSessionMode(routing)
   const callerSession = extractCallerSession({
     inbound: converted.body,
@@ -983,6 +904,20 @@ export async function handleCodexProtocol({
   })
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
+  const stickyBody = body || converted.body || inbound || {}
+  const stickyKeys =
+    typeof stickyRouter?.collectPoolKeys === 'function'
+      ? stickyRouter.collectPoolKeys(req, stickyBody, { platform: 'openai' }) || []
+      : []
+  if (stickyKeys.length > 0 && typeof stickyRouter?.prewarmKeys === 'function') {
+    await stickyRouter.prewarmKeys(stickyKeys)
+  }
+  const stickyKey =
+    (typeof stickyRouter?.extractPoolKey === 'function'
+      ? stickyRouter.extractPoolKey(req, stickyBody, { platform: 'openai' })
+      : null) ||
+    stickyKeys[0] ||
+    null
   const hop = ops.streamCodexKernel || streamCodexKernel
   const writeCfg = ops.writeCodexKernelConfig || writeCodexKernelConfig
   const ensure = ops.ensureCodexKernel || ensureCodexKernel
@@ -1013,9 +948,6 @@ export async function handleCodexProtocol({
     !isManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
       ? preCheck.scope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
       : undefined
-  const continuesResponse = Boolean(
-    inboundSession.previous_response_id || headerString(req.headers, 'x-codex-turn-state'),
-  )
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
     originPoolId: resolvedOriginPoolId,
@@ -1033,80 +965,10 @@ export async function handleCodexProtocol({
     sessionId: effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
     sessionIdSource: effectiveIdentity?.sessionSource || null,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
-    isEphemeralProbe: !continuesResponse && Boolean(effectiveIdentity?.isEphemeralProbe),
-    codexRequireSessionHome: continuesResponse,
+    isEphemeralProbe: Boolean(effectiveIdentity?.isEphemeralProbe),
     noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),
     isAdminDiagnostic: isAdminDiagnostic !== undefined ? Boolean(isAdminDiagnostic) : Boolean(preCheck.pin),
     pinNodeKey: preCheck.pin ? formatNodeKey('codex_vm', preCheck.pin) : null,
-  }
-  const outboundIdentity = JSON.stringify([
-    'codex',
-    resolvedOriginPoolId,
-    req.apiKeyRecord?.id ?? req.apiKeyKind ?? '',
-    baseAcquireParams.sessionId,
-  ])
-
-  const stateBound = continuesResponse || Boolean(preCheck.pin)
-  const stickyWait = codexStickyWaitPolicy({
-    config: codex.sticky_wait,
-    sticky: routing.sticky,
-    identity: effectiveIdentity,
-    body: inbound || body || ctx.body,
-    rawBodyBytes: req._kinBodyBytes,
-    noQueue: baseAcquireParams.noQueue,
-    stateBound,
-  })
-  let decision
-  let repoAttemptNo = 0
-  let activeAttempt
-  const effectiveRequestId = requestId || res?._kinRequestId
-  const setDecision = (selection, failover = false) => {
-    decision = codexScheduleDecision(
-      selection,
-      effectiveIdentity,
-      stickyWait,
-      req._kinBodyBytes,
-      preCheck.pin,
-      failover,
-    )
-    logBag.hop_meta = { ...logBag.hop_meta, codex_schedule: decision }
-  }
-  const startAttempt = (vm) => {
-    if (!attemptsRepo || !effectiveRequestId) return
-    const attemptNo = ++repoAttemptNo
-    activeAttempt = { attemptNo, started: Date.now() }
-    try {
-      attemptsRepo.begin?.({
-        requestId: effectiveRequestId,
-        attemptNo,
-        vmId: vm.id,
-        accountId: vm.id,
-        model: converted.body?.model || null,
-        selectionReason: formatCodexAttemptSelectionReason(decision),
-        waitMs: decision.sticky_wait_ms + decision.pool_wait_ms,
-        queueWaitMs: decision.sticky_wait_ms,
-        schedulingMs: decision.scheduling_ms,
-      })
-    } catch {}
-  }
-  const finishAttempt = (result, usage, outcome) => {
-    if (!activeAttempt) return
-    const { attemptNo, started } = activeAttempt
-    activeAttempt = null
-    const succeeded = !outcome && result?.ok
-    try {
-      attemptsRepo.complete?.(effectiveRequestId, attemptNo, {
-        latencyMs: Math.max(0, Date.now() - started),
-        upstreamStatus: result?.status ?? null,
-        terminalState: outcome || result?.terminalState || (succeeded ? 'verified' : 'failed'),
-        action: succeeded ? 'ok' : 'stop',
-        downstreamCommitted: Boolean(activeCommitted || res.headersSent),
-        errorCode: result?.body?.error?.code || null,
-        usage: { ...usage, codex_schedule: decision },
-        ttftMs: result?.ttftMs ?? null,
-        hopRequestId: result?.hopRequestId ?? null,
-      })
-    } catch {}
   }
 
   const excludedNodeKeys = new Set()
@@ -1121,17 +983,26 @@ export async function handleCodexProtocol({
 
   let activeLeaseId = null
   let activeVmId = null
+  let activeStoodIn = false
   let activeCommitted = false
   let commitPromise = null
+  let releaseLocalInFlight = null
   let last = null
+  let gatewayOutcomeUnknown = false
   let hops = 0
   let attempts = 0
   let switches = 0
   let counted = false
   let compatibleTools = null
-  let gatewayOutcomeUnknown = false
+
+  const releaseLocalInFlightNow = () => {
+    const fn = releaseLocalInFlight
+    releaseLocalInFlight = null
+    fn?.()
+  }
 
   const releaseActiveLeaseNow = async (payload) => {
+    releaseLocalInFlightNow()
     const lid = activeLeaseId
     activeLeaseId = null
     if (!lid) return
@@ -1152,13 +1023,8 @@ export async function handleCodexProtocol({
     let acquired
     try {
       acquired = await rt.acquireNode(
-        {
-          ...baseAcquireParams,
-          attemptNo: 1,
-          excludeNodes: [...excludedNodeKeys],
-          codexStickyWaitMs: stickyWait.canaryBucket == null ? undefined : stickyWait.waitMs,
-        },
-        { signal: gone.signal, sessionBusyWaitMs: stickyWait.waitMs || undefined },
+        { ...baseAcquireParams, attemptNo: 1, excludeNodes: [...excludedNodeKeys] },
+        { signal: gone.signal },
       )
     } catch (err) {
       if (isAbortErr(err, gone.signal)) {
@@ -1166,18 +1032,19 @@ export async function handleCodexProtocol({
         return
       }
       res._kinGatewayRetry = stateBound ? 'never' : poolAdmissionRetry(formatSchedulerError(err).code)
-      return respondCodexSchedulerError({ res, json, stats, logBag, err, continuesResponse })
+      return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
 
-    setDecision(acquired)
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
+    activeStoodIn = acquired.stood_in === true
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
     const switchCodexNode = async (failureReport) => {
+      releaseLocalInFlightNow()
       excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
       switches += 1
-      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || stateBound) {
+      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
         await releaseActiveLeaseNow({
           outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
           http_status: failureReport.http_status || undefined,
@@ -1203,9 +1070,9 @@ export async function handleCodexProtocol({
           },
           { signal: gone.signal },
         )
-        setDecision(switched, true)
         activeLeaseId = switched.lease_id
         activeVmId = String(switched.selected_node?.node_id || '')
+        activeStoodIn = switched.stood_in === true
         activeCommitted = false
         commitPromise = null
         if (switched.resolved_pool_id) logBag.resolved_pool_id = switched.resolved_pool_id
@@ -1224,6 +1091,7 @@ export async function handleCodexProtocol({
     }
 
     for (;;) {
+      releaseLocalInFlightNow()
       const vm = getVm(projectRoot, activeVmId)
       if (!vm || !isCodexVm(vm)) {
         const sw = await switchCodexNode({
@@ -1250,14 +1118,14 @@ export async function handleCodexProtocol({
         stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
       }
 
-      startAttempt(vm)
+      releaseLocalInFlight = beginCodexHopObservability(vm.id, { trackKernelInFlight: true })
       const localExit = isLocalEgressProxy(vm.proxy)
       const written = writeCfg(projectRoot, vm, {
         proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
         proxyRequired: true,
         routing,
       })
-      const ready = await ensure(execFor(projectRoot, vm))
+      const ready = await ensure(execFor(projectRoot, vm), { requestLease: releaseLocalInFlight.kernelLease })
       if (!ready?.ok) {
         last = {
           ok: false,
@@ -1271,7 +1139,6 @@ export async function handleCodexProtocol({
             },
           },
         }
-        finishAttempt(last)
         if (!res.headersSent) {
           const sw = await switchCodexNode({
             http_status: 503,
@@ -1296,30 +1163,62 @@ export async function handleCodexProtocol({
       hops += 1
       logBag.vm_id = vm.id
       logBag.attempt_count += 1
-      const upstreamAccountId = searchCredentials(projectRoot, vm).accountId
-      logBag.usage_account_id = openaiUsageAccountId(upstreamAccountId)
+      const cachedAccountId =
+        getActiveCodexRuntimeStore()?.get?.(vm.id)?.chatgpt_account_id || vm.codex?.chatgpt_account_id || ''
+      logBag.usage_account_id = openaiUsageAccountId(cachedAccountId || searchCredentials(projectRoot, vm).accountId)
       const chunks = []
       const nameSseEvent = createResponsesSseEventNamer()
       let responseServiceTier = null
       let streamedUsage = null
       let streamedImageUsage = null
       let conversionError = null
-      // Each slot and account have a stable cache key for this scoped conversation.
+      const attemptStartedAt = Date.now()
+      const stickyBound =
+        stickyKey && typeof stickyRouter?.resolve === 'function' ? stickyRouter.resolve(stickyKey) : null
+      const borrowedSlot = activeStoodIn && Boolean(stickyBound?.vmId && stickyBound.vmId !== vm.id)
+      const sessionOptions = {
+        boundSessionId: borrowedSlot ? '' : stickyBound?.sessionId || '',
+        boundVmId: borrowedSlot ? '' : stickyBound?.vmId || '',
+        vmId: vm.id,
+        accountId: vm.id,
+        firstUserIdentity,
+        clientIp: clientIp(req),
+        userAgent: req.headers?.['user-agent'] || '',
+        epoch:
+          borrowedSlot && stickyBound?.sessionId
+            ? JSON.stringify([
+                'codex-borrow',
+                stickyKey,
+                stickyBound.vmId,
+                stickyBound.sessionId,
+                stickyBound.generation || 0,
+                vm.id,
+              ])
+            : `${attemptStartedAt}:${vm.id}:${hops}`,
+      }
       const outboundSessionId =
         sessionMode === 'passthrough'
           ? inboundSession.session_id ||
-            resolveOutboundSessionId(callerSession, {
-              mode: 'passthrough',
-              officialClient: true,
-              accountId: vm.id,
-              firstUserIdentity,
-              clientIp: clientIp(req),
-              userAgent: req.headers?.['user-agent'] || '',
-            })
-          : rebuildOutboundSession({
-              identity: outboundIdentity,
-              epoch: JSON.stringify([vm.id, upstreamAccountId]),
-            })
+            resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: 'passthrough', officialClient: true })
+          : resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: sessionMode })
+      // Outbound session_id ledger only (Rust kin-scheduler owns inbound routing & SessionGate).
+      // Stand-in hops never overwrite the pinned home's outbound session.
+      if (outboundSessionId && stickyKeys.length > 0 && !activeStoodIn && typeof stickyRouter?.bind === 'function') {
+        const replaceSession = Boolean(stickyBound?.vmId && stickyBound.vmId !== vm.id)
+        for (const key of stickyKeys) {
+          const prev = stickyRouter.resolve?.(key) || null
+          stickyRouter.bind(
+            key,
+            { accountId: vm.id, vmId: vm.id, sessionId: outboundSessionId },
+            {
+              countHit: false,
+              ...(prev ? { ifGeneration: prev.generation || 0 } : {}),
+              replaceSession,
+              allowMove: true,
+            },
+          )
+        }
+      }
       const session = {
         session_id: outboundSessionId,
         previous_response_id: inboundSession.previous_response_id,
@@ -1337,8 +1236,8 @@ export async function handleCodexProtocol({
       let hopEmitted = false
       let clientFirstWriteMs = null
       const hopExec = ready?.health
-        ? { ...execFor(projectRoot, vm), workerStatus: ready.health }
-        : execFor(projectRoot, vm)
+        ? { ...execFor(projectRoot, vm), workerStatus: ready.health, _codexInFlightTracked: true }
+        : { ...execFor(projectRoot, vm), _codexInFlightTracked: true }
       const wsReplay =
         req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
       const recordTimingAttempt = (attemptResult) => {
@@ -1515,7 +1414,10 @@ export async function handleCodexProtocol({
         result.terminalState = 'incomplete'
         result.body = { error: conversionError }
       }
-      ingestCodexHop(projectRoot, vm.id, result, Date.now(), normalizeCodexRouting(routing.codex).quota)
+      if (result?.transportError === true || Number(result?.status) === 0) {
+        invalidateCodexKernelHealthCache(vm.id)
+      }
+      ingestCodexHop(projectRoot, vm.id, result, Date.now(), normalizeCodexRouting(routing.codex).quota, rt)
       if (result?.hopRequestId) {
         logBag.hop_meta = { ...logBag.hop_meta, hop_request_id: result.hopRequestId }
       }
@@ -1529,7 +1431,6 @@ export async function handleCodexProtocol({
       const preferredUsage = preferUsage(hopUsage, streamedUsage)
       const usage = mergeUsage(preferredUsage === hopUsage ? streamedUsage : hopUsage, preferredUsage)
       const delivered = !policyRefusal && !conversionError && result?.ok
-      finishAttempt(result, usage, delivered ? null : result?.terminalState || 'failed')
 
       if (delivered) {
         const serviceTier = normalizeServiceTier(outboundBody.service_tier)
@@ -1685,7 +1586,7 @@ export async function handleCodexProtocol({
       break
     }
   } finally {
-    finishAttempt(last, null, gone.signal.aborted ? 'cancelled' : 'failed')
+    releaseLocalInFlightNow()
     if (activeLeaseId) {
       await releaseActiveLeaseNow({
         outcome: gone.signal.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
@@ -1740,7 +1641,15 @@ function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl,
         expires_at: tok.expires_at || latest.expires_at || now.first.expires_at,
       })
       return tok.access_token
-    }).finally(() => searchRefreshes.delete(vm.id))
+    })
+      .catch((err) => {
+        if (err?.code === 'oauth_refresh_lock_busy') {
+          const again = searchCredentials(projectRoot, vm)
+          return again.access && again.access !== usedAccess ? again.access : ''
+        }
+        throw err
+      })
+      .finally(() => searchRefreshes.delete(vm.id))
     searchRefreshes.set(vm.id, pending)
   }
   return pending
@@ -2007,23 +1916,35 @@ export async function handleCodexSearch({
       logBag.vm_id = vm.id
       logBag.account_id = vm.id
       logBag.attempt_count = attempts
-      last = await post({
-        projectRoot,
-        vm,
-        body: outbound,
-        turnMetadata,
-        fetchImpl: ops.fetchImpl,
-        refresh: ops.refresh,
-      })
+      const releaseSearchObs = beginCodexHopObservability(vm.id)
+      try {
+        last = await post({
+          projectRoot,
+          vm,
+          body: outbound,
+          turnMetadata,
+          fetchImpl: ops.fetchImpl,
+          refresh: ops.refresh,
+        })
+      } finally {
+        releaseSearchObs()
+      }
       logBag.usage_account_id = openaiUsageAccountId(last.accountId)
       logBag.upstream_status = last.status || null
       const parsedBody = parseJson(last.text)
-      ingestCodexHop(projectRoot, vm.id, {
-        ok: last.status >= 200 && last.status < 300,
-        status: last.status,
-        headers: last.headers || {},
-        body: parsedBody,
-      })
+      ingestCodexHop(
+        projectRoot,
+        vm.id,
+        {
+          ok: last.status >= 200 && last.status < 300,
+          status: last.status,
+          headers: last.headers || {},
+          body: parsedBody,
+        },
+        Date.now(),
+        normalizeCodexRouting(routing.codex).quota,
+        rt,
+      )
       parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
 
       if (!isSearchFailover(last)) {
@@ -2128,7 +2049,15 @@ const CODEX_IMAGES_URLS = Object.freeze({
 })
 
 function isFreePlanSlot(projectRoot, vm) {
-  const plan = vm?.codex?.plan_type || readCodexAccounts(projectRoot, vm.id)[0]?.chatgpt_plan_type || ''
+  const rt = vm?.id ? getActiveCodexRuntimeStore()?.get?.(vm.id) : null
+  const plan =
+    rt?.plan_type ||
+    rt?.chatgpt_plan_type ||
+    vm?.codex?.plan_type ||
+    vm?.plan_type ||
+    vm?.chatgpt_plan_type ||
+    readCodexAccounts(projectRoot, vm.id)[0]?.chatgpt_plan_type ||
+    ''
   return String(plan).trim().toLowerCase() === 'free'
 }
 
@@ -2340,26 +2269,38 @@ export async function handleCodexImages({
       logBag.vm_id = vm.id
       logBag.account_id = vm.id
       logBag.attempt_count = attempts
-      last = await post({
-        url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
-        timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
-        projectRoot,
-        vm,
-        body: outboundBody,
-        turnMetadata,
-        extraHeaders,
-        fetchImpl: ops.fetchImpl,
-        refresh: ops.refresh,
-      })
+      const releaseImagesObs = beginCodexHopObservability(vm.id)
+      try {
+        last = await post({
+          url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
+          timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
+          projectRoot,
+          vm,
+          body: outboundBody,
+          turnMetadata,
+          extraHeaders,
+          fetchImpl: ops.fetchImpl,
+          refresh: ops.refresh,
+        })
+      } finally {
+        releaseImagesObs()
+      }
       logBag.usage_account_id = openaiUsageAccountId(last.accountId)
       logBag.upstream_status = last.status || null
       const parsedBody = parseJson(last.text)
-      ingestCodexHop(projectRoot, vm.id, {
-        ok: last.status >= 200 && last.status < 300,
-        status: last.status,
-        headers: last.headers || {},
-        body: parsedBody,
-      })
+      ingestCodexHop(
+        projectRoot,
+        vm.id,
+        {
+          ok: last.status >= 200 && last.status < 300,
+          status: last.status,
+          headers: last.headers || {},
+          body: parsedBody,
+        },
+        Date.now(),
+        normalizeCodexRouting(routing.codex).quota,
+        rt,
+      )
       parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
 
       if (!isSearchFailover(last)) {

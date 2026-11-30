@@ -110,8 +110,6 @@ fn make_req(req_id: &str, pool_id: &str, family: ModelFamily, sid: &str) -> Acqu
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
-        codex_sticky_wait_ms: None,
-        codex_require_session_home: false,
     }
 }
 

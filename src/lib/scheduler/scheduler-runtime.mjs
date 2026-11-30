@@ -43,11 +43,17 @@ import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { SchedulerSnapshotCache } from '../cache/scheduler-cache.mjs'
 import { getDb, getPgPool, isDbOpen, withTransaction } from '../db/database.mjs'
 import { listAllSnapshotsAsync, listAllVmsAsync } from '../db/repos/account-runtime-repo.mjs'
+import { CodexRuntimeRepo, listAllCodexRuntimeAsync } from '../db/repos/codex-runtime-repo.mjs'
 import {
   SchedulerPoolsRepo,
   defaultSystemPromptModeForProvider,
+  deleteStickyBindingsPgAsync,
+  listActiveNodePenaltiesPgAsync,
+  listLiveStickyBindingsPgAsync,
+  listSchedulerPoolsPgAsync,
   normalizeProviderScope,
 } from '../db/repos/scheduler-pools-repo.mjs'
+import { getActiveCodexRuntimeStore, mergeCodexRuntimeIntoVm } from '../pool/codex-runtime-store.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { indexAccountModelCatalog, resolveUpstreamModel, stripAntigravityPrefix } from '../gemini/model-catalog.mjs'
 import { evaluateGeminiQuota, quotaRetryAfter } from '../gemini/quota-admission.mjs'
@@ -1064,6 +1070,7 @@ export class SchedulerRuntime {
   #apiKeyStore
   #apiEndpointStore
   #accountQuota
+  #codexRuntimeStore
   #poolScheduler
   #geminiScheduler
   #geminiSlotPrefs
@@ -1088,12 +1095,16 @@ export class SchedulerRuntime {
   #nodesByKey = new Map()
   #inventoryByKey = new Map()
   #hasClaudeNodes = false
+  #hasCodexNodes = false
   #lastRuntimeRepo = null
   #telemetryTimer = null
   #syncInFlight = null
   #syncPending = false
   #penaltyRepo = null
   #penaltyRepoDb = null
+  #activePenaltiesCache = null
+  #activePenaltiesInflight = null
+  #activePenaltiesObserved = false
   #started = false
   #apiEndpointsCache = null
   #geminiOwnerMapCache = null
@@ -1133,6 +1144,7 @@ export class SchedulerRuntime {
     this.#apiKeyStore = options.apiKeyStore || null
     this.#apiEndpointStore = options.apiEndpointStore || null
     this.#accountQuota = options.accountQuota || null
+    this.#codexRuntimeStore = options.codexRuntimeStore || null
     this.#poolScheduler = options.poolScheduler || null
     this.#geminiScheduler = options.geminiScheduler || null
     this.#geminiSlotPrefs = options.geminiSlotPrefs || null
@@ -1212,6 +1224,10 @@ export class SchedulerRuntime {
     }
     if (!set || set.has('gemini_envs') || set.has('gemini_environment_owners')) {
       this.#geminiEnvsCache = null
+    }
+    if (!set || set.has('scheduler_node_penalties')) {
+      this.#activePenaltiesCache = null
+      this.#activePenaltiesInflight = null
     }
     if (broadcast) {
       try {
@@ -1308,7 +1324,30 @@ export class SchedulerRuntime {
     return out
   }
 
-  #buildSnapshotFromParts(byAccountId, byVmId, { authoritative = false, vmsHint = null } = {}) {
+  #resolveCodexRuntimeStore() {
+    return this.#codexRuntimeStore || getActiveCodexRuntimeStore() || null
+  }
+
+  #resolveCodexRuntime(vmId, snapshot = null) {
+    if (!vmId) return null
+    const id = String(vmId)
+    const store = this.#resolveCodexRuntimeStore()
+    const fromStore = store?.get?.(id) || null
+    const fromSnap = snapshot?.byCodexRuntimeByVmId?.get?.(id) || null
+    if (fromStore && fromSnap) {
+      if (fromSnap.updated_at && fromStore.updated_at && fromSnap.updated_at > fromStore.updated_at) {
+        return fromSnap
+      }
+      return fromStore
+    }
+    return fromStore || fromSnap || null
+  }
+
+  #buildSnapshotFromParts(
+    byAccountId,
+    byVmId,
+    { authoritative = false, vmsHint = null, byCodexRuntimeByVmId = null } = {},
+  ) {
     const projectRoot = this.#cfg?.paths?.project || ''
     const accountIdByVmId = new Map()
     const claudeVms = this.#candidateClaudeVms(vmsHint)
@@ -1347,10 +1386,20 @@ export class SchedulerRuntime {
       }
     }
 
+    const codexRuntimes = byCodexRuntimeByVmId instanceof Map ? byCodexRuntimeByVmId : new Map()
+    if (codexRuntimes.size === 0) {
+      const store = this.#resolveCodexRuntimeStore()
+      const storeMap = store?.allMap?.()
+      if (storeMap instanceof Map) {
+        for (const [k, v] of storeMap) codexRuntimes.set(k, v)
+      }
+    }
+
     return {
       byAccountId,
       byVmId,
       accountIdByVmId,
+      byCodexRuntimeByVmId: codexRuntimes,
       authoritative,
     }
   }
@@ -1360,6 +1409,7 @@ export class SchedulerRuntime {
     const projectRoot = this.#cfg?.paths?.project || ''
     const byVmId = new Map()
     let byAccountId = new Map()
+    let byCodexRuntimeByVmId = new Map()
     let authoritative = false
 
     if (typeof runtimeRepo?.listAllSnapshots === 'function') {
@@ -1408,7 +1458,19 @@ export class SchedulerRuntime {
       } catch {}
     }
 
-    return this.#buildSnapshotFromParts(byAccountId, byVmId, { authoritative, vmsHint })
+    const store = this.#resolveCodexRuntimeStore()
+    if (store?.allMap) {
+      byCodexRuntimeByVmId = store.allMap()
+    } else {
+      const db = this.#resolveDb()
+      if (db && db.engine !== 'postgres') {
+        try {
+          byCodexRuntimeByVmId = new CodexRuntimeRepo(db).listMap()
+        } catch {}
+      }
+    }
+
+    return this.#buildSnapshotFromParts(byAccountId, byVmId, { authoritative, vmsHint, byCodexRuntimeByVmId })
   }
 
   async #loadSchedulingSnapshotAsync({ vmsHint = null } = {}) {
@@ -1417,8 +1479,23 @@ export class SchedulerRuntime {
     const runtimeRepo = this.#resolveRuntimeRepo()
 
     if (pgPool && typeof pgPool.query === 'function' && (!runtimeRepo || runtimeRepo.db)) {
-      const [byAccountId, byVmId] = await Promise.all([listAllSnapshotsAsync(pgPool), listAllVmsAsync(pgPool)])
-      return this.#buildSnapshotFromParts(byAccountId, byVmId, { authoritative: true, vmsHint })
+      const store = this.#resolveCodexRuntimeStore()
+      const loadCodex = Boolean(
+        this.#hasCodexNodes || store || (Array.isArray(vmsHint) && vmsHint.some((v) => isCodexVm(v))),
+      )
+      const [byAccountId, byVmId, byCodexRuntimeByVmId] = await Promise.all([
+        listAllSnapshotsAsync(pgPool),
+        listAllVmsAsync(pgPool),
+        loadCodex ? listAllCodexRuntimeAsync(pgPool).catch(() => new Map()) : Promise.resolve(new Map()),
+      ])
+      if (loadCodex && byCodexRuntimeByVmId.size > 0) {
+        store?.adoptSnapshot?.(byCodexRuntimeByVmId)
+      }
+      return this.#buildSnapshotFromParts(byAccountId, byVmId, {
+        authoritative: true,
+        vmsHint,
+        byCodexRuntimeByVmId,
+      })
     }
     return this.#loadSchedulingSnapshotSync({ vmsHint })
   }
@@ -1430,13 +1507,17 @@ export class SchedulerRuntime {
 
   #getOrWarmSnapshotForRequest(params = {}) {
     if (params.apiKeyScope || params.api_key_scope) return null
-    if (this.#nodesByKey.size === 0 || !this.#hasClaudeNodes) return null
     const model = String(params.model || '').trim()
     if (!model) return null
     const pinNodeKey = params.pinNodeKey ?? params.pin_node_key ?? null
     if (pinNodeKey) return null
     const nodeTypes = params.nodeTypes || params.node_types || null
-    if (Array.isArray(nodeTypes) && nodeTypes.length > 0 && !nodeTypes.includes('claude_vm')) {
+    const wantClaude = !Array.isArray(nodeTypes) || nodeTypes.length === 0 || nodeTypes.includes('claude_vm')
+    const wantCodex = !Array.isArray(nodeTypes) || nodeTypes.length === 0 || nodeTypes.includes('codex_vm')
+    if (
+      this.#nodesByKey.size === 0 ||
+      ((!wantClaude || !this.#hasClaudeNodes) && (!wantCodex || !this.#hasCodexNodes))
+    ) {
       return null
     }
 
@@ -1749,15 +1830,20 @@ export class SchedulerRuntime {
    * - All `claude_vm`, `codex_vm`, `gemini_env`, and `api_endpoint` nodes
    * - Trusted JEV downgrade pool IDs
    */
-  buildConfigSnapshot({ configVersion = null } = {}) {
+  buildConfigSnapshot({
+    configVersion = null,
+    dbPools: explicitDbPools = null,
+    snapshot: schedSnap = null,
+    riskAuditPolicy: explicitRiskAuditPolicy = undefined,
+  } = {}) {
     const version = configVersion != null ? Number(configVersion) : Math.max(1, this.#configVersion || 1)
     const routing = this.#getRoutingConfig() || {}
     const poolRouting = routing.pool || {}
     const concRouting = routing.concurrency || {}
     const db = this.#resolveDb()
 
-    let dbPools = []
-    if (db) {
+    let dbPools = Array.isArray(explicitDbPools) ? explicitDbPools : []
+    if (!Array.isArray(explicitDbPools) && db) {
       try {
         dbPools = new SchedulerPoolsRepo(db).list()
       } catch {
@@ -1790,9 +1876,11 @@ export class SchedulerRuntime {
     const apiMembers = []
 
     for (let i = 0; i < vms.length; i += 1) {
-      const vm = vms[i]
-      if (!vm?.id) continue
-      const codex = isCodexVm(vm)
+      const rawVm = vms[i]
+      if (!rawVm?.id) continue
+      const codex = isCodexVm(rawVm)
+      const codexRt = codex ? this.#resolveCodexRuntime(rawVm.id, schedSnap) : null
+      const vm = codexRt ? mergeCodexRuntimeIntoVm(rawVm, codexRt) : rawVm
       const node_type = codex ? 'codex_vm' : 'claude_vm'
       const node_id = String(vm.id)
       const node_key = formatNodeKey(node_type, node_id)
@@ -1858,13 +1946,9 @@ export class SchedulerRuntime {
         provider: codex ? 'openai' : 'anthropic',
         protocol: codex ? 'openai' : 'anthropic',
         owner_id: owner,
-        plan_tier:
-          vm?.claude?.account_tier ||
-          vm?.account_tier ||
-          vm?.codex?.plan_type ||
-          vm?.plan_type ||
-          vm?.chatgpt_plan_type ||
-          null,
+        plan_tier: codex
+          ? vm?.codex?.plan_type || vm?.plan_type || vm?.chatgpt_plan_type || vm?.account_tier || null
+          : vm?.claude?.account_tier || vm?.account_tier || null,
         weight_tier_mode: schedInfo.mode === 'auto' ? 'auto7d_reset' : 'manual',
         weight_tier: clampInt(schedInfo.level, 1, 10, 5),
         auto_weight_tier: schedInfo.mode === 'auto' ? clampInt(schedInfo.level, 1, 7, 1) : null,
@@ -2059,18 +2143,20 @@ export class SchedulerRuntime {
       }
     }
 
-    let riskAuditPolicy = null
-    try {
-      const settingsObj = typeof this.#settings === 'function' ? this.#settings() : this.#settings
-      if (settingsObj && typeof settingsObj.get === 'function') {
-        riskAuditPolicy = settingsObj.get('risk_audit_policy', null)
-      } else if (settingsObj && typeof settingsObj === 'object') {
-        riskAuditPolicy = settingsObj.risk_audit_policy ?? settingsObj.risk_audit ?? null
-      } else if (db) {
-        riskAuditPolicy = new SettingsRepo(db).get('risk_audit_policy', null)
+    let riskAuditPolicy = explicitRiskAuditPolicy === undefined ? null : explicitRiskAuditPolicy
+    if (explicitRiskAuditPolicy === undefined) {
+      try {
+        const settingsObj = typeof this.#settings === 'function' ? this.#settings() : this.#settings
+        if (settingsObj && typeof settingsObj.get === 'function') {
+          riskAuditPolicy = settingsObj.get('risk_audit_policy', null)
+        } else if (settingsObj && typeof settingsObj === 'object') {
+          riskAuditPolicy = settingsObj.risk_audit_policy ?? settingsObj.risk_audit ?? null
+        } else if (db) {
+          riskAuditPolicy = new SettingsRepo(db).get('risk_audit_policy', null)
+        }
+      } catch {
+        riskAuditPolicy = null
       }
-    } catch {
-      riskAuditPolicy = null
     }
     const configuredDowngradeIds = [
       routing?.jev?.downgrade_pool_id,
@@ -2153,6 +2239,7 @@ export class SchedulerRuntime {
     this.#nodesByKey = nodesByKey
     this.#inventoryByKey = inventoryByKey
     this.#hasClaudeNodes = claudeMembers.length > 0
+    this.#hasCodexNodes = codexMembers.length > 0
     this.#resolveSnapshotCache(db)?.invalidateSchedulingSnapshot?.({ broadcast: false })
     return snapshot
   }
@@ -2188,9 +2275,11 @@ export class SchedulerRuntime {
     const quotaPolicy = normalizeOpenAIQuotaPolicy(routing.codex?.quota || {})
     const gateCtx = this.#claudeNodeGateContext(schedSnap)
 
-    for (const vm of vms) {
-      if (!vm?.id) continue
-      const codex = isCodexVm(vm)
+    for (const rawVm of vms) {
+      if (!rawVm?.id) continue
+      const codex = isCodexVm(rawVm)
+      const codexRt = codex ? this.#resolveCodexRuntime(rawVm.id, schedSnap) : null
+      const vm = codexRt ? mergeCodexRuntimeIntoVm(rawVm, codexRt) : rawVm
       const node_type = codex ? 'codex_vm' : 'claude_vm'
       const node_key = formatNodeKey(node_type, vm.id)
       const acct = findAccountForVm(vm, acctLookup)
@@ -2429,15 +2518,76 @@ export class SchedulerRuntime {
     }
   }
 
-  #buildBootstrapPayload({ controllerEpoch, role }) {
+  async #loadRiskAuditPolicyPgAsync(pgPool) {
+    if (!pgPool || typeof pgPool.query !== 'function') return null
+    try {
+      const res = await pgPool.query('SELECT value FROM settings WHERE key = $1', ['risk_audit_policy'])
+      const raw = res?.rows?.[0]?.value
+      if (raw == null) return null
+      return typeof raw === 'string' ? JSON.parse(raw) : raw
+    } catch {
+      return null
+    }
+  }
+
+  async #buildBootstrapPayload({ controllerEpoch, role }) {
     this.#configVersion = Math.max(1, this.#configVersion + 1)
-    const config_snapshot = this.buildConfigSnapshot({ configVersion: this.#configVersion })
     const now = Date.now()
     const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
 
+    let dbPools = null
     let active_sticky_bindings = []
     let active_penalties = []
-    if (db) {
+    let schedSnap = null
+    let riskAuditPolicy = undefined
+
+    if (pgPool && typeof pgPool.query === 'function') {
+      try {
+        const [pools, stickies, penalties, snap, riskPolicy] = await Promise.all([
+          listSchedulerPoolsPgAsync(pgPool).catch(() => null),
+          listLiveStickyBindingsPgAsync(pgPool, now).catch(() => []),
+          listActiveNodePenaltiesPgAsync(pgPool, now).catch(() => []),
+          this.#ensureSchedulingSnapshotAsync().catch(() => null),
+          this.#loadRiskAuditPolicyPgAsync(pgPool),
+          this.#ensureApiEndpointsAsync(pgPool).catch(() => null),
+          this.#ensureGeminiOwnerMapAsync(pgPool).catch(() => null),
+        ])
+        dbPools = pools
+        schedSnap = snap
+        riskAuditPolicy = riskPolicy
+        active_sticky_bindings = stickies.map((row) => ({
+          scope_kind: row.scope_kind,
+          pool_id: row.pool_id,
+          model_family: row.model_family,
+          identity_id: row.identity_id,
+          node_key: formatNodeKey(row.node_type, row.node_id),
+          node_type: row.node_type,
+          node_id: row.node_id,
+          machine_id: row.machine_id ?? null,
+          stood_in: Boolean(row.stood_in),
+          bound_at_ms: Number(row.bound_at_ms) || now,
+          last_seen_ms: Number(row.last_seen_ms) || now,
+          expires_at_ms: Number(row.expires_at_ms) || now,
+          hits: Number(row.hits) || 0,
+          generation: Number(row.generation) || 1,
+        }))
+        active_penalties = penalties.map((row) => ({
+          node_key: formatNodeKey(row.node_type, row.node_id),
+          node_type: row.node_type,
+          node_id: row.node_id,
+          model_scope: row.model_scope || '*',
+          reason: row.reason || 'cooldown',
+          cooldown_until_ms: Number(row.cooldown_until_ms) || now,
+          ladder_step: Number(row.ladder_step) || 0,
+          permanent: Number(row.cooldown_until_ms) >= PERMANENT_PENALTY_THRESHOLD_MS,
+          updated_at_ms: Date.parse(row.updated_at || '') || now,
+        }))
+        this.#activePenaltiesCache = { rows: penalties, loadedAt: Date.now() }
+      } catch (err) {
+        this.#onError?.(err, { phase: 'bootstrap_load_pg' })
+      }
+    } else if (db) {
       try {
         const repo = new SchedulerPoolsRepo(db)
         active_sticky_bindings = repo.listLiveStickyBindings(now).map((row) => ({
@@ -2472,7 +2622,13 @@ export class SchedulerRuntime {
       }
     }
 
-    const initial_telemetry = this.buildTelemetryBatch({ now })
+    const config_snapshot = this.buildConfigSnapshot({
+      configVersion: this.#configVersion,
+      dbPools: dbPools ?? undefined,
+      snapshot: schedSnap,
+      riskAuditPolicy,
+    })
+    const initial_telemetry = this.buildTelemetryBatch({ now, snapshot: schedSnap })
     return {
       controller_epoch: controllerEpoch,
       role,
@@ -2486,10 +2642,19 @@ export class SchedulerRuntime {
 
   async #persistDrainBatch(batch) {
     if (this.isStandby) return
+    const touchedPenalties =
+      (Array.isArray(batch?.penalty_upserts) && batch.penalty_upserts.length > 0) ||
+      (Array.isArray(batch?.penalty_deletes) && batch.penalty_deletes.length > 0)
     const db = this.#resolveDb()
     const pgPool = this.#resolvePgPool(db)
     if (pgPool && typeof pgPool.query === 'function') {
       await persistDrainBatchToPg(pgPool, batch, PERMANENT_PENALTY_THRESHOLD_MS)
+      if (touchedPenalties) {
+        this.#activePenaltiesCache = null
+        if (this.#activePenaltiesObserved) {
+          void this.refreshActiveNodePenaltiesAsync().catch(() => {})
+        }
+      }
       return
     }
     if (!db) return
@@ -2617,16 +2782,27 @@ export class SchedulerRuntime {
         this.#configVersion += 1
         const db = this.#resolveDb()
         const pgPool = this.#resolvePgPool(db)
+        let dbPools = null
+        let schedSnap = null
+        let riskAuditPolicy = undefined
         if (pgPool && typeof pgPool.query === 'function') {
           if (forceAux) this.#geminiEnvsCache = null
-          await Promise.all([
+          ;[dbPools, schedSnap, riskAuditPolicy] = await Promise.all([
+            listSchedulerPoolsPgAsync(pgPool).catch(() => null),
+            this.#ensureSchedulingSnapshotAsync().catch(() => null),
+            this.#loadRiskAuditPolicyPgAsync(pgPool),
             this.#ensureApiEndpointsAsync(pgPool, { forceRefresh: forceAux }).catch(() => null),
             this.#ensureGeminiOwnerMapAsync(pgPool, { forceRefresh: forceAux }).catch(() => null),
           ])
         } else if (forceAux) {
           this.invalidateAuxiliaryCaches()
         }
-        const snapshot = this.buildConfigSnapshot({ configVersion: this.#configVersion })
+        const snapshot = this.buildConfigSnapshot({
+          configVersion: this.#configVersion,
+          dbPools: dbPools ?? undefined,
+          snapshot: schedSnap,
+          riskAuditPolicy,
+        })
         lastRes = await this.#client.syncConfig({
           config_version: snapshot.config_version,
           config_snapshot: snapshot,
@@ -2655,6 +2831,60 @@ export class SchedulerRuntime {
     this.#client.enqueueTelemetry(updates)
   }
 
+  /** Build & enqueue an immediate targeted telemetry update for one Codex VM (e.g. after 429/park/clear). */
+  enqueueCodexVmTelemetry(rawVm, { now = Date.now() } = {}) {
+    if (!rawVm?.id || this.#client?.stopped) return null
+    const codexRt = this.#resolveCodexRuntime(rawVm.id)
+    const vm = codexRt ? mergeCodexRuntimeIntoVm(rawVm, codexRt) : rawVm
+    const routing = this.#getRoutingConfig() || {}
+    const quotaPolicy = normalizeOpenAIQuotaPolicy(routing.codex?.quota || {})
+    const { u5, u7 } = extractQuotaPctsForVm(vm, null, now)
+    const statusLower = String(vm.status || '').toLowerCase()
+    const schedOff = vm.schedulable === false && !isLeftoverQuotaScheduleOff(vm)
+    const blockedProxy = proxyBlockedReason(vm.proxy)
+    let schedulable = true
+    let unschedReason = null
+    if (vm.unschedulable) {
+      schedulable = false
+      unschedReason =
+        typeof vm.unschedulable === 'object'
+          ? String(vm.unschedulable.reason || vm.unschedulable.code || 'unschedulable')
+          : String(vm.unschedulable)
+    } else if (schedOff) {
+      schedulable = false
+      unschedReason = 'schedulable_false'
+    } else if (statusLower === 'dead' || statusLower === 'error' || statusLower === 'disabled') {
+      schedulable = false
+      unschedReason = `vm_status_${statusLower}`
+    }
+    const tempPark = tempUnschedulableState(vm, now)
+    if (schedulable && tempPark.active) {
+      schedulable = false
+      unschedReason = tempPark.reason || 'temp_unschedulable'
+    } else if (schedulable && isCodexSlotParked(vm, now, quotaPolicy)) {
+      schedulable = false
+      unschedReason = 'codex_slot_parked'
+    }
+    const activeHoursRes = evaluateActiveHours(activeHoursOf(vm), now, vm.timezone)
+    const memLevel = this.#hostMemoryPressure?.levelForVm?.(vm) ?? hostMemoryLevelForVm(vm)
+    const update = {
+      node_key: formatNodeKey('codex_vm', vm.id),
+      schedulable,
+      unschedulable_reason: unschedReason,
+      active_hours_ok: Boolean(activeHoursRes.active),
+      host_memory_pressure: memLevel === HOST_PRESSURE_CRITICAL,
+      new_sessions_blocked: false,
+      proxy_ready: !blockedProxy,
+      crag_license_ok: true,
+      external_in_flight: 0,
+      ...(u5 != null ? { quota_util_5h_pct: u5 } : {}),
+      ...(u7 != null ? { quota_util_7d_pct: u7 } : {}),
+      ...tempUnschedulableTelemetryFields(vm, now),
+    }
+    this.#client.enqueueTelemetry?.([update])
+    return update
+  }
+
   async pushTelemetryNow(updates = null) {
     if (this.#client.stopped) return { ok: false, updated: 0 }
     let batch = updates
@@ -2663,10 +2893,14 @@ export class SchedulerRuntime {
       const pgPool = this.#resolvePgPool(db)
       let snapshot = null
       if (pgPool && typeof pgPool.query === 'function') {
-        ;[snapshot] = await Promise.all([
+        const tasks = [
           this.#ensureSchedulingSnapshotAsync().catch(() => null),
           this.#ensureApiEndpointsAsync(pgPool).catch(() => null),
-        ])
+        ]
+        if (this.#activePenaltiesObserved) {
+          tasks.push(this.refreshActiveNodePenaltiesAsync().catch(() => null))
+        }
+        ;[snapshot] = await Promise.all(tasks)
       }
       batch = this.buildTelemetryBatch({ snapshot })
     }
@@ -3006,12 +3240,6 @@ export class SchedulerRuntime {
         ? [...new Set((params.excludeNodes ?? params.exclude_nodes).map(String).filter(Boolean))]
         : [],
     }
-    if (modelFamily === 'openai' && params.codexStickyWaitMs != null) {
-      req.codex_sticky_wait_ms = clampInt(params.codexStickyWaitMs, 0, 30_000, 0)
-    }
-    if (modelFamily === 'openai' && params.codexRequireSessionHome === true) {
-      req.codex_require_session_home = true
-    }
     // 238 keep_pin_on_model_gate: tell Rust which nodes were dropped only for
     // this model, so a session whose home is among them borrows and keeps its pin.
     if (this.#getRoutingConfig()?.pool?.keep_pin_on_model_gate === true) {
@@ -3209,31 +3437,87 @@ export class SchedulerRuntime {
     return this.explainDispatch(params, opts)
   }
 
+  async refreshActiveNodePenaltiesAsync(nowMs = Date.now(), { forceRefresh = false } = {}) {
+    this.#activePenaltiesObserved = true
+    const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (!pgPool || typeof pgPool.query !== 'function') return null
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()
+    const ttlMs = this.#auxCacheTtlMs > 0 ? this.#auxCacheTtlMs : 2_000
+    if (!forceRefresh && this.#activePenaltiesCache && now - this.#activePenaltiesCache.loadedAt < ttlMs) {
+      return this.#activePenaltiesCache.rows
+    }
+    if (this.#activePenaltiesInflight) return this.#activePenaltiesInflight
+    let promise
+    promise = (async () => {
+      try {
+        const res = await pgPool.query(
+          `SELECT node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at
+           FROM scheduler_node_penalties
+           WHERE cooldown_until_ms > $1`,
+          [now],
+        )
+        const rows = Array.isArray(res?.rows) ? res.rows : []
+        this.#activePenaltiesCache = { rows, loadedAt: Date.now() }
+        return rows
+      } catch (err) {
+        this.#onError?.(err, { phase: 'active_node_penalties_pg' })
+        return this.#activePenaltiesCache?.rows || []
+      } finally {
+        if (this.#activePenaltiesInflight === promise) this.#activePenaltiesInflight = null
+      }
+    })()
+    this.#activePenaltiesInflight = promise
+    return promise
+  }
+
   /**
-   * Active node-level cooldowns (`node_cooldown`) of Claude slots, keyed by vm id.
+   * Active node-level cooldowns (`node_cooldown`) of VM slots (`claude_vm` and `codex_vm`),
+   * keyed by vm id.
    *
    * Rust owns the cooldown and persists it to `scheduler_node_penalties`; the panel
    * reads that table instead of asking the daemon, so a slot the scheduler excludes
-   * stops showing as available. Model-scoped and permanent penalties are skipped:
-   * the former are per-model gates, the latter are not a timed cooldown. Read-only.
+   * stops showing as available. In PostgreSQL mode this serves from a short-TTL L1
+   * cache refreshed asynchronously via `pgPool` (zero main-thread `Atomics.wait`).
+   * Model-scoped and permanent penalties are skipped. Read-only.
    */
-  activeNodePenalties(nowMs = Date.now()) {
+  activeNodePenalties(nowMs = Date.now(), { nodeTypes = ['claude_vm', 'codex_vm'] } = {}) {
     const out = new Map()
+    const allowed = new Set(Array.isArray(nodeTypes) && nodeTypes.length ? nodeTypes : ['claude_vm', 'codex_vm'])
+    const collectRows = (rows) => {
+      for (const row of rows || []) {
+        if (!allowed.has(row.node_type) || (row.model_scope || '*') !== '*') continue
+        const until = Number(row.cooldown_until_ms) || 0
+        if (until <= nowMs || until >= PERMANENT_PENALTY_THRESHOLD_MS) continue
+        const id = String(row.node_id)
+        if (out.get(id)?.until >= until) continue
+        out.set(id, {
+          until,
+          reason: row.reason || 'cooldown',
+          ladder_step: Number(row.ladder_step) || 0,
+          node_type: row.node_type,
+        })
+      }
+    }
     const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (pgPool && typeof pgPool.query === 'function') {
+      this.#activePenaltiesObserved = true
+      const ttlMs = this.#auxCacheTtlMs > 0 ? this.#auxCacheTtlMs : 2_000
+      const cache = this.#activePenaltiesCache
+      if (cache) collectRows(cache.rows)
+      if (!cache || Date.now() - cache.loadedAt >= ttlMs) {
+        void this.refreshActiveNodePenaltiesAsync(nowMs).catch(() => {})
+      }
+      return out
+    }
     if (!db) return out
     try {
       if (this.#penaltyRepoDb !== db) {
         this.#penaltyRepo = new SchedulerPoolsRepo(db)
         this.#penaltyRepoDb = db
       }
-      for (const row of this.#penaltyRepo.listActiveNodePenalties(nowMs)) {
-        if (row.node_type !== 'claude_vm' || (row.model_scope || '*') !== '*') continue
-        const until = Number(row.cooldown_until_ms) || 0
-        if (until <= nowMs || until >= PERMANENT_PENALTY_THRESHOLD_MS) continue
-        const id = String(row.node_id)
-        if (out.get(id)?.until >= until) continue
-        out.set(id, { until, reason: row.reason || 'cooldown', ladder_step: Number(row.ladder_step) || 0 })
-      }
+      collectRows(this.#penaltyRepo.listActiveNodePenalties(nowMs))
     } catch (err) {
       this.#onError?.(err, { phase: 'active_node_penalties' })
     }
@@ -3249,7 +3533,25 @@ export class SchedulerRuntime {
     if (opts.clearDbPenalties !== false && !this.isStandby) {
       const parsed = parseNodeKey(key)
       const db = this.#resolveDb()
-      if (parsed && db) {
+      const pgPool = this.#resolvePgPool(db)
+      if (parsed && pgPool && typeof pgPool.query === 'function') {
+        try {
+          const res = modelScope
+            ? await pgPool.query(
+                'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND model_scope = $3',
+                [parsed.node_type, parsed.node_id, String(modelScope)],
+              )
+            : await pgPool.query('DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2', [
+                parsed.node_type,
+                parsed.node_id,
+              ])
+          dbCleared = Number(res?.rowCount) || 0
+          this.#activePenaltiesCache = null
+          void this.refreshActiveNodePenaltiesAsync(Date.now(), { forceRefresh: true }).catch(() => {})
+        } catch (err) {
+          this.#onError?.(err, { phase: 'unrest_db_clear', nodeKey: key })
+        }
+      } else if (parsed && db) {
         try {
           const repo = new SchedulerPoolsRepo(db)
           if (modelScope) {
@@ -3327,21 +3629,29 @@ export class SchedulerRuntime {
     let dbDeleted = 0
     if (opts.clearDb !== false && !this.isStandby) {
       const db = this.#resolveDb()
-      if (db) {
+      const pgPool = this.#resolvePgPool(db)
+      const parsedNode = nodeKey ? parseNodeKey(nodeKey) : null
+      const deleteParams = {
+        pool_id: filter.pool_id || null,
+        scope_kind: filter.scope_kind || null,
+        model_family: filter.model_family || null,
+        identity_id: filter.identity_id || null,
+        machine_id: filter.machine_id || null,
+        session_id: filter.session_id || null,
+        node_type: filter.node_type || parsedNode?.node_type || null,
+        node_id: filter.node_id || parsedNode?.node_id || null,
+        allowAll: Boolean(filter.allowAll || filter.all),
+      }
+      if (pgPool && typeof pgPool.query === 'function') {
         try {
-          const parsedNode = nodeKey ? parseNodeKey(nodeKey) : null
+          dbDeleted = await deleteStickyBindingsPgAsync(pgPool, deleteParams)
+        } catch (err) {
+          this.#onError?.(err, { phase: 'delete_sticky_db' })
+        }
+      } else if (db) {
+        try {
           const repo = new SchedulerPoolsRepo(db)
-          dbDeleted = repo.deleteStickyBindings({
-            pool_id: filter.pool_id || null,
-            scope_kind: filter.scope_kind || null,
-            model_family: filter.model_family || null,
-            identity_id: filter.identity_id || null,
-            machine_id: filter.machine_id || null,
-            session_id: filter.session_id || null,
-            node_type: filter.node_type || parsedNode?.node_type || null,
-            node_id: filter.node_id || parsedNode?.node_id || null,
-            allowAll: Boolean(filter.allowAll || filter.all),
-          })
+          dbDeleted = repo.deleteStickyBindings(deleteParams)
         } catch (err) {
           this.#onError?.(err, { phase: 'delete_sticky_db' })
         }

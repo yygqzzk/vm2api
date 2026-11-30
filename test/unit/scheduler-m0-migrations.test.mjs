@@ -80,6 +80,7 @@ test('SQLite 071 upgrades pre-071 DB cleanly, preserves existing api_keys, and e
     '071_scheduler_center.sql',
     '072_scheduler_pool_prompt_default.sql',
     '073_api_endpoint_body_policy_default.sql',
+    '074_codex_slot_runtime.sql',
   ])
 
   // Re-applying is idempotent
@@ -703,6 +704,8 @@ function verifyLegacyCodexPools(db) {
     backfilledPool.run(poolId, poolId, poolId, timestamp, timestamp)
     backfilledMember.run(poolId, vm.id, timestamp, timestamp)
   }
+  // The legacy controller removed this slot after a rollback.
+  backfilledMember.run(stale, 'vm_migration_deleted', timestamp, timestamp)
   key.run('key_migration_mixed', 'Migration Mixed', 'sk-migration-mixed', 'active', fresh, timestamp)
   key.run('key_migration_stale', 'Migration Stale', 'sk-migration-stale', 'active', stale, timestamp)
   const repo = new SchedulerPoolsRepo(db)
@@ -834,7 +837,11 @@ test('072 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
   ).run('pool_openai_pt', 'openai-pt', 'OpenAI Pool', now, now)
 
   const applied = applyMigrations(db)
-  assert.deepEqual(applied, ['072_scheduler_pool_prompt_default.sql', '073_api_endpoint_body_policy_default.sql'])
+  assert.deepEqual(applied, [
+    '072_scheduler_pool_prompt_default.sql',
+    '073_api_endpoint_body_policy_default.sql',
+    '074_codex_slot_runtime.sql',
+  ])
 
   const modeOf = (id) =>
     db.prepare('SELECT system_prompt_mode FROM scheduler_pools WHERE id = ?').get(id).system_prompt_mode

@@ -118,6 +118,7 @@ function parsePgTableColumnTypes(tableName) {
 test('PG migrations 011 and 012 optimize usage_logs/request_attempts/account_allocations indexes idempotently', async () => {
   const mig011 = '011_drop_duplicate_usage_logs_indexes.sql'
   const mig012 = '012_optimize_usage_logs_and_attempts_indexes.sql'
+  const mig013 = '013_codex_slot_runtime.sql'
   const sql011 = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, mig011), 'utf8')
   const sql012 = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, mig012), 'utf8')
 
@@ -186,7 +187,7 @@ test('PG migrations 011 and 012 optimize usage_logs/request_attempts/account_all
   const mockPool = { connect: async () => client }
 
   const first = await applyPgMigrations(mockPool)
-  assert.equal(first.at(-1), mig012)
+  assert.equal(first.at(-1), mig013)
   assert.ok(executedSql.some((s) => s.includes('DROP INDEX IF EXISTS idx_reqlog_cost_ts')))
   assert.ok(executedSql.some((s) => s.includes('DROP INDEX IF EXISTS idx_request_attempt_request')))
   assert.ok(executedSql.some((s) => s.includes('idx_alloc_account_id_desc')))

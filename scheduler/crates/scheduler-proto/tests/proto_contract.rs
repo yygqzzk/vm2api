@@ -303,8 +303,6 @@ fn switch_heartbeat_commit_release_roundtrip() {
             keep_pin_on_model_gate: false,
             model_gated_node_keys: vec![],
             skip_session_gate: false,
-            codex_sticky_wait_ms: None,
-            codex_require_session_home: false,
         },
     };
     let encoded = serde_json::to_string(&sw).unwrap();

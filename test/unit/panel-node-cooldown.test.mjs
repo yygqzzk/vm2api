@@ -7,8 +7,11 @@ import test from 'node:test'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { buildVmDetail, buildVmList } from '../../src/lib/admin/panel-api.mjs'
 import { runVmTestChat } from '../../src/lib/admin/vm-test-chat.mjs'
+import { closeCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { needsStaleCodexCreditsRefresh } from '../../src/lib/oauth/openai-quota.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
+import { handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
 import { SchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 const PERMANENT_MS = 8e15
@@ -221,4 +224,179 @@ test('test-chat reports node_cooldown instead of a generic pinned-node-busy over
   assert.equal(plain.ok, false)
   assert.notEqual(plain.error.code, 'node_cooldown')
   assert.match(plain.error.message, /pinned node claude_vm:vm-06 is busy/)
+})
+
+test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and panel surfaces them', async (t) => {
+  const { runtime, repo } = makeRuntime(t)
+  const now = Date.now()
+  const until = now + 180_000
+  penalty(repo, { node_type: 'claude_vm', node_id: 'vm-c1', cooldown_until_ms: until })
+  penalty(repo, { node_type: 'codex_vm', node_id: 'vm-codex-01', reason: 'http_503', cooldown_until_ms: until })
+  penalty(repo, { node_type: 'gemini_env', node_id: 'gem-1', cooldown_until_ms: until })
+
+  const found = runtime.activeNodePenalties(now)
+  assert.deepEqual([...found.keys()].sort(), ['vm-c1', 'vm-codex-01'])
+  assert.equal(found.get('vm-codex-01').node_type, 'codex_vm')
+  assert.equal(found.get('vm-codex-01').reason, 'http_503')
+
+  // Async PG mode: zero sync DB access on activeNodePenalties(); refreshActiveNodePenaltiesAsync populates L1.
+  let pgQueries = 0
+  const pgPool = {
+    async query(sql, params) {
+      pgQueries += 1
+      if (/^DELETE FROM scheduler_node_penalties/i.test(sql.trim())) {
+        assert.deepEqual(params, ['codex_vm', 'vm-codex-01'])
+        return { rowCount: 1, rows: [] }
+      }
+      return {
+        rows: [
+          {
+            node_type: 'codex_vm',
+            node_id: 'vm-codex-01',
+            model_scope: '*',
+            reason: 'http_503',
+            cooldown_until_ms: until,
+            ladder_step: 2,
+          },
+        ],
+      }
+    },
+  }
+  const pgRuntime = new SchedulerRuntime({
+    cfg: {},
+    pgPool,
+    getDb: () => ({
+      engine: 'postgres',
+      prepare() {
+        throw new Error('sync db.prepare must not run in async PG penalty mode')
+      },
+    }),
+    client: {
+      isStandby: false,
+      stopped: false,
+      async unrestNode() {
+        return { ok: true }
+      },
+    },
+    telemetryIntervalMs: 0,
+  })
+  await pgRuntime.refreshActiveNodePenaltiesAsync(now)
+  assert.equal(pgQueries, 1)
+  const pgFound = pgRuntime.activeNodePenalties(now)
+  assert.equal(pgFound.get('vm-codex-01')?.reason, 'http_503')
+  assert.equal(pgFound.get('vm-codex-01')?.node_type, 'codex_vm')
+
+  const cleared = await pgRuntime.unrestNode('codex_vm:vm-codex-01')
+  assert.equal(cleared.db_cleared, 1)
+
+  // Panel VM list & detail surface codex_vm node_cooldown and stale credits refresh respects it.
+  const project = tmpDir()
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
+  writeVm(project, {
+    id: 'vm-codex-01',
+    platform: 'openai',
+    status: 'running',
+    schedulable: true,
+    codex: { has_access: true, has_refresh: true },
+  })
+  const cfg = { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
+  const poolScheduler = {
+    snapshot: () => ({}),
+    nodePenalties: () => pgFound,
+  }
+  const listed = await buildVmList({ cfg, accountQuota: fakeQuota(), routingConfig: {}, poolScheduler })
+  const codexItem = listed.data.items.find((item) => item.id === 'vm-codex-01')
+  assert.equal(codexItem.node_cooldown?.reason, 'http_503')
+  assert.equal(codexItem.availability.key, 'cool')
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      {
+        id: 'vm-codex-01',
+        platform: 'openai',
+        status: 'running',
+        has_token: true,
+        node_cooldown: codexItem.node_cooldown,
+        codex_credits: { has_credits: true, unlimited: false, fetched_at: new Date(now - 3600_000).toISOString() },
+        codex_limited_until: new Date(now + 60_000).toISOString(),
+      },
+      null,
+      now,
+    ),
+    false,
+  )
+})
+
+test('panel VM list & detail surface live Codex inflight and rpm from ConcurrencyCache during Codex hops', async (t) => {
+  await initCacheRuntime({ redisConfig: null })
+  t.after(async () => {
+    await closeCacheRuntime()
+  })
+
+  const project = tmpDir('kin-codex-obs-')
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
+  writeVm(project, {
+    id: 'vm-codex-obs-1',
+    name: 'vm-codex-obs-1',
+    platform: 'openai',
+    status: 'running',
+    schedulable: true,
+    codex: { has_access: true, has_refresh: true },
+  })
+  const cfg = { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
+  const schedulerRuntime = {
+    async acquireNode() {
+      return { lease_id: 'lease-obs-1', selected_node: { node_type: 'codex_vm', node_id: 'vm-codex-obs-1' } }
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+
+  let midHopList = null
+  let midHopDetail = null
+  const res = {
+    headersSent: false,
+    on() {},
+    off() {},
+    removeListener() {},
+  }
+  const req = {
+    headers: {},
+    on() {},
+    off() {},
+    removeListener() {},
+  }
+  const replies = []
+  await handleCodexSearch({
+    req,
+    res,
+    body: { model: 'gpt-5.4', input: 'hello' },
+    logBag: {},
+    stats: { requests: 0, errors: 0, by_route: {} },
+    json: (_res, status, body) => replies.push({ status, body }),
+    routing: { codex: { enabled: true } },
+    projectRoot: project,
+    schedulerRuntime,
+    ops: {
+      postCodexSearch: async () => {
+        midHopList = await buildVmList({ cfg, accountQuota: fakeQuota(), routingConfig: {} })
+        midHopDetail = await buildVmDetail({ cfg, accountQuota: fakeQuota(), id: 'vm-codex-obs-1' })
+        return { status: 200, text: JSON.stringify({ ok: true }), headers: {}, accountId: 'acct-obs-1' }
+      },
+    },
+  })
+
+  assert.equal(replies[0]?.status, 200)
+  const midListItem = midHopList.data.items.find((item) => item.id === 'vm-codex-obs-1')
+  assert.equal(midListItem.inflight, 1)
+  assert.equal(midListItem.rpm, 1)
+  assert.equal(midHopDetail.data.vm.inflight, 1)
+  assert.equal(midHopDetail.data.vm.rpm, 1)
+
+  // After hop completes: inflight drops back to 0 while minute-bucket rpm stays 1
+  const postList = await buildVmList({ cfg, accountQuota: fakeQuota(), routingConfig: {} })
+  const postItem = postList.data.items.find((item) => item.id === 'vm-codex-obs-1')
+  assert.equal(postItem.inflight, 0)
+  assert.equal(postItem.rpm, 1)
 })
