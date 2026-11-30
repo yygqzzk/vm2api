@@ -105,6 +105,7 @@ import {
 } from './lib/admin/vm-test-preheat-window.mjs'
 import { StickyRouter } from './lib/pool/sticky-router.mjs'
 import { AccountQuota } from './lib/pool/account-quota.mjs'
+import { CodexRuntimeStore, setActiveCodexRuntimeStore } from './lib/pool/codex-runtime-store.mjs'
 import { normalizeTiers } from './lib/pool/quota-tiers.mjs'
 import { ApiKeyStore, makeApiKeyGateError } from './lib/admin/api-keys.mjs'
 import {
@@ -427,6 +428,18 @@ if (vmSync.proxy_cli_repaired) {
 }
 if (vmSync.reclaimed_vm_ids.length) {
   console.log(`[vm] reclaimed ${vmSync.reclaimed_vm_ids.length} slot(s) assigned to deleted users`)
+}
+const codexRuntimeStore = new CodexRuntimeStore({ db: getDb(), pgPool: getPgPool() })
+setActiveCodexRuntimeStore(codexRuntimeStore)
+try {
+  const hydrated = await codexRuntimeStore.hydrateAndBackfill(cfg.paths.project)
+  if (hydrated.hydrated || hydrated.backfilled) {
+    console.log(
+      `[db] codex runtime store ready: hydrated=${hydrated.hydrated} backfilled=${hydrated.backfilled} total=${hydrated.total}`,
+    )
+  }
+} catch (err) {
+  console.warn('[db] codex runtime store hydration failed:', err?.message || err)
 }
 // Idempotent Leader-only backfill of legacy vm_pools -> scheduler_pools (skipped under KIN_STANDBY=1 until SIGUSR2).
 runAtActivation('scheduler-pools-bootstrap', () => {
@@ -1808,6 +1821,7 @@ schedulerRuntime = createSchedulerRuntime({
   apiKeyStore,
   apiEndpointStore,
   accountQuota,
+  codexRuntimeStore,
   poolScheduler: () => poolScheduler,
   geminiScheduler: () => geminiScheduler,
   geminiSlotPrefs,
@@ -2083,6 +2097,11 @@ const gracefulShutdown = createGracefulShutdown({
       await accountQuota?.flushQuota?.()
     } catch (e) {
       console.warn('[shutdown] account-quota flush failed', e?.message || e)
+    }
+    try {
+      await codexRuntimeStore?.close?.()
+    } catch (e) {
+      console.warn('[shutdown] codex-runtime-store flush failed', e?.message || e)
     }
     try {
       await stickyRouter?.flushPendingWrites?.()
@@ -2663,7 +2682,7 @@ function runExclusivePass() {
     const synced = await runCapture('/usr/local/bin/vm2api-entrypoint', ['sync'], { timeoutMs: 120_000 })
     const wrapChanged = /WRAP_CHANGED=1/.test(synced.stdout || '')
     if (synced.status !== 0) console.error(`[handover] shared sync failed: ${(synced.stderr || '').trim().slice(-300)}`)
-    const codexRecycled = await recycleStaleCodexKernels().catch((e) => ({
+    const codexRecycled = await recycleStaleCodexKernels({ projectRoot: cfg.paths.project }).catch((e) => ({
       recycled: [],
       deferred: [],
       failed: [],

@@ -118,6 +118,7 @@ test('1.4.076 migrations preserve accounts and correlated usage across lifetime-
     '071_scheduler_center.sql',
     '072_scheduler_pool_prompt_default.sql',
     '073_api_endpoint_body_policy_default.sql',
+    '074_codex_slot_runtime.sql',
   ])
   assert.deepEqual(db.prepare('SELECT * FROM accounts').all(), accounts)
   const usage = db.prepare('SELECT id, request_id, correlation_id, usage_account_id FROM usage_logs').get()
@@ -168,6 +169,7 @@ test('1.4.115 upgrades preserve correlated history and keep the previous schema 
     '071_scheduler_center.sql',
     '072_scheduler_pool_prompt_default.sql',
     '073_api_endpoint_body_policy_default.sql',
+    '074_codex_slot_runtime.sql',
   ])
   assert.deepEqual(db.prepare('SELECT * FROM accounts').all(), accounts)
   const reopened = f.open({ migrationsDir: legacy })

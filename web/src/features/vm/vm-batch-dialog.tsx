@@ -100,6 +100,7 @@ export function VmBatchDialog({
   const [stopRequested, setStopRequested] = useState(false)
   const [progress, setProgress] = useState<VmBatchProgress | null>(null)
   const stopRef = useRef(false)
+  const cancelButtonRef = useRef<HTMLButtonElement>(null)
   const snapshotRef = useRef<Vm[]>([])
 
   // 每次打开新批量弹窗时重置本地交互状态并固定目标快照（避免轮询导致执行中目标列表漂移）。
@@ -258,6 +259,11 @@ export function VmBatchDialog({
     >
       <DialogContent
         className='sm:max-w-lg'
+        onOpenAutoFocus={(event) => {
+          if (!isDestructive) return
+          event.preventDefault()
+          cancelButtonRef.current?.focus()
+        }}
         onEscapeKeyDown={(e) => {
           if (phase === 'running') e.preventDefault()
         }}
@@ -403,7 +409,7 @@ export function VmBatchDialog({
                   以确认：
                 </p>
                 <Input
-                  autoFocus
+                  autoFocus={!isDestructive}
                   autoComplete='off'
                   spellCheck={false}
                   placeholder={phrase}
@@ -527,6 +533,7 @@ export function VmBatchDialog({
           {phase === 'confirm' ? (
             <>
               <Button
+                ref={cancelButtonRef}
                 type='button'
                 variant='outline'
                 onClick={() => onOpenChange(false)}
