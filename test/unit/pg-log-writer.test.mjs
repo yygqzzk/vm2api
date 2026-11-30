@@ -597,6 +597,16 @@ test('PgLogWriter truncates oversized UTF-8 debug records to valid JSON and isol
   assert.equal(parsed.status, 200)
   assert.ok(parsed._original_bytes > maxDebugBytes)
 
+  const history = { image_count: 3, inline_image_bytes: 3145728, session_gate_wait_ms: 42, upstream_request_bytes: 240 }
+  const capped = normalizeDebugRecord(
+    'images',
+    null,
+    { inbound_body: 'x'.repeat(10000), hop_meta: { codex_history: history } },
+    512,
+  )
+  assert.deepEqual(JSON.parse(capped.record_json).hop_meta.codex_history, history)
+  assert.ok(Buffer.byteLength(capped.record_json) <= 512)
+
   // Now simulate debug table failing while usage_logs succeeds in the same flush cycle
   const errors = []
   const pool = createMockPool((sql) => {

@@ -120,6 +120,7 @@ function writeLoopbackVm(root, id, token) {
       schedulable: true,
       status: 'running',
       has_token: true,
+      max_concurrency: 4,
     }),
   )
   fs.writeFileSync(
@@ -178,6 +179,8 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   const httpSeen = []
   const wsConnections = []
   const wsReceivedMessages = []
+  const heldChat = Promise.withResolvers()
+  const releaseChat = Promise.withResolvers()
 
   // Fake local OpenAI upstream supporting HTTP+zstd AND WebSocket+permessage-deflate
   const upstream = http.createServer(async (req, res) => {
@@ -240,13 +243,17 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
       sessionId: String(req.headers['session-id'] || ''),
     })
     wss.handleUpgrade(req, socket, head, (ws) => {
-      ws.on('message', (data) => {
+      ws.on('message', async (data) => {
         const msg = JSON.parse(String(data))
         wsReceivedMessages.push(msg)
 
         if (msg.type === 'response.create') {
           const turnNum = wsReceivedMessages.filter((m) => m.type === 'response.create').length
           const textInput = JSON.stringify(msg.input || [])
+          if (textInput.includes('hold branch A')) {
+            heldChat.resolve()
+            await releaseChat.promise
+          }
           if (textInput.includes('interrupt-me')) {
             const respId = 'resp_ws_interrupt'
             ws.send(JSON.stringify({ type: 'response.created', response: { id: respId, output: [] } }))
@@ -376,7 +383,10 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
       codex: {
         upstream_transport: 'http',
         clients: { openai_compatible: 'allow', official_codex: 'allow', unknown: 'allow' },
-        protocols: { 'openai.responses': { enabled: true, mode: 'native' } },
+        protocols: {
+          'openai.responses': { enabled: true, mode: 'native' },
+          'openai.chat': { enabled: true, mode: 'convert' },
+        },
       },
     }),
   )
@@ -425,7 +435,10 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
         codex: {
           upstream_transport: 'http',
           clients: { openai_compatible: 'allow', official_codex: 'allow', unknown: 'allow' },
-          protocols: { 'openai.responses': { enabled: true, mode: 'native' } },
+          protocols: {
+            'openai.responses': { enabled: true, mode: 'native' },
+            'openai.chat': { enabled: true, mode: 'convert' },
+          },
           ...codexOverrides,
         },
       },
@@ -545,7 +558,10 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
       websocket: { enabled: true },
       upstream_transport: 'prefer_websocket',
       clients: { openai_compatible: 'allow', official_codex: 'allow', unknown: 'allow' },
-      protocols: { 'openai.responses': { enabled: true, mode: 'native' } },
+      protocols: {
+        'openai.responses': { enabled: true, mode: 'native' },
+        'openai.chat': { enabled: true, mode: 'convert' },
+      },
     },
   }
   fs.mkdirSync(path.join(rootWs, 'data'), { recursive: true })
@@ -580,7 +596,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
       rewrite: { enabled: false },
       intercept: { rules: [] },
       distill: { enabled: false },
-      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 30_000, stream_idle_timeout_ms: 30_000 },
+      limits: { max_body_bytes: 4 * 1024 * 1024, upstream_timeout_ms: 30_000, stream_idle_timeout_ms: 30_000 },
       paths: { data: rootWs, project: rootWs },
     },
     requestLog: {
@@ -622,9 +638,9 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     getRouting: () => wsRouting,
   })
 
-  const gwServer = http.createServer((_req, res) => {
-    res.writeHead(404)
-    res.end()
+  const gwServer = http.createServer((req, res) => {
+    const protocol = req.url === '/v1/chat/completions' ? 'openai.chat' : 'openai.responses'
+    return handleProtocol(req, res, protocol, req.url)
   })
   const gwSockets = new Set()
   gwServer.on('connection', (s) => {
@@ -715,4 +731,100 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   await new Promise((r) => setTimeout(r, 80))
   assert.ok(finishBags.length >= 3)
   assert.equal(finishBags[0].hop_meta?.codex_vm_timing?.attempts?.[0]?.upstream?.transport, 'websocket')
+  // Stateless HTTP callers resend complete histories, including inline images.
+  const image = {
+    type: 'input_image',
+    image_url: 'data:image/png;base64,' + Buffer.alloc(384 * 1024, 42).toString('base64'),
+  }
+  const user = (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
+  const opening = { ...user('shared opening'), content: [image, ...user('shared opening').content, image] }
+  async function httpTurn(input) {
+    const response = await fetch(`http://127.0.0.1:${gwPort}/v1/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-5.4', input, stream: false }),
+    })
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+  const head = [opening, user('work on A')]
+  const firstHttp = await httpTurn(head)
+  const fullBytes = Buffer.byteLength(JSON.stringify(wsReceivedMessages.at(-1)))
+  const originalSocket = wsConnections.at(-1)
+  const appended = [...head, ...firstHttp.output, user('continue A')]
+  const continued = await httpTurn(appended)
+  assert.equal(wsReceivedMessages.at(-1).previous_response_id, firstHttp.id)
+  assert.deepEqual(wsReceivedMessages.at(-1).input, [user('continue A')])
+  assert.equal(wsConnections.at(-1), originalSocket)
+  const deltaBytes = Buffer.byteLength(JSON.stringify(wsReceivedMessages.at(-1)))
+  assert.ok(deltaBytes < 2048 && fullBytes > 1024 * 1024)
+  t.diagnostic(`Upstream response.create JSON: full ${fullBytes} bytes, appended turn ${deltaBytes} bytes`)
+
+  const forked = [opening, user('work on B')]
+  await httpTurn(forked)
+  assert.ok(!wsReceivedMessages.at(-1).previous_response_id)
+  assert.deepEqual(wsReceivedMessages.at(-1).input, forked)
+  assert.notEqual(wsConnections.at(-1).sessionId, originalSocket.sessionId)
+  const bag = finishBags.at(-1)
+  assert.equal(bag.hop_meta.codex_history.image_count, 2)
+  assert.equal(bag.hop_meta.codex_history.inline_image_bytes, 768 * 1024)
+  assert.equal(typeof bag.hop_meta.codex_history.session_gate_wait_ms, 'number')
+
+  for (const socket of wss.clients) socket.terminate()
+  const afterDisconnect = [...appended, ...continued.output, user('after disconnect')]
+  const beforeReconnect = wsReceivedMessages.length
+  await httpTurn(afterDisconnect)
+  assert.equal(wsReceivedMessages.length, beforeReconnect + 1)
+  assert.ok(!wsReceivedMessages.at(-1).previous_response_id)
+  assert.deepEqual(wsReceivedMessages.at(-1).input, afterDisconnect)
+  // The same explicit caller can send full history via separate downstream WebSockets.
+  async function socketTurn(input) {
+    const ws = new WebSocket(`ws://127.0.0.1:${gwPort}/v1/responses`, {
+      headers: { 'x-session-id': 'full-ws-session' },
+    })
+    try {
+      await new Promise((resolve, reject) => {
+        ws.once('open', resolve)
+        ws.once('error', reject)
+      })
+      const reply = nextFrame(ws, (f) => f.type === 'response.completed')
+      ws.send(JSON.stringify({ type: 'response.create', model: 'gpt-5.4', input }))
+      return (await reply).response
+    } finally {
+      ws.close()
+    }
+  }
+  const wsBase = await socketTurn(head)
+  await socketTurn([...head, ...wsBase.output, user('full WS follow-up')])
+  assert.equal(wsReceivedMessages.at(-1).previous_response_id, wsBase.id)
+  assert.deepEqual(wsReceivedMessages.at(-1).input, [user('full WS follow-up')])
+
+  // Hold one real inference open while an independent DSH branch arrives on the same key and slot.
+  async function chatTurn(branch) {
+    const response = await fetch(`http://127.0.0.1:${gwPort}/v1/chat/completions`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(6000),
+      headers: { 'content-type': 'application/json', 'user-agent': 'deepseek-harness/test' },
+      body: JSON.stringify({
+        model: 'gpt-5.4',
+        stream: false,
+        messages: [
+          { role: 'user', content: 'shared DSH template' },
+          { role: 'assistant', content: 'ready' },
+          { role: 'user', content: branch },
+        ],
+      }),
+    })
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+  const pending = chatTurn('hold branch A')
+  try {
+    await Promise.race([heldChat.promise, pending.then(() => assert.fail('first branch should be held'))])
+    const independent = await chatTurn('branch B')
+    assert.ok(independent.choices[0].message.content)
+  } finally {
+    releaseChat.resolve()
+    await pending
+  }
 })

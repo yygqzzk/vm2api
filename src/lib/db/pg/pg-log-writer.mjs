@@ -510,6 +510,12 @@ export function normalizeDebugRecord(requestIdOrObj, ts, record, maxDebugBytes =
         }
       }
     }
+    const history = rawRecord?.hop_meta?.codex_history
+    if (history) {
+      // Large image requests are the ones whose timings would otherwise disappear in the body preview.
+      base.hop_meta = { codex_history: history }
+      if (Buffer.byteLength(safeJsonStringify({ ...base, preview: '' })) >= cap) delete base.hop_meta
+    }
     const baseJson = safeJsonStringify({ ...base, preview: '' })
     const baseBytes = Buffer.byteLength(baseJson, 'utf8')
     if (baseBytes < cap) {
