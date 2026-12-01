@@ -125,7 +125,7 @@ class CutoverVerification(unittest.TestCase):
         self.assertEqual(inspect.call_args_list, [unittest.mock.call("vm2api"), unittest.mock.call("vm2api")])
         self.assertIs(self.cutover.control, self.before["control"])
 
-    def verify(self, live, reference="registry.example/vm2api@sha256:manifest", *, slots=None):
+    def verify(self, live, reference="registry.example/vm2api@sha256:manifest", *, slots=None, rollback=False):
         snapshot = {**self.before, "control": live}
         if slots is not None:
             snapshot["slots"] = slots
@@ -135,7 +135,14 @@ class CutoverVerification(unittest.TestCase):
             response = urlopen.return_value.__enter__.return_value
             response.status = 200
             response.read.return_value = b"<!doctype html><html></html>"
-            return self.cutover.verify(self.root, self.before, reference, "new-revision")
+            return self.cutover.verify(self.root, self.before, reference, "new-revision", rollback=rollback)
+
+    def test_rollback_compares_the_entire_previous_container_environment(self):
+        cutover.save(self.root / "compose-environment.json", {"VM2API_BROWSER_IMAGE": "candidate"})
+        self.assertTrue(self.verify(self.live, rollback=True)["passed"])
+        changed = {**self.live, "Config": {**self.live["Config"], "Env": ["BASE=1", "EXTRA=changed"]}}
+        with self.assertRaisesRegex(RuntimeError, "Effective container environment"):
+            self.verify(changed, rollback=True)
 
     def test_verify_resolves_digest_tag_and_id_to_the_expected_image(self):
         for reference in ("registry.example/vm2api@sha256:manifest", "local/vm2api:fork-revision", "sha256:new"):
@@ -165,7 +172,8 @@ class CutoverVerification(unittest.TestCase):
         quota_limited = {**running, "schedule_state": "restricted",
                          "restriction_reason": "quota_5h_header", "restriction_until": 2_000}
         weekly = {**quota_limited, "restriction_reason": "quota_7d_header"}
-        for old, new in [(running, quota_limited), (weekly, running), (quota_limited, weekly)]:
+        cooldown = {**weekly, "restriction_reason": "node_cooldown:quota_exhausted"}
+        for old, new in [(running, quota_limited), (weekly, running), (quota_limited, weekly), (cooldown, weekly)]:
             with self.subTest(old=old["restriction_reason"], new=new["restriction_reason"]):
                 self.before["slots"] = {"vm": old}
                 self.assertTrue(self.verify(self.live, slots={"vm": new})["passed"])

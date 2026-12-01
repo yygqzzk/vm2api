@@ -87,7 +87,7 @@ def can_vary_with_quota(slot, observed_at_ms):
         return slot["restriction_reason"] is None
     until = slot["restriction_until"]
     return (slot["schedule_state"] == "restricted"
-            and slot["restriction_reason"] in ("quota_5h_header", "quota_7d_header")
+            and slot["restriction_reason"] in ("quota_5h_header", "quota_7d_header", "node_cooldown:quota_exhausted")
             and isinstance(until, (int, float)) and until > observed_at_ms)
 
 
@@ -505,7 +505,7 @@ for (const id of IDS) {
             warmed.append(vid)
             save(folder / "warm.json", {"started": warmed})
 
-    def verify(self, folder, before, target_image, revision):
+    def verify(self, folder, before, target_image, revision, *, rollback=False):
         after = self.snapshot()
         save(folder / ("after-" + revision[:12] + ".json"), after)
         image = json.loads(output(["docker", "image", "inspect", target_image]))[0]
@@ -516,8 +516,11 @@ for (const id of IDS) {
             return sorted((m["Type"], m["Source"], m["Destination"], m["RW"]) for m in control["Mounts"])
 
         require(mount_signature(after["control"]) == mount_signature(before["control"]), "Control mounts changed")
-        expected_env = dict(item.split("=", 1) for item in image["Config"]["Env"] if "=" in item)
-        expected_env.update(json.loads((folder / "compose-environment.json").read_text()))
+        if rollback:
+            expected_env = dict(item.split("=", 1) for item in before["control"]["Config"]["Env"] if "=" in item)
+        else:
+            expected_env = dict(item.split("=", 1) for item in image["Config"]["Env"] if "=" in item)
+            expected_env.update(json.loads((folder / "compose-environment.json").read_text()))
         actual_env = dict(item.split("=", 1) for item in after["control"]["Config"]["Env"] if "=" in item)
         require(actual_env == expected_env, "Effective container environment differs from Compose and image")
         require(set(after["slots"]) == set(before["slots"]), "Slot set changed")
@@ -626,7 +629,7 @@ for (const id of IDS) {
             self.wait_health()
             self.warm_kernels(folder, before)
             self._release_hold(folder)
-            result = self.verify(folder, before, old_image, old_revision)
+            result = self.verify(folder, before, old_image, old_revision, rollback=True)
             result.update({"deployed": False, "rollback_executed": True, "backup_dir": str(folder),
                            "failure_type": type(error).__name__, "failure": str(error)})
             save(folder / "rolled-back.json", result)
