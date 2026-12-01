@@ -598,13 +598,16 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   db = createDatabase({ dbPath: path.join(sharedRoot, 'test-pools.db') })
   const poolsRepo = new SchedulerPoolsRepo(db)
   const pool = poolsRepo.insert({
-    id: 'trial',
-    slug: 'business',
-    name: 'business',
+    id: 'pool-a',
+    slug: 'alpha',
+    name: 'Alpha',
     provider_scope: 'openai',
     session_queue_timeout_ms: 1000,
   })
-  poolsRepo.setMembers(pool.id, [{ node_id: 'gpt-loop-ws', node_type: 'codex_vm' }])
+  const otherPool = poolsRepo.insert({ id: 'pool-b', slug: 'beta', name: 'Beta', provider_scope: 'openai' })
+  for (const id of [pool.id, otherPool.id]) {
+    poolsRepo.setMembers(id, [{ node_id: 'gpt-loop-ws', node_type: 'codex_vm' }])
+  }
   activeRoot = rootWs
   await sharedSched.syncConfigNow('loopback_ws')
   await sharedSched.pushTelemetryNow()
@@ -887,7 +890,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   }
   assert.match(events, /event: response.completed/)
   assert.equal((await waitForSlotDrain(null, ['gpt-loop-ws'], { timeoutMs: 2000 })).ok, true)
-  async function businessTurn(session, text, memory) {
+  async function poolTurn(session, text, memory, poolId = pool.id) {
     const meta = memory
       ? { request_kind: 'memory', thread_source: 'memory_consolidation' }
       : { request_kind: 'turn', thread_source: 'user' }
@@ -896,7 +899,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
       signal: AbortSignal.timeout(6000),
       headers: {
         'content-type': 'application/json',
-        'x-vm2api-pool': pool.id,
+        'x-vm2api-pool': poolId,
         'session-id': session,
         'x-codex-turn-metadata': JSON.stringify(meta),
       },
@@ -904,11 +907,13 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     })
     return { status: res.status, body: await res.json() }
   }
-  const memory = businessTurn('official-session', 'hold memory job', true)
+  const memory = poolTurn('official-session', 'hold memory job', true)
   try {
     await Promise.race([heldMemory.promise, memory.then((r) => assert.fail(`memory not held: ${JSON.stringify(r)}`))])
-    assert.equal((await businessTurn('official-session', 'interactive while memory runs', false)).status, 200)
-    const blocked = await businessTurn('another-session', 'second memory job', true)
+    assert.equal((await poolTurn('official-session', 'interactive while memory runs', false)).status, 200)
+    assert.equal((await poolTurn('official-session', 'memory in another pool', true, otherPool.id)).status, 200)
+    assert.equal(finishBags.at(-1).hop_meta.codex_history.work_class, 'memory')
+    const blocked = await poolTurn('another-session', 'second memory job', true)
     assert.equal(blocked.status, 429)
     assert.equal(blocked.body.error.code, 'session_queue_timeout')
     assert.equal(blocked.body.error.gate_holder, undefined)
@@ -922,11 +927,11 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   }
   const holder = finishBags.find((b) => b.hop_meta?.codex_history?.gate_holder)?.hop_meta.codex_history.gate_holder
   assert.equal(finishBags.at(-1).hop_meta.codex_history.scheduler_request_id, holder.scheduler_request_id)
-  assert.equal((await businessTurn('another-session', 'next memory job', true)).status, 200)
+  assert.equal((await poolTurn('another-session', 'next memory job', true)).status, 200)
 
   // Establish a real sticky binding before adding a second healthy account.
   const session = 'quota-session'
-  assert.equal((await businessTurn(session, 'warm session', false)).status, 200)
+  assert.equal((await poolTurn(session, 'warm session', false)).status, 200)
   const backupId = 'gpt-loop-backup'
   const backup = writeLoopbackVm(rootWs, backupId, tokenWs)
   fs.writeFileSync(
@@ -951,7 +956,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   )
   await sharedSched.syncConfigNow('loopback_quota')
   await sharedSched.pushTelemetryNow()
-  const recovered = await businessTurn(session, 'first-event quota', false)
+  const recovered = await poolTurn(session, 'first-event quota', false)
   assert.equal(recovered.status, 200, JSON.stringify(recovered.body))
   const attempts = finishBags.at(-1).hop_meta.codex_vm_timing.attempts
   assert.deepEqual(
@@ -962,7 +967,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   assert.equal(attempts[0].upstream_error.type, 'usage_limit_reached')
   assert.equal(attempts[0].upstream_error.stage, 'websocket_first_event')
   assert.equal(attempts[0].node.client_first_write_ms, null)
-  assert.equal((await businessTurn(session, 'after quota migration', false)).status, 200)
+  assert.equal((await poolTurn(session, 'after quota migration', false)).status, 200)
   assert.deepEqual(
     finishBags.at(-1).hop_meta.codex_vm_timing.attempts.map((a) => a.vm_id),
     [backupId],

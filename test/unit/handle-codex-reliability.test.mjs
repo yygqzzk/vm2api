@@ -614,7 +614,7 @@ test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, an
   assert.equal(attempt?.node?.first_generated_event_type, 'response.completed')
 })
 
-test('business memory uses a separate scheduler and upstream session without changing foreground continuity', async (t) => {
+test('Codex memory uses a separate scheduler and upstream session without changing foreground continuity', async (t) => {
   const sessions = []
   const fx = fixture(t, {
     body: { input: [{ role: 'user', content: 'history to summarize' }], store: false },
@@ -641,10 +641,12 @@ test('business memory uses a separate scheduler and upstream session without cha
     acquired.push(p)
     return orig(p)
   }
-  for (const slug of ['business', 'business', 'other']) {
-    a.poolAccess.effectivePool.slug = slug
-    await handleCodexProtocol(a)
-  }
+  await handleCodexProtocol(a)
+  a.poolAccess.effectivePool.slug = 'renamed'
+  await handleCodexProtocol(a)
+  a.req.headers['x-codex-turn-metadata'] = JSON.stringify({ request_kind: 'turn', thread_source: 'user' })
+  await handleCodexProtocol(a)
+  assert.equal(acquired[1].sessionIdSource, 'codex_memory')
   assert.equal(acquired[0].sessionIdSource, 'codex_memory')
   assert.equal(acquired[0].isEphemeralProbe, false)
   assert.equal(acquired[0].sessionId, acquired[1].sessionId)
@@ -656,7 +658,46 @@ test('business memory uses a separate scheduler and upstream session without cha
   assert.equal(sessions[2].session.session_id, 'interactive')
 })
 
-test('memory trial preserves state-bound, unclassified and out-of-scope calls', async (t) => {
+test('memory admission preserves pool routing and legacy account restrictions', async (t) => {
+  const originPool = { id: 'primary', slug: 'alpha', provider_scope: 'mixed', fallback_pool_id: 'spare' }
+  const downgrade = { id: 'restricted', slug: 'restricted', provider_scope: 'openai' }
+  const sessions = new Set()
+  for (const poolAccess of [
+    { legacy: false, originPool, effectivePool: originPool },
+    { legacy: false, originPool, effectivePool: downgrade, isDowngraded: true },
+    { legacy: true, effectivePool: null },
+  ]) {
+    const fx = fixture(t, {
+      body: { input: 'summarize this text', store: false },
+      headers: {
+        'session-id': 'interactive',
+        'x-codex-turn-metadata': JSON.stringify({ request_kind: 'memory', thread_source: 'memory_consolidation' }),
+      },
+    })
+    const a = fx.args
+    a.historyTenant = 'key:test'
+    a.poolAccess = poolAccess
+    a.jevDowngradePoolId = poolAccess.isDowngraded ? downgrade.id : null
+    a.keyScope = { allowed_vms: ['gpt-a'] }
+    const acquire = a.schedulerRuntime.acquireNode
+    let seen
+    a.schedulerRuntime.acquireNode = (params) => {
+      seen = params
+      return acquire(params)
+    }
+    await handleCodexProtocol(a)
+    assert.equal(fx.res.statusCode, 200)
+    assert.equal(seen.sessionIdSource, 'codex_memory')
+    sessions.add(seen.sessionId)
+    assert.equal(seen.poolAccess, poolAccess)
+    assert.equal(seen.originPoolId, poolAccess.legacy ? '__virtual_codex__' : originPool.id)
+    assert.equal(seen.jevDowngradePoolId, a.jevDowngradePoolId)
+    assert.deepEqual(seen.allowedNodeKeys, poolAccess.legacy ? ['codex_vm:gpt-a'] : undefined)
+  }
+  assert.equal(sessions.size, 3, 'separate upstream sessions for the origin, downgrade and virtual pool')
+})
+
+test('memory admission preserves state-bound, unclassified and out-of-scope calls', async (t) => {
   const metadata = { request_kind: 'memory', thread_source: 'memory_consolidation' }
   for (const variant of [
     'previous',
@@ -672,9 +713,8 @@ test('memory trial preserves state-bound, unclassified and out-of-scope calls', 
     'malformed',
     'wrong-kind',
     'wrong-source',
-    'downgrade',
-    'fallback',
-    'other-provider',
+    'diagnostic',
+    'other-protocol',
     'disabled',
   ]) {
     const fx = fixture(t, {
@@ -701,9 +741,8 @@ test('memory trial preserves state-bound, unclassified and out-of-scope calls', 
     if (variant === 'wrong-source')
       headers['x-codex-turn-metadata'] = JSON.stringify({ ...metadata, thread_source: 'user' })
     if (variant === 'malformed') headers['x-codex-turn-metadata'] = '{'
-    if (variant === 'downgrade') a.jevDowngradePoolId = 'd'
-    if (variant === 'fallback') a.poolAccess.effectivePool.fallback_pool_id = 'other'
-    if (variant === 'other-provider') a.poolAccess.effectivePool.provider_scope = 'anthropic'
+    if (variant === 'diagnostic') a.isAdminDiagnostic = true
+    if (variant === 'other-protocol') a.protocol = 'openai.chat'
     const acquire = a.schedulerRuntime.acquireNode
     let seen
     a.schedulerRuntime.acquireNode = (p) => {
