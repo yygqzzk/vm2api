@@ -56,14 +56,8 @@ export function codexImageStats(input) {
 }
 
 // Classify only the paired Codex signals. A model or user-agent can serve both workloads.
-export function isBusinessMemoryTurn(pool, headers) {
-  if (
-    process.env.VM2API_CODEX_MEMORY_LANE === '0' ||
-    pool?.slug !== 'business' ||
-    pool.provider_scope !== 'openai' ||
-    pool.fallback_pool_id
-  )
-    return false
+export function isCodexMemoryTurn(headers) {
+  if (process.env.VM2API_CODEX_MEMORY_LANE === '0') return false
   const raw = headers?.['x-codex-turn-metadata']
   if (typeof raw !== 'string' || raw.length > 16_384) return false
   try {

@@ -11,7 +11,7 @@ import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
 import { getVm, listVms, persistCodexUsage } from '../vm/vm-registry.mjs'
-import { codexImageStats, hasSelfContainedInput, isBusinessMemoryTurn, replayBinding } from './codex-history.mjs'
+import { codexImageStats, hasSelfContainedInput, isCodexMemoryTurn, replayBinding } from './codex-history.mjs'
 import { computedUpstreamTransport, isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { ownerScopeFromRequest, pinnedVmIdFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
@@ -1055,7 +1055,7 @@ export async function handleCodexProtocol({
     !req._responsesWsReplay &&
     !effectiveIdentity.isEphemeralProbe &&
     ['derived_multi_turn', 'derived_first_turn', 'generated_random'].includes(effectiveIdentity.sessionSource)
-  const selfContained =
+  const canRebuildSession =
     historyTenant &&
     !stateBound &&
     (!req._responsesWsReplay || (callerSession && !req._responsesWsReplay.previous_response_id)) &&
@@ -1066,34 +1066,32 @@ export async function handleCodexProtocol({
     !inbound?.turn_state &&
     !inbound?.client_metadata?.['x-codex-turn-state'] &&
     !inbound?.conversation &&
-    !inbound?.previous_response_id &&
-    hasSelfContainedInput(converted.body)
+    !inbound?.previous_response_id
   const memoryLane = Boolean(
-    selfContained &&
+    canRebuildSession &&
       protocol === 'openai.responses' &&
       inboundSession.session_id &&
-      !effectivePoolAccess?.legacy &&
-      !effectivePoolAccess?.isDowngraded &&
-      !jevDowngradePoolId &&
       !isAdminDiagnostic &&
-      isBusinessMemoryTurn(effectivePoolAccess?.effectivePool, req.headers) &&
+      isCodexMemoryTurn(req.headers) &&
       hasSelfContainedInput(converted.body, { crossAccount: true }),
   )
+  const downgradePoolId = jevDowngradePoolId || logBag.jev_downgrade_pool_id || null
   const memorySession = memoryLane
     ? uuidFromSeed(
         JSON.stringify([
           'codex_memory',
           historyTenant,
-          resolvedOriginPoolId,
+          downgradePoolId ? [resolvedOriginPoolId, downgradePoolId] : resolvedOriginPoolId,
           callerSession || inboundSession.session_id,
         ]),
       )
     : null
   const turn =
     history &&
-    selfContained &&
+    canRebuildSession &&
     !memoryLane &&
-    (inferBranch || callerSession || effectiveIdentity.sessionSource === 'explicit')
+    (inferBranch || callerSession || effectiveIdentity.sessionSource === 'explicit') &&
+    hasSelfContainedInput(converted.body)
       ? history.begin(
           [
             historyTenant,
@@ -1133,7 +1131,7 @@ export async function handleCodexProtocol({
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
     originPoolId: resolvedOriginPoolId,
-    jevDowngradePoolId: jevDowngradePoolId || logBag.jev_downgrade_pool_id || null,
+    jevDowngradePoolId: downgradePoolId,
     apiKeyRecord: req.apiKeyRecord || null,
     apiKeyKind: req.apiKeyKind || null,
     poolAccess: effectivePoolAccess,
