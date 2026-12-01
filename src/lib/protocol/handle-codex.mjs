@@ -1877,8 +1877,16 @@ export async function handleCodexProtocol({
           logBag.final_state = 'cancelled'
           return
         }
-        if (sw.fatalErr)
+        if (sw.fatalErr) {
+          // The quota check above proved this turn portable before attempting the scheduler switch.
+          if (
+            quotaDecision &&
+            (sw.fatalErr instanceof SchedulerUnavailableError || sw.fatalErr.code === 'scheduler_unavailable')
+          ) {
+            res._kinExternalFallback = true
+          }
           return respondCodexSchedulerError({ res, json, stats, logBag, panelDiagnostics, err: sw.fatalErr })
+        }
         break
       }
 

@@ -68,6 +68,11 @@ export function isCodexMemoryTurn(headers) {
   }
 }
 
+// Inline Codex tool declarations are portable when the namespace contains only client tools.
+function isClientTool(tool) {
+  return tool?.type === 'function' || tool?.type === 'custom'
+}
+
 export function hasSelfContainedInput(body, { crossAccount = false } = {}) {
   const input = crossAccount && typeof body.input === 'string' && body.input.length ? [body.input] : body.input
   if (
@@ -102,6 +107,18 @@ export function hasSelfContainedInput(body, { crossAccount = false } = {}) {
         ))
     )
       return false
+    if (crossAccount && item?.type === 'additional_tools') {
+      if (
+        !Array.isArray(item.tools) ||
+        !item.tools.every(
+          (tool) =>
+            isClientTool(tool) ||
+            (tool?.type === 'namespace' && Array.isArray(tool.tools) && tool.tools.every(isClientTool)),
+        )
+      )
+        return false
+      continue
+    }
     if (typeof item === 'string' || (item?.role && item.content != null && (!item.type || item.type === 'message')))
       continue
     if (['reasoning', 'compaction'].includes(item?.type) && item.encrypted_content) continue

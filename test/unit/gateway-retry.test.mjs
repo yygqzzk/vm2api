@@ -59,3 +59,22 @@ test('HTTP errors expose only the explicit gateway decision, defaulting to never
     assert.equal(headers['x-request-id'], 'execution-1')
   }
 })
+
+test('an external-only quota fallback keeps the local retry denial on the wire', () => {
+  const { json } = createRespond({ rewrite: { enabled: false } })
+  let headers
+  json(
+    {
+      _kinRequestId: 'r',
+      _kinExternalFallback: true,
+      writeHead(_s, h) {
+        headers = h
+      },
+      end() {},
+    },
+    429,
+    rejected.body,
+  )
+  assert.equal(headers['x-vm2api-retry'], 'never')
+  assert.equal(headers['x-vm2api-fallback'], 'non-vm-channel')
+})

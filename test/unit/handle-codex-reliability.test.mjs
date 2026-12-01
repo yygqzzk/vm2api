@@ -793,12 +793,33 @@ const quotaReceipt = {
   upstreamError: { stage: 'websocket_first_event', type: 'usage_limit_reached', retry_after: '180' },
 }
 
+const additionalTools = {
+  type: 'additional_tools',
+  role: 'developer',
+  tools: [
+    {
+      type: 'namespace',
+      name: 'local',
+      tools: [
+        { type: 'function', name: 'read' },
+        { type: 'custom', name: 'edit' },
+      ],
+    },
+  ],
+}
+const toolsTurn = [additionalTools, { type: 'message', role: 'user', content: 'hello' }]
+
 for (const [name, body, headers, change] of [
   ['turn state', {}, { 'x-codex-turn-state': 'state' }],
   ['previous response', { previous_response_id: 'r' }],
   ['server conversation', { conversation: 'c' }],
   ['item reference', { input: [{ type: 'item_reference', id: 'i' }] }],
   ['file reference', { input: [{ role: 'user', content: [{ type: 'input_file', file_id: 'f' }] }] }],
+  [
+    'tool with account files',
+    { input: [{ ...additionalTools, tools: [{ type: 'file_search', vector_store_ids: ['vs'] }] }, ...toolsTurn] },
+  ],
+  ['encrypted history with tools', { input: [...toolsTurn, { type: 'reasoning', encrypted_content: 'opaque' }] }],
   ['unfinished tool call', { input: [{ type: 'function_call', call_id: 'c', name: 'example', arguments: '{}' }] }],
   ['committed output', {}, {}, { committed: true }],
   ['unknown delivery', {}, {}, { upstreamSent: 'unknown' }],
@@ -842,7 +863,7 @@ test('quota text in an ordinary 400 does not penalize the account', async (t) =>
 test('when all permitted accounts reject quota before output the caller receives one 429', async (t) => {
   const seen = []
   const fx = fixture(t, {
-    body: { stream: true },
+    body: { stream: true, input: toolsTurn },
     hop: async ({ exec }) => {
       seen.push(exec.vmId)
       return quotaReceipt
@@ -851,13 +872,25 @@ test('when all permitted accounts reject quota before output the caller receives
   await handleCodexProtocol(fx.args)
   assert.equal(fx.res.statusCode, 429)
   assert.equal(fx.res.body.error.code, 'usage_limit_reached')
+  assert.equal(fx.res._kinGatewayRetry, 'next-channel')
   assert.deepEqual(fx.chunks, [])
   assert.deepEqual(seen, ['gpt-a', 'gpt-b'])
 })
 
+test('a verified quota rejection may leave VM channels when the scheduler cannot switch accounts', async (t) => {
+  const fx = fixture(t, { body: { input: toolsTurn }, hop: async () => quotaReceipt })
+  fx.args.schedulerRuntime.switchNode = async () => {
+    throw Object.assign(new Error('switch unavailable'), { code: 'scheduler_unavailable' })
+  }
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 429)
+  assert.equal(fx.res._kinExternalFallback, true)
+  assert.deepEqual(fx.chunks, [])
+})
+
 test('a streaming client sees only the replacement account response after a first-event rejection', async (t) => {
   const fx = fixture(t, {
-    body: { stream: true },
+    body: { stream: true, input: toolsTurn },
     hop: async ({ exec, onEvent }) => {
       if (exec.vmId === 'gpt-a') return quotaReceipt
       await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)

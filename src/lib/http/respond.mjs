@@ -305,7 +305,12 @@ export function createRespond(cfg, options = {}) {
     })
     if (res._kinRequestId) {
       headers['x-request-id'] = res._kinRequestId
-      if (status >= 400) headers[GATEWAY_RETRY_HEADER] = res._kinGatewayRetry || 'never'
+      if (status >= 400) {
+        headers[GATEWAY_RETRY_HEADER] = res._kinGatewayRetry || 'never'
+        if (status === 429 && headers[GATEWAY_RETRY_HEADER] === 'never' && res._kinExternalFallback) {
+          headers['x-vm2api-fallback'] = 'non-vm-channel'
+        }
+      }
     }
     if (res._kinSpecStripped) headers['x-kin-spec-stripped'] = res._kinSpecStripped
     if (body?.error?.details?.retryable === false && !Object.hasOwn(headers, 'x-should-retry')) {
