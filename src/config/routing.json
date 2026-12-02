@@ -68,13 +68,8 @@
     "max_subagents_per_session": null,
     "max_primary_sessions": null,
     "queue_max": 50,
-    "seat_grace_ms": 30000,
-    "seat_budget_reserve_pct": 0.02,
     "fallback_wait_timeout_ms": 30000,
-    "worker_health_ttl_ms": 5000,
-    "heartbeat_stale_ms": 15000,
-    "circuit_failure_threshold": 3,
-    "circuit_open_ms": 30000
+    "worker_health_ttl_ms": 5000
   },
   "failover": {
     "max_total_attempts": 12,
@@ -84,7 +79,6 @@
     "total_retry_deadline_ms": 120000,
     "stream_idle_timeout_ms": 180000,
     "queue_keepalive_delay_ms": 60000,
-    "session_queue_timeout_ms": 900000,
     "eager_tool_streaming": true
   },
   "websocket": {
@@ -99,7 +93,7 @@
     "enabled": true,
     "skip_session_gate": false,
     "catalog_client_version": "auto",
-    "user_agent": "codex_cli_rs/0.170.0 (linux x86_64)",
+    "user_agent": "auto",
     "upstream_transport": "prefer_websocket",
     "websocket": { "enabled": true },
     "client_features": { "enabled": false },
@@ -176,7 +170,6 @@
 
   "compatibility": {
     "persona_preset": "official_full",
-    "crag_persona_preset": "official_full",
     "craggemini_persona_preset": "official_full",
     "overlay_preset": "off",
     "persona_park": false,
@@ -218,18 +211,55 @@
     "intercept_warmup": true,
     "fail_closed": true,
     "run_on_start": true,
-    "real": {
-      "model": "claude-haiku-4-5",
+    "anthropic": {
+      "enabled": false,
+      "interval_sec": 600,
+      "cache_ttl_sec": 900,
+      "all_models": false,
+      "models": ["claude-haiku-4-5"],
+      "probe_all_slots": false,
       "prompt": "hello",
       "max_tokens": 64,
       "timeout_ms": 60000,
       "outbound_mode": "official",
       "vm_ids": []
     },
-    "gemini": {
-      "enabled": true,
+    "openai": {
+      "enabled": false,
+      "interval_sec": 600,
+      "cache_ttl_sec": 900,
+      "all_models": false,
+      "models": [],
+      "probe_all_slots": false,
+      "prompt": "hello",
+      "max_tokens": 64,
+      "timeout_ms": 60000,
+      "vm_ids": []
+    },
+    "google": {
+      "enabled": false,
       "interval_sec": 3600,
       "cache_ttl_sec": 5400,
+      "all_models": false,
+      "models": [],
+      "prompt": "hello",
+      "timeout_ms": 60000
+    },
+    "real": {
+      "model": "claude-haiku-4-5",
+      "prompt": "hello",
+      "max_tokens": 64,
+      "timeout_ms": 60000,
+      "outbound_mode": "official",
+      "vm_ids": [],
+      "openai_model": ""
+    },
+    "gemini": {
+      "enabled": false,
+      "interval_sec": 3600,
+      "cache_ttl_sec": 5400,
+      "all_models": false,
+      "models": [],
       "model": "",
       "prompt": "hello",
       "timeout_ms": 60000
@@ -288,7 +318,7 @@
     "default_runtime": "docker",
     "memory": "512m",
     "vcpus": 2,
-    "disk_gb": 20,
+    "disk_gb": 1,
     "cpu_model": "host",
     "smbios": {
       "manufacturer": "Dell Inc.",

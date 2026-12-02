@@ -1829,7 +1829,6 @@ async function streamGoWorkerRaw({
   deliveryMode = 'realtime',
   onEvent,
   onCommit,
-  commitEvent = isDownstreamCommitEvent,
   want1m = false,
   cacheTtl = null,
   preserveCacheBreakpoints = null,
@@ -2311,7 +2310,7 @@ async function streamGoWorkerRaw({
     }
     const shouldCommit = (event) =>
       lastError?.error?.code !== ErrorCode.SLOT_OAUTH_UNAVAILABLE &&
-      (commitEvent(event) || (!!event && event === responsesTerminal))
+      (isDownstreamCommitEvent(event) || (!!event && event === responsesTerminal))
     const publicSseLine = (line, event) => {
       if (event?.error?.code !== ErrorCode.SLOT_OAUTH_UNAVAILABLE) return line
       const { body } = mapUpstreamError(503, event)

@@ -8,7 +8,7 @@
 
 ## 当前处理策略（v1.5.014 合并后）
 
-- **移除阻塞重试的 fork 调度分流**：移除 `memoryLane`（`VM2API_CODEX_MEMORY_LANE`）、`CodexHistory` 自动增量 WS 续接以及 `quotaReplayBlocked` 拦截；Rust `scheduler/` 完整恢复上游 `v1.5.014` 实现。保留 `codex-early-sse`（`forwardLifecycle`）与 `stripIncompatibleCodexMessageIds`。
+- **完整保留上游调度与流提交策略**：已移除 `memoryLane`（`VM2API_CODEX_MEMORY_LANE`）、`CodexHistory` 自动增量 WS 续接、`quotaReplayBlocked` 拦截，以及会提前提交流的 `codex-early-sse`（`forwardLifecycle`）；`scheduler/`、`scheduler-runtime.mjs`、`go-worker-client.mjs`、`codex-kernel-client.mjs` 与 `src/config/routing.json` 完整对齐上游 `v1.5.014`，不干预上游调度算法与流提交策略；仅保留入站清洗 `stripIncompatibleCodexMessageIds`、WS 首帧结构化错误归一、切槽剥离 `x-codex-turn-state`、`websocket_connection_limit_reached` 传输层跨号转移与外层 `new-api` 网关重试头。
 - **WS 首帧结构化错误归一**：`normalizeCodexWsFirstEventError` 在 `classifyCodexFailure` 与 `ingestCodexHop` 之前运行，仅依据结构化错误码和 `upstreamError.stage === 'websocket_first_event'` 识别（不匹配普通 400 文案）：
   - `usage_limit_reached` / `insufficient_quota` → 归一为 `429`（标记 `accountQuotaRejected: true`），记录账号冷却并传递 `retry_after_sec`，随后由 `classifyCodexFailure` + `switchCodexNode` 在当前请求内自动换号。
   - `rate_limit_exceeded` / `too_many_requests`（或 WS `status === 429`）→ 归一为 `429` 并自动冷却换号。

@@ -372,7 +372,8 @@ jobs:
               mkdir -p share/wrap-cli share/crag
               cp -a image-wrap-cli/. share/wrap-cli/
               cp -a image-crag/. share/crag/
-              exec node --test test/unit/fork-codex-stream.test.mjs \
+              exec node --test test/unit/handle-codex-reliability.test.mjs \
+                test/unit/codex-slot-pool.test.mjs \
                 test/unit/codex-kernel-client.test.mjs \
                 test/unit/codex-models.test.mjs \
                 test/unit/vm-test-chat-codex.test.mjs \
