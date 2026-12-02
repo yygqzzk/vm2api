@@ -104,6 +104,31 @@ def save(file, value):
     file.chmod(0o600)
 
 
+def is_backup_candidate(path, root):
+    p = Path(path)
+    backups = (Path(root) / "backups").resolve()
+    try:
+        rel = p.resolve().relative_to(backups)
+    except ValueError:
+        return False
+    return len(rel.parts) == 2 and rel.parts[0].startswith("cutover-") and rel.parts[1] == "compose.candidate.yml"
+
+
+def resolve_compose_files(raw_files, root):
+    files = [f for f in raw_files if f]
+    require(bool(files), "Compose chain file missing")
+    last = files[-1]
+    resolved = []
+    for f in files:
+        if Path(f).is_file():
+            resolved.append(f)
+            continue
+        if f != last and is_backup_candidate(f, root):
+            continue
+        require(False, "Compose chain file missing")
+    return resolved
+
+
 class Cutover:
     def __init__(self, args):
         self.root = Path(args.root)
@@ -117,8 +142,9 @@ class Cutover:
         self.mounts = {m["Destination"]: Path(m["Source"]) for m in self.control["Mounts"] if m["Type"] == "bind"}
         self.vmroot = self.mounts["/opt/vm2api/vms"]
         self.labels = self.control["Config"]["Labels"]
-        self.compose_files = self.labels["com.docker.compose.project.config_files"].split(",")
-        require(all(Path(f).is_file() for f in self.compose_files), "Compose chain file missing")
+        self.compose_files = resolve_compose_files(
+            self.labels["com.docker.compose.project.config_files"].split(","), self.root
+        )
         env = dict(item.split("=", 1) for item in self.control["Config"]["Env"] if "=" in item)
         self.api_key = env.get("VM2API_API_KEY") or env.get("KIN_API_KEY") or ""
         require(bool(self.api_key), "Current API credential missing")
@@ -296,18 +322,40 @@ class Cutover:
             prefix += ["-f", f]
         return prefix
 
+    def base_compose_files(self):
+        files = getattr(self, "compose_files", None) or []
+        return [f for f in files if not is_backup_candidate(f, self.root)]
+
+    def candidate_compose_prefix(self):
+        base = self.base_compose_files()
+        if not base:
+            return self.compose_prefix()
+        prefix = ["docker", "compose", "-p", self.labels["com.docker.compose.project"]]
+        for f in base:
+            prefix += ["-f", f]
+        return prefix
+
     def compose_env(self):
         return {**os.environ, "VM2API_FORK_IMAGE": self.control["Config"]["Image"]}
 
     def candidate_file(self, folder):
         return folder / "compose.candidate.yml"
 
+    def current_browser_image(self):
+        if self.browser_image:
+            return self.browser_image
+        for item in self.control.get("Config", {}).get("Env") or []:
+            if item.startswith("VM2API_BROWSER_IMAGE="):
+                return item.split("=", 1)[1]
+        return None
+
     def write_candidate(self, folder):
         candidate = self.candidate_file(folder)
         require(not candidate.exists(), "Candidate compose already exists in backup folder")
         content = f"services:\n  vm2api:\n    image: {self.image}\n    pull_policy: never\n"
-        if self.browser_image:
-            content += "    environment:\n      VM2API_BROWSER_IMAGE: " + json.dumps(self.browser_image) + "\n"
+        browser_image = self.current_browser_image()
+        if browser_image:
+            content += "    environment:\n      VM2API_BROWSER_IMAGE: " + json.dumps(browser_image) + "\n"
         candidate.write_text(content)
         candidate.chmod(0o600)
         return candidate
@@ -315,9 +363,10 @@ class Cutover:
     def validate_compose(self, folder):
         candidate = self.candidate_file(folder)
         prefix = self.compose_prefix()
+        candidate_prefix = self.candidate_compose_prefix()
         env = self.compose_env()
         old = json.loads(output(prefix + ["config", "--format", "json"], cwd=self.root, env=env))
-        new = json.loads(output(prefix + ["-f", str(candidate), "config", "--format", "json"], cwd=self.root, env=env))
+        new = json.loads(output(candidate_prefix + ["-f", str(candidate), "config", "--format", "json"], cwd=self.root, env=env))
         require(new["services"]["vm2api"]["image"] == self.image, "Candidate image mismatch")
         environment = dict(new["services"]["vm2api"].get("environment", {}))
         if self.browser_image:
@@ -592,7 +641,7 @@ for (const id of IDS) {
         candidate = self.candidate_file(folder) if self.candidate_file(folder).exists() else self.write_candidate(folder)
         save(folder / "compose-environment.json", self.validate_compose(folder))
         rollback = self.rollback_script(folder)
-        prefix = self.compose_prefix() + ["-f", str(candidate)]
+        prefix = self.candidate_compose_prefix() + ["-f", str(candidate)]
         old_image = before["control"]["Image"]
         old_revision = before["control"]["Config"]["Labels"].get("org.opencontainers.image.revision")
         started = time.time()

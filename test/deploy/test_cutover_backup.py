@@ -320,6 +320,43 @@ class CutoverVerification(unittest.TestCase):
         self.assertIn('"vm-a"', run.call_args.kwargs["input"])
         self.assertEqual(len(self.cutover.api.call_args_list), 1)
 
+    def test_resolve_compose_files_skips_pruned_backup_candidates_but_requires_base_and_tail(self):
+        base = self.root / "docker-compose.yml"
+        fork = self.root / "compose.fork.yml"
+        pruned = self.root / "backups/cutover-20261130T040415Z/compose.candidate.yml"
+        tail = self.root / "backups/cutover-20261201T042050Z/compose.candidate.yml"
+        base.write_text("services: {}\n")
+        fork.write_text("services: {}\n")
+        tail.parent.mkdir(parents=True)
+        tail.write_text("services: {}\n")
+        resolved = cutover.resolve_compose_files([str(base), str(fork), str(pruned), str(tail)], self.root)
+        self.assertEqual(resolved, [str(base), str(fork), str(tail)])
+
+        self.cutover.labels = {"com.docker.compose.project": "vm2api"}
+        self.cutover.compose_files = resolved
+        self.assertEqual(
+            self.cutover.candidate_compose_prefix(),
+            ["docker", "compose", "-p", "vm2api", "-f", str(base), "-f", str(fork)],
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "Compose chain file missing"):
+            cutover.resolve_compose_files([str(base), str(self.root / "missing.yml"), str(tail)], self.root)
+        tail.unlink()
+        with self.assertRaisesRegex(RuntimeError, "Compose chain file missing"):
+            cutover.resolve_compose_files([str(base), str(fork), str(tail)], self.root)
+
+    def test_write_candidate_inherits_active_browser_image_when_not_overridden(self):
+        self.cutover.browser_image = None
+        self.cutover.control = {
+            **self.before["control"],
+            "Config": {
+                **self.before["control"]["Config"],
+                "Env": ["BASE=1", "VM2API_BROWSER_IMAGE=ghcr.io/yygqzzk/vm2api-slot-browser@sha256:active"],
+            },
+        }
+        candidate = self.cutover.write_candidate(self.root)
+        self.assertIn("ghcr.io/yygqzzk/vm2api-slot-browser@sha256:active", candidate.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
