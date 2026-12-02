@@ -11,7 +11,6 @@ import { streamGoWorker } from '../../src/lib/transport/go-worker-client.mjs'
 import { isCodexStreamCommitEvent } from '../../src/lib/transport/codex-stream-policy.mjs'
 import { handleCodexProtocol, runCodexKernelHop } from '../../src/lib/protocol/handle-codex.mjs'
 import { createRespond } from '../../src/lib/http/respond.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 const created = { type: 'response.created', response: { id: 'resp_test', status: 'in_progress', model: 'gpt-test' } }
@@ -29,7 +28,6 @@ function gate() {
 }
 
 async function fixture(t, handler) {
-  resetOpenAIAccountRuntime()
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-early-'))
   const dir = path.join(root, 'vms', 'vm-test')
   const runDir = path.join(dir, 'run')
@@ -76,7 +74,6 @@ async function fixture(t, handler) {
     server.closeAllConnections()
     await new Promise((resolve) => server.close(resolve))
     fs.rmSync(root, { recursive: true, force: true })
-    resetOpenAIAccountRuntime()
   })
   return {
     root,

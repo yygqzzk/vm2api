@@ -67,10 +67,11 @@ test('kin-proto-front UDS sidecar enforces double-gate passthrough, anti-collisi
     assert.equal(health.ok, true)
 
     // 1. Official CC + switch ON -> passthrough; spoofed oh-my-pi + switch ON -> convert
+    const sessionId = '20000000-0000-4000-a000-000000000002'
     const uid = JSON.stringify({
       device_id: 'a'.repeat(64),
       account_uuid: '10000000-0000-4000-a000-000000000001',
-      session_id: '20000000-0000-4000-a000-000000000002',
+      session_id: sessionId,
     })
     const officialHeaders = {
       'user-agent': 'claude-cli/2.1.321 (external, sdk-cli)',
@@ -86,12 +87,13 @@ test('kin-proto-front UDS sidecar enforces double-gate passthrough, anti-collisi
       'x-stainless-package-version': '0.128.0',
       'x-stainless-retry-count': '0',
       'x-stainless-timeout': '600',
-      'x-claude-code-session-id': '20000000-0000-4000-a000-000000000002',
+      'x-claude-code-session-id': sessionId,
     }
     const officialBody = {
       model: 'claude-sonnet-5-5',
       max_tokens: 1024,
       system: [
+        { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=sdk-cli;' },
         {
           type: 'text',
           text: "You are Claude Code, Anthropic's official CLI for Claude.",

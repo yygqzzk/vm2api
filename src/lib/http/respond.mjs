@@ -43,12 +43,7 @@ function collectRawBody(req, maxBytes) {
     const chunks = []
     let size = 0
     let settled = false
-    const fail = (error) => {
-      if (settled) return
-      settled = true
-      drainAndFail(req, reject, error)
-    }
-    req.on('data', (c) => {
+    const onData = (c) => {
       if (settled) return
       size += c.length
       if (size > maxBytes) {
@@ -56,13 +51,14 @@ function collectRawBody(req, maxBytes) {
         return
       }
       chunks.push(c)
-    })
-    req.on('end', () => {
+    }
+    const onEnd = () => {
       if (settled) return
       settled = true
+      cleanup()
       resolve(Buffer.concat(chunks))
-    })
-    req.on('error', (e) => {
+    }
+    const onError = (e) =>
       fail(
         makeError({
           type: ErrorType.API,
@@ -71,7 +67,36 @@ function collectRawBody(req, maxBytes) {
           status: 400,
         }),
       )
-    })
+    const onAborted = () =>
+      fail(
+        makeError({
+          type: ErrorType.API,
+          code: 'request_aborted',
+          message: 'Request stream aborted before completion',
+          status: 400,
+        }),
+      )
+    const onClose = () => {
+      if (!settled && req.complete === false) onAborted()
+    }
+    const cleanup = () => {
+      req.off?.('data', onData)
+      req.off?.('end', onEnd)
+      req.off?.('error', onError)
+      req.off?.('aborted', onAborted)
+      req.off?.('close', onClose)
+    }
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      drainAndFail(req, reject, error)
+    }
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
   })
 }
 
@@ -83,9 +108,17 @@ function collectCompressedBody(req, maxBytes, encoding) {
     let decompressedSize = 0
     let settled = false
 
+    const cleanup = () => {
+      req.off?.('data', onData)
+      req.off?.('end', onEnd)
+      req.off?.('error', onError)
+      req.off?.('aborted', onAborted)
+      req.off?.('close', onClose)
+    }
     const fail = (error) => {
       if (settled) return
       settled = true
+      cleanup()
       decompressor.destroy()
       drainAndFail(req, reject, error)
     }
@@ -107,6 +140,7 @@ function collectCompressedBody(req, maxBytes, encoding) {
     decompressor.on('end', () => {
       if (settled) return
       settled = true
+      cleanup()
       resolve(Buffer.concat(chunks))
     })
 
@@ -122,7 +156,7 @@ function collectCompressedBody(req, maxBytes, encoding) {
       )
     })
 
-    req.on('data', (chunk) => {
+    const onData = (chunk) => {
       if (settled) return
       rawSize += chunk.length
       if (rawSize > maxBytes) {
@@ -132,20 +166,21 @@ function collectCompressedBody(req, maxBytes, encoding) {
       if (!decompressor.write(chunk)) {
         req.pause()
       }
-    })
+    }
 
-    req.on('end', () => {
+    const onEnd = () => {
       if (settled) return
       if (rawSize === 0) {
         settled = true
+        cleanup()
         decompressor.destroy()
         resolve(Buffer.alloc(0))
         return
       }
       decompressor.end()
-    })
+    }
 
-    req.on('error', (e) => {
+    const onError = (e) => {
       fail(
         makeError({
           type: ErrorType.API,
@@ -154,7 +189,28 @@ function collectCompressedBody(req, maxBytes, encoding) {
           status: 400,
         }),
       )
-    })
+    }
+
+    const onAborted = () => {
+      fail(
+        makeError({
+          type: ErrorType.API,
+          code: 'request_aborted',
+          message: 'Request stream aborted before completion',
+          status: 400,
+        }),
+      )
+    }
+
+    const onClose = () => {
+      if (!settled && req.complete === false) onAborted()
+    }
+
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
   })
 }
 

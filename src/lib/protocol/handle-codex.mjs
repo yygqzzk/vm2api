@@ -4,15 +4,13 @@
  */
 import crypto from 'node:crypto'
 import path from 'node:path'
-import { isClientCancelledResult, retryAfterSeconds } from '../core/errors.mjs'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { gatewayRetryDecision, poolAdmissionRetry } from '../fork/gateway-retry.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
-import { getVm, listVms, persistCodexUsage } from '../vm/vm-registry.mjs'
-import { codexImageStats, hasSelfContainedInput, isCodexMemoryTurn, replayBinding } from './codex-history.mjs'
-import { computedUpstreamTransport, isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
+import { getVm, listVms, markUnschedulable, persistCodexUsage } from '../vm/vm-registry.mjs'
+import { isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { ownerScopeFromRequest, pinnedVmIdFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { restrictCodexClient } from './codex-restriction.mjs'
@@ -59,7 +57,7 @@ import {
   clientBlockErrorOf,
   isTrustedGateDecision,
   projectCandidateAccounts,
-  resolveRiskRepos,
+  resolveRiskReposAsync,
   runUnifiedPreDispatch,
 } from './unified-pre-dispatch.mjs'
 import {
@@ -72,7 +70,7 @@ import {
   makeProxyFetch,
   refreshCodexAccessToken,
 } from './codex-models.mjs'
-import { codexSlotAllowsModel, isCodexFailoverError } from '../pool/codex-slot-pool.mjs'
+import { classifyCodexFailure, codexSlotAllowsModel, isCodexFailoverError } from '../pool/codex-slot-pool.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
@@ -87,7 +85,6 @@ import {
   outboundSessionMode,
   resolveOutboundSessionId,
   resolveSchedulerIdentity,
-  uuidFromSeed,
 } from '../identity/identity-rewrite.mjs'
 import { clientIp } from '../pool/sticky-router.mjs'
 import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
@@ -104,7 +101,9 @@ import {
 import {
   classify503Subcategory,
   extractErrorLogFields,
+  isClientCancelledResult,
   resolveLoggedErrorCode,
+  retryAfterSeconds,
   rewriteClient503To429,
 } from '../core/errors.mjs'
 
@@ -314,25 +313,68 @@ function stripIncompatibleCodexMessageIds(input) {
   return normalized ?? input
 }
 
-// A Codex WS first-event rejection can arrive as a generic kernel HTTP 400.
-// Use the structured receipt. Model output and the human-readable message are never evidence.
-function normalizeCodexAccountQuota(result) {
+const WS_FIRST_EVENT_QUOTA_CODES = new Set(['usage_limit_reached', 'insufficient_quota'])
+const WS_FIRST_EVENT_RATE_LIMIT_CODES = new Set(['rate_limit_exceeded', 'too_many_requests'])
+const WS_FIRST_EVENT_5XX_CODES = new Set(['server_error', 'internal_error', 'overloaded', 'service_unavailable'])
+
+/**
+ * Normalize structured Codex WS first-event rejections (often wrapped as HTTP 400
+ * `upstream_status` by the kernel) before `classifyCodexFailure` and `ingestCodexHop`.
+ * Free-text messages on ordinary 400s are never matched.
+ */
+function normalizeCodexWsFirstEventError(result) {
   if (result?.ok !== false || result.transportError || isClientCancelledResult(result)) return result
   const status = Number(result.status)
   const error = result.body?.error
   const receipt = result.upstreamError
-  if (status !== 400 && status !== 429) return result
-  const typed = (value) => (value?.code || value?.type) === 'usage_limit_reached'
-  const httpQuota = typed(error)
-  const wsQuota = error?.code === 'upstream_status' && receipt?.stage === 'websocket_first_event' && typed(receipt)
-  if (!httpQuota && !wsQuota) return result
-  return {
-    ...result,
-    accountQuotaRejected: true,
-    status: 429,
-    upstreamStatus: 429,
-    body: { ...result.body, error: { ...error, code: 'usage_limit_reached' } },
+  const errCode = String(error?.code || error?.type || '')
+  const wsStage = error?.code === 'upstream_status' && receipt?.stage === 'websocket_first_event'
+  const wsCode = wsStage ? String(receipt?.code || receipt?.type || '') : ''
+  const wsStatus = wsStage ? Number(receipt?.status) || 0 : 0
+
+  if (status === 400 || status === 429) {
+    if (WS_FIRST_EVENT_QUOTA_CODES.has(errCode) || WS_FIRST_EVENT_QUOTA_CODES.has(wsCode)) {
+      const normalizedCode = WS_FIRST_EVENT_QUOTA_CODES.has(wsCode) ? wsCode : errCode
+      return {
+        ...result,
+        accountQuotaRejected: true,
+        status: 429,
+        upstreamStatus: 429,
+        body: { ...result.body, error: { ...error, code: normalizedCode } },
+      }
+    }
+    if (wsStage && (WS_FIRST_EVENT_RATE_LIMIT_CODES.has(wsCode) || wsStatus === 429)) {
+      return {
+        ...result,
+        status: 429,
+        upstreamStatus: 429,
+        body: { ...result.body, error: { ...error, code: wsCode || 'rate_limit_exceeded' } },
+      }
+    }
   }
+
+  if (status === 400 && wsStage && (WS_FIRST_EVENT_5XX_CODES.has(wsCode) || wsStatus >= 500)) {
+    const normalizedStatus = wsStatus >= 500 && wsStatus <= 599 ? wsStatus : 503
+    return {
+      ...result,
+      status: normalizedStatus,
+      upstreamStatus: normalizedStatus,
+      body: { ...result.body, error: { ...error, code: wsCode || 'server_error' } },
+    }
+  }
+
+  if (
+    status === 400 &&
+    (errCode === 'websocket_connection_limit_reached' || (wsStage && wsCode === 'websocket_connection_limit_reached'))
+  ) {
+    return {
+      ...result,
+      wsConnectionLimitReached: true,
+      body: { ...result.body, error: { ...error, code: 'websocket_connection_limit_reached' } },
+    }
+  }
+
+  return result
 }
 
 function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null, schedulerRuntime = null) {
@@ -344,7 +386,7 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   if (
     result?.accountQuotaRejected ||
     (isCodexFailoverError(result) &&
-      (Number(result?.status) === 429 || result?.body?.error?.code === 'usage_limit_reached'))
+      (Number(result?.status) === 429 || /usage_limit_reached/.test(String(result?.body?.error?.code || ''))))
   ) {
     const retry = retryAfterSeconds(
       headers['retry-after'] ?? headers['Retry-After'] ?? result.upstreamError?.retry_after,
@@ -363,9 +405,9 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   ) {
     schedulerRuntime.enqueueCodexVmTelemetry(updated, { now })
   }
-  if (!result?.accountQuotaRejected) return null
+  if (!result?.accountQuotaRejected && Number(result?.status) !== 429) return null
   const persisted = Date.parse(updated?.codex?.extra?.codex_limited_until || '') || limitedUntil
-  // Leave the scheduler's cooldown ladder active when the provider gives no reset clock.
+  if (!persisted) return null
   return {
     limitedUntil: new Date(persisted).toISOString(),
     retryAfterSec: resetAt || persisted > limitedUntil ? Math.max(1, Math.ceil((persisted - now) / 1000)) : undefined,
@@ -395,11 +437,7 @@ export function isRetryableCodexTransport(result) {
 }
 
 export function isCodexGrantDead(result) {
-  if (!result || result.ok === true) return false
-  const status = Number(result.status) || 0
-  if (status !== 401 && status !== 403) return false
-  const hay = `${result.body?.error?.code || ''} ${result.body?.error?.message || ''} ${result.error_code || ''}`
-  return /token_revoked|invalidated oauth token|token has been revoked|oauth_revoked/i.test(hay)
+  return classifyCodexFailure(result)?.grantDead === true
 }
 
 /**
@@ -410,34 +448,7 @@ export function isCodexGrantDead(result) {
  * one rotation recovers the in-flight request too.
  */
 export function isCodexTokenExpired(result) {
-  if (!result || result.ok === true) return false
-  if (Number(result.status) !== 401) return false
-  if (isCodexGrantDead(result)) return false
-  const hay = `${result.body?.error?.message || ''} ${result.body?.error?.code || ''} ${result.error || ''}`
-  return /token is expired|authentication token is expired|expired access token/i.test(hay)
-}
-
-export function codexFailureHold(result, now = Date.now()) {
-  if (!result || result.ok === true || result.committed === true) return null
-  const status = Number(result.status) || 0
-  const code = String(result.body?.error?.code || result.error_code || '')
-  const message = String(result.body?.error?.message || result.error || '')
-  if (status === 400 || status === 422) return null
-  if (
-    /content_policy|refusal|usage_policy|guard|tool_arguments_mismatch|upstream_protocol_error/i.test(
-      `${code} ${message}`,
-    )
-  )
-    return null
-  if (status === 401) {
-    if (isCodexGrantDead(result)) return { until: Number.MAX_SAFE_INTEGER, reason: 'oauth_revoked' }
-    return { until: now + 5 * 60_000, reason: 'oauth_401' }
-  }
-  if (status === 403) return { until: now + 5 * 60_000, reason: 'permission_denied' }
-  if (status === 429) return { until: now + 60_000, reason: 'rate_limited' }
-  if (status === 408 || status >= 500) return { until: now + 30_000, reason: 'upstream_5xx' }
-  if (result.transportError === true || status === 0) return { until: now + 30_000, reason: 'transport_error' }
-  return null
+  return classifyCodexFailure(result)?.tokenExpired === true
 }
 
 function normalizeServiceTier(raw) {
@@ -515,26 +526,63 @@ function deterministicUuidFromSeed(seed) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
 }
 
-function buildCodexFailureReport(result) {
+function parseRetryAfterSec(headers) {
+  const retryHdr = Number(headers?.['retry-after'] ?? headers?.['Retry-After'])
+  return Number.isFinite(retryHdr) && retryHdr > 0 ? Math.max(1, Math.ceil(retryHdr)) : undefined
+}
+
+function persistCodexSlotFailure(projectRoot, vmId, result, cls, rt = null) {
+  if (!projectRoot || !vmId || !cls) return
+  const status = Number(result?.status) || 0
+  const desc = result?.body?.error?.message || result?.body?.error?.code || result?.error || null
+  if (cls.grantDead) {
+    try {
+      persistCodexCredentialState(projectRoot, vmId, { error: 'oauth_revoked' })
+      markCodexGrantDead(projectRoot, vmId, { description: desc, status })
+      rt?.enqueueTelemetry?.([
+        {
+          node_key: formatNodeKey('codex_vm', vmId),
+          schedulable: false,
+          unschedulable_reason: 'oauth_revoked',
+        },
+      ])
+    } catch {}
+    return
+  }
+  if (cls.organizationDisabled) {
+    try {
+      markUnschedulable(projectRoot, vmId, 'organization_disabled', {
+        message: desc ? String(desc).slice(0, 300) : null,
+        upstream: status || null,
+      })
+      rt?.enqueueTelemetry?.([
+        {
+          node_key: formatNodeKey('codex_vm', vmId),
+          schedulable: false,
+          unschedulable_reason: 'organization_disabled',
+        },
+      ])
+    } catch {}
+  }
+}
+
+function buildCodexFailureReport(result, opts = {}) {
   const httpStatus = Number(result?.status) || 0
   const code = String(result?.body?.error?.code || result?.error_code || result?.error || '').trim()
   const msg = String(result?.body?.error?.message || result?.error || '').trim()
-  let errorClass
-  if (result?.grantDead === true || isCodexGrantDead(result)) {
-    errorClass = 'permanent_ban'
-  } else if (code === 'usage_limit_reached') {
-    errorClass = 'quota_exhausted'
-  } else {
-    errorClass = classifyErrorClass({
-      status: httpStatus,
-      errorCode: code,
-      reason: msg,
-      isTransport: Boolean(result?.transportError) || httpStatus === 0,
-      isTimeout: httpStatus === 408 || httpStatus === 504 || code === 'upstream_timeout',
-    })
-  }
-  const retryHdr = Number(result?.headers?.['retry-after'] ?? result?.headers?.['Retry-After'])
-  const retryAfterSec = Number.isFinite(retryHdr) && retryHdr > 0 ? Math.max(1, Math.ceil(retryHdr)) : undefined
+  const cls = classifyCodexFailure(result, opts)
+  const errorClass =
+    result?.accountQuotaRejected || code === 'usage_limit_reached'
+      ? 'quota_exhausted'
+      : cls?.errorClass ||
+        classifyErrorClass({
+          status: httpStatus,
+          errorCode: code,
+          reason: msg,
+          isTransport: Boolean(result?.transportError) || httpStatus === 0,
+          isTimeout: httpStatus === 408 || httpStatus === 504 || code === 'upstream_timeout',
+        })
+  const retryAfterSec = parseRetryAfterSec(result?.headers)
   return {
     http_status: httpStatus,
     error_class: errorClass,
@@ -697,15 +745,7 @@ export function reasoningHistoryFallback(args, result) {
   if (!keep.size || keep.size === history.length) return null
   const nextBody = { ...body, input: body.input.filter((item, i) => !encrypted(item) || keep.has(i)) }
   return {
-    args: {
-      ...args,
-      body: nextBody,
-      envelope: {
-        ...args.envelope,
-        body: nextBody,
-        ...(args.envelope?.options?.ws_replay && { options: { ...args.envelope.options, ws_replay: {} } }),
-      },
-    },
+    args: { ...args, body: nextBody, envelope: { ...args.envelope, body: nextBody } },
     info: {
       original_array_bytes: originalBytes,
       retained_array_bytes: retainedBytes,
@@ -780,8 +820,6 @@ export async function handleCodexProtocol({
   allowQueue = undefined,
   schedulerRuntime = null,
   cfg = null,
-  history = null,
-  historyTenant = '',
 }) {
   const pfMode = protoFrontMode()
   const codex = normalizeCodexRouting(routing.codex)
@@ -930,7 +968,7 @@ export async function handleCodexProtocol({
 
   // Enforce pre-dispatch JEV BEFORE Rust `acquireNode` so blocked requests reserve zero slots.
   if (!isTrustedGateDecision(preDispatchDecision || req?._preDispatchDecision) && settings) {
-    const riskState = resolveRiskRepos({ settings, refusalGuards, refusalDevices, refusalSessions })
+    const riskState = await resolveRiskReposAsync({ settings, refusalGuards, refusalDevices, refusalSessions })
     const candidateAccounts = projectCandidateAccounts({
       projectRoot,
       keyScope,
@@ -971,6 +1009,18 @@ export async function handleCodexProtocol({
       const clientErr = clientBlockErrorOf(decision)
       return json(res, clientErr.status, clientErr.body)
     }
+    if (decision.intercept && !logBag.intercept) logBag.intercept = decision.intercept
+    if (decision.action === 'downgrade' && decision.route) {
+      logBag.risk_route = decision.route
+    }
+    if (decision.action === 'downgrade' && decision.jev_downgrade_pool_id) {
+      logBag.jev_downgrade_pool_id = decision.jev_downgrade_pool_id
+    }
+    if (decision.jev_passed) {
+      logBag._jevPassed = true
+      if (decision.jev_state) logBag._jevPassState = decision.jev_state
+      if (decision.scores) logBag._jevPassScores = decision.scores
+    }
   }
 
   const preCheck = validateCodexPreconditions({
@@ -1010,9 +1060,7 @@ export async function handleCodexProtocol({
     pfMode === 'go' &&
     (protocol === 'anthropic.messages' || protocol === 'google.gemini' || (protocol === 'openai.completions' && stream))
   const inboundSession = sessionFrom(req, converted.body)
-  const stateBound = Boolean(
-    inboundSession.previous_response_id || headerString(req.headers, 'x-codex-turn-state') || preCheck.pin,
-  )
+  const stateBound = Boolean(inboundSession.previous_response_id || preCheck.pin)
   const sessionMode = outboundSessionMode(routing)
   const callerSession = extractCallerSession({
     inbound: converted.body,
@@ -1021,7 +1069,6 @@ export async function handleCodexProtocol({
   })
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
-  const stickyBody = body || converted.body || inbound || {}
   const hop = ops.streamCodexKernel || streamCodexKernel
   const writeCfg = ops.writeCodexKernelConfig || writeCodexKernelConfig
   const ensure = ops.ensureCodexKernel || ensureCodexKernel
@@ -1050,79 +1097,6 @@ export async function handleCodexProtocol({
   const input = Array.isArray(converted.body.input)
     ? stripIncompatibleCodexMessageIds(converted.body.input)
     : converted.body.input
-  const inferBranch =
-    !callerSession &&
-    !req._responsesWsReplay &&
-    !effectiveIdentity.isEphemeralProbe &&
-    ['derived_multi_turn', 'derived_first_turn', 'generated_random'].includes(effectiveIdentity.sessionSource)
-  const canRebuildSession =
-    historyTenant &&
-    !stateBound &&
-    (!req._responsesWsReplay || (callerSession && !req._responsesWsReplay.previous_response_id)) &&
-    (protocol === 'openai.responses' || protocol === 'openai.chat') &&
-    !inbound?.background &&
-    inbound?.generate !== false &&
-    inbound?.store !== true &&
-    !inbound?.turn_state &&
-    !inbound?.client_metadata?.['x-codex-turn-state'] &&
-    !inbound?.conversation &&
-    !inbound?.previous_response_id
-  const memoryLane = Boolean(
-    canRebuildSession &&
-      protocol === 'openai.responses' &&
-      inboundSession.session_id &&
-      !isAdminDiagnostic &&
-      isCodexMemoryTurn(req.headers) &&
-      hasSelfContainedInput(converted.body, { crossAccount: true }),
-  )
-  const downgradePoolId = jevDowngradePoolId || logBag.jev_downgrade_pool_id || null
-  const memorySession = memoryLane
-    ? uuidFromSeed(
-        JSON.stringify([
-          'codex_memory',
-          historyTenant,
-          downgradePoolId ? [resolvedOriginPoolId, downgradePoolId] : resolvedOriginPoolId,
-          callerSession || inboundSession.session_id,
-        ]),
-      )
-    : null
-  const turn =
-    history &&
-    canRebuildSession &&
-    !memoryLane &&
-    (inferBranch || callerSession || effectiveIdentity.sessionSource === 'explicit') &&
-    hasSelfContainedInput(converted.body)
-      ? history.begin(
-          [
-            historyTenant,
-            resolvedOriginPoolId,
-            jevDowngradePoolId,
-            converted.body.model,
-            effectiveIdentity.machineId,
-            inferBranch ? null : callerSession || effectiveIdentity.sessionId,
-          ],
-          input,
-          inferBranch,
-        )
-      : null
-  const branchId = memorySession || turn?.sessionId
-  const historyMetrics = codexImageStats(input)
-  if (turn?.sessionId) historyMetrics.branch_reused = turn.matchedBranch
-  historyMetrics.work_class = memoryLane ? 'memory' : 'interactive_or_unclassified'
-  logBag.hop_meta = { ...logBag.hop_meta, codex_history: historyMetrics }
-  const stickyKeys =
-    !branchId && typeof stickyRouter?.collectPoolKeys === 'function'
-      ? stickyRouter.collectPoolKeys(req, stickyBody, { platform: 'openai' }) || []
-      : []
-  if (stickyKeys.length > 0 && typeof stickyRouter?.prewarmKeys === 'function') {
-    await stickyRouter.prewarmKeys(stickyKeys)
-  }
-  const stickyKey =
-    (!branchId && typeof stickyRouter?.extractPoolKey === 'function'
-      ? stickyRouter.extractPoolKey(req, stickyBody, { platform: 'openai' })
-      : null) ||
-    stickyKeys[0] ||
-    null
   const isManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
   const resolvedAllowedNodeKeys =
     !isManagedPool && Array.isArray(preCheck.scope?.allowed_vms) && preCheck.scope.allowed_vms.length > 0
@@ -1131,7 +1105,7 @@ export async function handleCodexProtocol({
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
     originPoolId: resolvedOriginPoolId,
-    jevDowngradePoolId: downgradePoolId,
+    jevDowngradePoolId: jevDowngradePoolId || logBag.jev_downgrade_pool_id || null,
     apiKeyRecord: req.apiKeyRecord || null,
     apiKeyKind: req.apiKeyKind || null,
     poolAccess: effectivePoolAccess,
@@ -1142,14 +1116,14 @@ export async function handleCodexProtocol({
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
-    sessionId: branchId || effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
-    sessionIdSource: memoryLane
-      ? 'codex_memory'
-      : branchId
-        ? 'history_prefix'
-        : effectiveIdentity?.sessionSource || null,
+    sessionId: effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
+    sessionIdSource: effectiveIdentity?.sessionSource || null,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
-    isEphemeralProbe: !memoryLane && Boolean(effectiveIdentity?.isEphemeralProbe),
+    isEphemeralProbe: Boolean(effectiveIdentity?.isEphemeralProbe),
+    // Previous-response continuations must retain FIFO ordering on every attempt.
+    ...(codex.skip_session_gate && !body?.previous_response_id && !inboundSession.previous_response_id
+      ? { skipSessionGate: true }
+      : {}),
     noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),
     isAdminDiagnostic: isAdminDiagnostic !== undefined ? Boolean(isAdminDiagnostic) : Boolean(preCheck.pin),
     pinNodeKey: preCheck.pin ? formatNodeKey('codex_vm', preCheck.pin) : null,
@@ -1172,7 +1146,6 @@ export async function handleCodexProtocol({
   let commitPromise = null
   let releaseLocalInFlight = null
   let last = null
-  let quotaReplayBlocked = false
   let gatewayOutcomeUnknown = false
   let hops = 0
   let attempts = 0
@@ -1206,7 +1179,6 @@ export async function handleCodexProtocol({
 
   try {
     let acquired
-    const acquireStart = Date.now()
     try {
       acquired = await rt.acquireNode(
         { ...baseAcquireParams, attemptNo: 1, excludeNodes: [...excludedNodeKeys] },
@@ -1217,18 +1189,10 @@ export async function handleCodexProtocol({
         logBag.final_state = 'cancelled'
         return
       }
-      if (err?.code === 'session_queue_timeout') {
-        historyMetrics.scheduler_request_id = err.schedulerRequestId ?? baseAcquireParams.requestId
-        const holder = err.rawBody?.error?.gate_holder
-        if (holder) historyMetrics.gate_holder = holder
-        historyMetrics.acquire_elapsed_ms = Date.now() - acquireStart
-      }
       res._kinGatewayRetry = stateBound ? 'never' : poolAdmissionRetry(formatSchedulerError(err).code)
       return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
 
-    historyMetrics.scheduler_request_id = acquired._request?.request_id ?? baseAcquireParams.requestId
-    historyMetrics.session_gate_wait_ms = acquired.session_gate_wait_ms ?? null
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
     activeStoodIn = acquired.stood_in === true
@@ -1374,53 +1338,19 @@ export async function handleCodexProtocol({
       let streamedImageUsage = null
       let conversionError = null
       const attemptStartedAt = Date.now()
-      const stickyBound =
-        stickyKey && typeof stickyRouter?.resolve === 'function' ? stickyRouter.resolve(stickyKey) : null
-      const borrowedSlot = activeStoodIn && Boolean(stickyBound?.vmId && stickyBound.vmId !== vm.id)
       const sessionOptions = {
-        boundSessionId: borrowedSlot ? '' : stickyBound?.sessionId || '',
-        boundVmId: borrowedSlot ? '' : stickyBound?.vmId || '',
         vmId: vm.id,
         accountId: vm.id,
         firstUserIdentity,
         clientIp: clientIp(req),
         userAgent: req.headers?.['user-agent'] || '',
-        epoch:
-          borrowedSlot && stickyBound?.sessionId
-            ? JSON.stringify([
-                'codex-borrow',
-                stickyKey,
-                stickyBound.vmId,
-                stickyBound.sessionId,
-                stickyBound.generation || 0,
-                vm.id,
-              ])
-            : `${attemptStartedAt}:${vm.id}:${hops}`,
+        epoch: `${activeStoodIn ? 'standin' : 'vm'}:${vm.id}`,
       }
-      const outboundSessionId = branchId
-        ? uuidFromSeed(JSON.stringify([branchId, vm.id]))
-        : sessionMode === 'passthrough'
+      const outboundSessionId =
+        sessionMode === 'passthrough'
           ? inboundSession.session_id ||
             resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: 'passthrough', officialClient: true })
           : resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: sessionMode })
-      // Outbound session_id ledger only (Rust kin-scheduler owns inbound routing & SessionGate).
-      // Stand-in hops never overwrite the pinned home's outbound session.
-      if (outboundSessionId && stickyKeys.length > 0 && !activeStoodIn && typeof stickyRouter?.bind === 'function') {
-        const replaceSession = Boolean(stickyBound?.vmId && stickyBound.vmId !== vm.id)
-        for (const key of stickyKeys) {
-          const prev = stickyRouter.resolve?.(key) || null
-          stickyRouter.bind(
-            key,
-            { accountId: vm.id, vmId: vm.id, sessionId: outboundSessionId },
-            {
-              countHit: false,
-              ...(prev ? { ifGeneration: prev.generation || 0 } : {}),
-              replaceSession,
-              allowMove: true,
-            },
-          )
-        }
-      }
       const session = {
         session_id: outboundSessionId,
         previous_response_id: inboundSession.previous_response_id,
@@ -1430,12 +1360,11 @@ export async function handleCodexProtocol({
       let outboundBody = applyCodexRebuildBody(
         { ...converted.body, input, ...(compatibleTools && { tools: compatibleTools }), stream: true },
         outboundSessionId,
-        memoryLane ? 'rebuild' : sessionMode,
+        sessionMode,
       )
       const outboundHeaders = codexKernelHeaders(req.headers, outboundBody, session)
-      if (memoryLane) {
-        if (outboundHeaders['thread-id']) outboundHeaders['thread-id'] = outboundSessionId
-        if (outboundBody.thread_id) outboundBody.thread_id = outboundSessionId
+      if (switches > 0 || activeStoodIn) {
+        delete outboundHeaders['x-codex-turn-state']
       }
       if (captureOutbound) logBag.outbound_body = outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)
@@ -1444,18 +1373,9 @@ export async function handleCodexProtocol({
       const hopExec = ready?.health
         ? { ...execFor(projectRoot, vm), workerStatus: ready.health, _codexInFlightTracked: true }
         : { ...execFor(projectRoot, vm), _codexInFlightTracked: true }
-      const autoReplay = turn && computedUpstreamTransport(routing) === 'prefer_websocket'
-      const binding = autoReplay
-        ? replayBinding(outboundBody, vm.id, logBag.usage_account_id, logBag.resolved_pool_id, outboundHeaders)
-        : null
-      let wsReplay =
-        req._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
-      if (binding) {
-        wsReplay = turn.receipt?.binding === binding ? { previous_response_id: turn.receipt.id } : {}
-      }
+      const wsReplay =
+        req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
       const recordTimingAttempt = (attemptResult) => {
-        historyMetrics.upstream_request_bytes = attemptResult?.turnTiming?.request_bytes ?? null
-        historyMetrics.request_mode = attemptResult?.turnTiming?.request_mode ?? null
         gatewayOutcomeUnknown ||=
           upstreamSentOf(attemptResult) === 'unknown' || gatewayRetryDecision(attemptResult) === 'outcome-unknown'
         const firstTextMs = Number.isFinite(attemptResult?.firstTokenAt)
@@ -1560,7 +1480,7 @@ export async function handleCodexProtocol({
               res.write(named)
             }
           },
-        }).then(normalizeCodexAccountQuota)
+        }).then(normalizeCodexWsFirstEventError)
 
       const runAttempt = async () => {
         let result = await runHop()
@@ -1582,7 +1502,6 @@ export async function handleCodexProtocol({
         ) {
           compatibleTools = codexCompatibleFunctionTools(outboundBody.tools)
           if (compatibleTools) {
-            if (autoReplay) wsReplay = {}
             attempts += 1
             logBag.attempt_count += 1
             outboundBody = { ...outboundBody, tools: compatibleTools }
@@ -1692,22 +1611,6 @@ export async function handleCodexProtocol({
       const delivered = !policyRefusal && !conversionError && result?.ok
 
       if (delivered) {
-        if (
-          turn &&
-          result.terminalState === 'verified' &&
-          result.body?.status === 'completed' &&
-          !gone.signal.aborted
-        ) {
-          const canRemember =
-            binding &&
-            result.turnTiming?.transport === 'websocket' &&
-            !compatibleTools &&
-            !result.reasoning_history_retried &&
-            typeof result.body.id === 'string' &&
-            result.body.id.length > 0 &&
-            result.body.id.length <= 256
-          turn.finish(result.body.output, canRemember ? { binding, id: result.body.id } : null)
-        }
         const serviceTier = normalizeServiceTier(outboundBody.service_tier)
         logBag.upstream_service_tier = responseServiceTier
         const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: serviceTier } : usage)
@@ -1790,64 +1693,46 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      if (!policyRefusal && (result?.grantDead === true || isCodexGrantDead(result))) {
-        try {
-          persistCodexCredentialState(projectRoot, vm.id, { error: 'oauth_revoked' })
-          markCodexGrantDead(projectRoot, vm.id, {
-            description: result?.body?.error?.message || result?.body?.error?.code || null,
-            status: Number(result.status) || 0,
-          })
-          rt.enqueueTelemetry?.([
-            {
-              node_key: formatNodeKey('codex_vm', vm.id),
-              schedulable: false,
-              unschedulable_reason: 'oauth_revoked',
-            },
-          ])
-        } catch {}
+      const failureCls = policyRefusal ? null : classifyCodexFailure(result)
+      if (failureCls?.grantDead || failureCls?.organizationDisabled) {
+        persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt)
       }
 
-      if (policyRefusal && policyRefusal !== 'upstream:billing_refusal') {
+      if (policyRefusal) {
         if (!gone.signal.aborted) recordFinal400?.(result)
         await releaseActiveLeaseNow({ outcome: 'ok', http_status: Number(result?.status) || 400 })
         stats.errors++
-        const error = upstreamRiskClientError(policyRefusal, res._kinRequestId)
+        const error = upstreamRiskClientError(
+          policyRefusal,
+          res._kinRequestId,
+          logBag._riskPolicy || null,
+          logBag._riskPunishment,
+        )
+        logBag.final_state = 'refusal_guard'
         logBag.error_code = error.body.error.code
+        logBag.error_message = logBag.error_message || result?.body?.error?.message || error.body.error.message
         logBag.upstream_status = result?.status ?? null
         if (!res.headersSent && !hopEmitted) return json(res, error.status, error.body)
-        if (protocol === 'anthropic.messages') res.write(buildAnthropicSseError(error.body.error))
-        else if (protocol !== 'openai.responses') res.write(`data: ${JSON.stringify(error.body)}\n\n`)
+        if (protocol === 'anthropic.messages') {
+          res.write(buildAnthropicSseError(error.body.error))
+        } else if (protocol === 'openai.responses') {
+          const { code, message, param = null } = error.body.error
+          res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', code, message, param })}\n\n`)
+        } else {
+          res.write(`data: ${JSON.stringify(error.body)}\n\n`)
+        }
         return res.end()
       }
 
       const failureReport = buildCodexFailureReport(result)
-      let quotaDecision
-      if (quotaPark) {
-        if (quotaPark.retryAfterSec) failureReport.retry_after_sec = quotaPark.retryAfterSec
-        quotaDecision = { limited_until: quotaPark.limitedUntil, action: 'exhausted' }
-        codexTimingAttempts.at(-1).account_quota = quotaDecision
-        if (res.headersSent || hopEmitted || result.committed) quotaDecision.action = 'committed'
-        else if (
-          stateBound ||
-          req._responsesWsReplay?.previous_response_id ||
-          inbound?.conversation ||
-          inbound?.previous_response_id ||
-          inbound?.turn_state ||
-          inbound?.client_metadata?.['x-codex-turn-state'] ||
-          converted.body.turn_state ||
-          converted.body.client_metadata?.['x-codex-turn-state'] ||
-          !hasSelfContainedInput(converted.body, { crossAccount: true })
-        )
-          quotaDecision.action = 'state_bound'
-        else if (
-          policyRefusal ||
-          upstreamSentOf(result) === 'unknown' ||
-          gone.signal.aborted ||
-          gatewayOutcomeUnknown ||
-          gatewayRetryDecision(result) !== 'next-channel'
-        )
-          quotaDecision.action = 'unsafe_to_replay'
-        quotaReplayBlocked = quotaDecision.action !== 'exhausted'
+      if (quotaPark?.retryAfterSec && failureReport.retry_after_sec == null) {
+        failureReport.retry_after_sec = quotaPark.retryAfterSec
+      }
+      if (quotaPark?.limitedUntil && codexTimingAttempts.length > 0) {
+        codexTimingAttempts.at(-1).account_quota = {
+          limited_until: quotaPark.limitedUntil,
+          action: res.headersSent || hopEmitted || result?.committed ? 'committed' : 'exhausted',
+        }
       }
       if (res.headersSent || hopEmitted) {
         if (!gone.signal.aborted) recordFinal400?.(result)
@@ -1867,10 +1752,12 @@ export async function handleCodexProtocol({
         return json(res, result?.status >= 400 ? result.status : 502, result?.body)
       }
 
-      if (!policyRefusal && !quotaReplayBlocked && isCodexFailoverError(result)) {
+      if (!policyRefusal && failureCls?.failoverable) {
         const sw = await switchCodexNode(failureReport)
         if (sw.ok) {
-          if (quotaDecision) quotaDecision.action = 'switched'
+          if (quotaPark?.limitedUntil && codexTimingAttempts.length > 0 && codexTimingAttempts.at(-1).account_quota) {
+            codexTimingAttempts.at(-1).account_quota.action = 'switched'
+          }
           continue
         }
         if (sw.aborted) {
@@ -1878,9 +1765,10 @@ export async function handleCodexProtocol({
           return
         }
         if (sw.fatalErr) {
-          // The quota check above proved this turn portable before attempting the scheduler switch.
           if (
-            quotaDecision &&
+            result?.accountQuotaRejected &&
+            !stateBound &&
+            !gatewayOutcomeUnknown &&
             (sw.fatalErr instanceof SchedulerUnavailableError || sw.fatalErr.code === 'scheduler_unavailable')
           ) {
             res._kinExternalFallback = true
@@ -1891,7 +1779,7 @@ export async function handleCodexProtocol({
       }
 
       await releaseActiveLeaseNow({
-        outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+        outcome: failureCls?.refusal ? 'ok' : failureReport.error_class === 'timeout' ? 'timeout' : 'error',
         http_status: failureReport.http_status || undefined,
         error_class: failureReport.error_class,
         error_signature: failureReport.error_signature,
@@ -1940,14 +1828,16 @@ export async function handleCodexProtocol({
   }
   logBag.error_message ||= sub503?.rootCause || last?.body?.error?.message || null
   logBag.upstream_status = last?.status || 0
+  const outboundStatus =
+    last?.wsConnectionLimitReached && !last.committed && !gatewayOutcomeUnknown ? 503 : last?.status || 502
   res._kinGatewayRetry = gatewayRetryDecision(
-    { ...last, gatewayOutcomeUnknown },
-    { stateBound: stateBound || quotaReplayBlocked },
+    { ...last, status: outboundStatus, gatewayOutcomeUnknown },
+    { stateBound },
   )
   return sendCodexError(
     res,
     json,
-    last?.status || 502,
+    outboundStatus,
     last?.body || { error: { type: 'api_error', code: 'codex_upstream' } },
     { panelDiagnostics },
   )
@@ -2069,6 +1959,12 @@ async function postCodexJson({
   if (!creds.access && !creds.refresh) return { status: 0, error: 'no_oauth_token' }
   let out = creds.access ? await send(creds.access) : { status: 401 }
   if (out.status === 401 || out.status === 403) {
+    const preCls = classifyCodexFailure(
+      { status: out.status, body: parseJson(out.text), error: out.error },
+      { allow402Failover: true, failoverAny5xx: true },
+    )
+    if (preCls?.grantDead) return { ...out, grantDead: true }
+    if (preCls?.organizationDisabled || preCls?.refusal || preCls?.proxyEdgeForbidden) return out
     const access = await refreshSearchAccess(projectRoot, vm, creds.access, { proxyUrl, fetchImpl, refresh })
     if (typeof access === 'string' && access.startsWith('grant-dead:')) {
       try {
@@ -2087,21 +1983,114 @@ function postCodexSearch(args) {
 }
 
 function isSearchFailover(out) {
-  const status = Number(out?.status) || 0
-  return status === 0 || status === 401 || status === 402 || status === 403 || status === 429 || status >= 500
+  return Boolean(
+    classifyCodexFailure(
+      {
+        ok: Number(out?.status) >= 200 && Number(out?.status) < 300,
+        status: out?.status,
+        body: out?.body ?? parseJson(out?.text),
+        headers: out?.headers,
+        error: out?.error,
+        grantDead: out?.grantDead,
+      },
+      { allow402Failover: true, failoverAny5xx: true },
+    )?.failoverable,
+  )
 }
 
-export function parkCodexGrantDeadIfHit(projectRoot, vmId, last) {
-  if (Number(last?.status) !== 401) return
-  const parsed = parseJson(last.text)
-  if (!isCodexGrantDead({ ok: false, status: last.status, body: parsed || null })) return
-  try {
-    persistCodexCredentialState(projectRoot, vmId, { error: 'oauth_revoked' })
-    markCodexGrantDead(projectRoot, vmId, {
-      description: parsed?.error?.message || parsed?.error?.code || null,
+export function parkCodexGrantDeadIfHit(projectRoot, vmId, last, schedulerRuntime = null) {
+  const status = Number(last?.status) || 0
+  const parsed = last?.body && typeof last.body === 'object' ? last.body : parseJson(last?.text)
+  const result = {
+    ok: status >= 200 && status < 300,
+    status,
+    body: parsed || null,
+    error: last?.error,
+    grantDead: last?.grantDead,
+  }
+  const cls = classifyCodexFailure(result, { allow402Failover: true, failoverAny5xx: true })
+  if (cls?.grantDead || cls?.organizationDisabled) {
+    persistCodexSlotFailure(projectRoot, vmId, result, cls, schedulerRuntime)
+  }
+  return cls
+}
+
+async function sendCodexEndpointResponse({
+  req,
+  res,
+  json,
+  reject,
+  stats,
+  logBag,
+  gone,
+  redaction,
+  recordFinal400,
+  last,
+  routeLabel,
+}) {
+  if (!last || !last.status) {
+    logBag.final_state = 'upstream_error'
+    return reject(502, 'api_error', last?.error || 'upstream_transport', `Codex ${routeLabel} upstream request failed`)
+  }
+  const payload = parseJson(last.text)
+  const cls = classifyCodexFailure(
+    {
+      ok: last.status < 400,
       status: last.status,
+      body: payload ?? last.text,
+      error: last.error,
+      grantDead: last.grantDead,
+    },
+    { allow402Failover: true, failoverAny5xx: true },
+  )
+  if ((last.status === 400 || cls?.refusal) && !gone.signal.aborted) {
+    recordFinal400?.({
+      ok: false,
+      status: last.status,
+      upstreamStatus: last.status,
+      body: payload ?? last.text,
     })
-  } catch {}
+  }
+  const panelDiagnostics = isCodexPanelDiagnostics(req)
+  if (payload === undefined) {
+    if (last.status === 503) {
+      stats.errors++
+      logBag.final_state = 'upstream_error'
+      logBag.error_code = 'upstream_503'
+      return sendCodexError(
+        res,
+        json,
+        503,
+        {
+          error: {
+            type: 'api_error',
+            code: 'upstream_503',
+            message: String(last.text || 'Upstream service unavailable').slice(0, 300),
+          },
+        },
+        { panelDiagnostics, retryAfterSec: parseRetryAfterSec(last.headers) },
+      )
+    }
+    logBag.final_state = 'upstream_error'
+    return reject(
+      502,
+      'api_error',
+      'upstream_invalid_body',
+      `Codex ${routeLabel} upstream answered ${last.status} without JSON`,
+    )
+  }
+  logBag.final_state = last.status < 300 ? 'verified' : 'upstream_error'
+  if (last.status >= 400) {
+    stats.errors++
+    logBag.error_code = payload?.error?.code || cls?.reason || `upstream_${last.status}`
+  } else if (routeLabel === 'images' && payload?.usage && typeof payload.usage === 'object') {
+    logBag.image_usage = payload.usage
+  }
+  const responseBody = redaction ? await restoreJsonValue(payload, redaction) : payload
+  return sendCodexError(res, json, last.status, responseBody, {
+    panelDiagnostics,
+    retryAfterSec: parseRetryAfterSec(last.headers),
+  })
 }
 
 function parseJson(text) {
@@ -2239,6 +2228,7 @@ export async function handleCodexSearch({
         logBag.final_state = 'cancelled'
         return
       }
+      res._kinGatewayRetry = preCheck.pin ? 'never' : poolAdmissionRetry(formatSchedulerError(err).code)
       return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
     activeLeaseId = acquired.lease_id
@@ -2299,33 +2289,26 @@ export async function handleCodexSearch({
       logBag.usage_account_id = openaiUsageAccountId(last.accountId)
       logBag.upstream_status = last.status || null
       const parsedBody = parseJson(last.text)
-      ingestCodexHop(
-        projectRoot,
-        vm.id,
-        {
-          ok: last.status >= 200 && last.status < 300,
-          status: last.status,
-          headers: last.headers || {},
-          body: parsedBody,
-        },
-        Date.now(),
-        normalizeCodexRouting(routing.codex).quota,
-        rt,
-      )
-      parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
+      const attemptResult = {
+        ok: last.status >= 200 && last.status < 300,
+        status: last.status,
+        headers: last.headers || {},
+        body: parsedBody,
+        error: last.error,
+        grantDead: last.grantDead,
+      }
+      ingestCodexHop(projectRoot, vm.id, attemptResult, Date.now(), normalizeCodexRouting(routing.codex).quota, rt)
+      const searchCls = parkCodexGrantDeadIfHit(projectRoot, vm.id, attemptResult, rt)
 
-      if (!isSearchFailover(last)) {
+      if (!searchCls?.failoverable) {
         await rt.commitLease(activeLeaseId).catch(() => {})
         await releaseActiveLeaseNow({ outcome: 'ok', http_status: last.status || 200 })
         break
       }
 
-      const failureReport = buildCodexFailureReport({
-        status: last.status,
-        body: parsedBody,
-        headers: last.headers,
-        error: last.error,
-        grantDead: last.grantDead,
+      const failureReport = buildCodexFailureReport(attemptResult, {
+        allow402Failover: true,
+        failoverAny5xx: true,
       })
       if (attempts > maxSwitches) {
         await releaseActiveLeaseNow({
@@ -2378,35 +2361,19 @@ export async function handleCodexSearch({
     gone.settle()
   }
 
-  if (!last || !last.status) {
-    logBag.final_state = 'upstream_error'
-    return reject(502, 'api_error', last?.error || 'upstream_transport', 'Codex search upstream request failed')
-  }
-  const payload = parseJson(last.text)
-  if (last.status === 400 && !gone.signal.aborted) {
-    recordFinal400?.({
-      ok: false,
-      status: 400,
-      upstreamStatus: 400,
-      body: payload ?? last.text,
-    })
-  }
-  if (payload === undefined) {
-    logBag.final_state = 'upstream_error'
-    return reject(
-      502,
-      'api_error',
-      'upstream_invalid_body',
-      `Codex search upstream answered ${last.status} without JSON`,
-    )
-  }
-  logBag.final_state = last.status < 300 ? 'verified' : 'upstream_error'
-  if (last.status >= 400) {
-    stats.errors++
-    logBag.error_code = payload?.error?.code || `upstream_${last.status}`
-  }
-  const responseBody = redaction ? await restoreJsonValue(payload, redaction) : payload
-  return json(res, last.status, responseBody)
+  return sendCodexEndpointResponse({
+    req,
+    res,
+    json,
+    reject,
+    stats,
+    logBag,
+    gone,
+    redaction,
+    recordFinal400,
+    last,
+    routeLabel: 'search',
+  })
 }
 
 const CODEX_IMAGES_TIMEOUT_MS = 600000
@@ -2592,6 +2559,7 @@ export async function handleCodexImages({
         logBag.final_state = 'cancelled'
         return
       }
+      res._kinGatewayRetry = preCheck.pin ? 'never' : poolAdmissionRetry(formatSchedulerError(err).code)
       return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
     activeLeaseId = acquired.lease_id
@@ -2655,33 +2623,26 @@ export async function handleCodexImages({
       logBag.usage_account_id = openaiUsageAccountId(last.accountId)
       logBag.upstream_status = last.status || null
       const parsedBody = parseJson(last.text)
-      ingestCodexHop(
-        projectRoot,
-        vm.id,
-        {
-          ok: last.status >= 200 && last.status < 300,
-          status: last.status,
-          headers: last.headers || {},
-          body: parsedBody,
-        },
-        Date.now(),
-        normalizeCodexRouting(routing.codex).quota,
-        rt,
-      )
-      parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
+      const attemptResult = {
+        ok: last.status >= 200 && last.status < 300,
+        status: last.status,
+        headers: last.headers || {},
+        body: parsedBody,
+        error: last.error,
+        grantDead: last.grantDead,
+      }
+      ingestCodexHop(projectRoot, vm.id, attemptResult, Date.now(), normalizeCodexRouting(routing.codex).quota, rt)
+      const imageCls = parkCodexGrantDeadIfHit(projectRoot, vm.id, attemptResult, rt)
 
-      if (!isSearchFailover(last)) {
+      if (!imageCls?.failoverable) {
         await rt.commitLease(activeLeaseId).catch(() => {})
         await releaseActiveLeaseNow({ outcome: 'ok', http_status: last.status || 200 })
         break
       }
 
-      const failureReport = buildCodexFailureReport({
-        status: last.status,
-        body: parsedBody,
-        headers: last.headers,
-        error: last.error,
-        grantDead: last.grantDead,
+      const failureReport = buildCodexFailureReport(attemptResult, {
+        allow402Failover: true,
+        failoverAny5xx: true,
       })
       if (attempts > maxSwitches) {
         await releaseActiveLeaseNow({
@@ -2734,35 +2695,17 @@ export async function handleCodexImages({
     gone.settle()
   }
 
-  if (!last || !last.status) {
-    logBag.final_state = 'upstream_error'
-    return reject(502, 'api_error', last?.error || 'upstream_transport', 'Codex images upstream request failed')
-  }
-  const payload = parseJson(last.text)
-  if (last.status === 400 && !gone.signal.aborted) {
-    recordFinal400?.({
-      ok: false,
-      status: 400,
-      upstreamStatus: 400,
-      body: payload ?? last.text,
-    })
-  }
-  if (payload === undefined) {
-    logBag.final_state = 'upstream_error'
-    return reject(
-      502,
-      'api_error',
-      'upstream_invalid_body',
-      `Codex images upstream answered ${last.status} without JSON`,
-    )
-  }
-  logBag.final_state = last.status < 300 ? 'verified' : 'upstream_error'
-  if (last.status >= 400) {
-    stats.errors++
-    logBag.error_code = payload?.error?.code || `upstream_${last.status}`
-  } else if (payload?.usage && typeof payload.usage === 'object') {
-    logBag.image_usage = payload.usage
-  }
-  const responseBody = redaction ? await restoreJsonValue(payload, redaction) : payload
-  return json(res, last.status, responseBody)
+  return sendCodexEndpointResponse({
+    req,
+    res,
+    json,
+    reject,
+    stats,
+    logBag,
+    gone,
+    redaction,
+    recordFinal400,
+    last,
+    routeLabel: 'images',
+  })
 }

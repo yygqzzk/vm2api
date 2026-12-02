@@ -5,11 +5,16 @@ export const GATEWAY_RETRY_HEADER = 'x-vm2api-retry'
 const POOL_ADMISSION_ERRORS = new Set([
   'capacity_unavailable',
   'session_window_full',
+  'session_queue_timeout',
+  'session_queue_full',
+  'session_node_busy',
   'pool_wait_queue_full',
   'pool_exhausted',
+  'pool_overloaded',
   'pool_queue_full',
   'pool_resting',
   'quota_exhausted',
+  'no_capacity',
   'no_codex_vm',
 ])
 
@@ -52,7 +57,7 @@ export function gatewayRetryDecision(result, { stateBound = false } = {}) {
   if (
     error &&
     [500, 502, 503, 529].includes(status) &&
-    /^(server_error|provider_error|upstream_error|overloaded_error|internal_error|no_capacity|overloaded|codex_kernel_unavailable|account_pool_exhausted|pool_overloaded|pool_unavailable|pool_rate_limited|quota_exhausted)$/.test(
+    /^(server_error|provider_error|upstream_error|overloaded_error|internal_error|no_capacity|overloaded|codex_kernel_unavailable|account_pool_exhausted|pool_overloaded|pool_unavailable|pool_rate_limited|quota_exhausted|websocket_connection_limit_reached)$/.test(
       code,
     )
   )

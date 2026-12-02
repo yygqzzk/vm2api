@@ -38,8 +38,17 @@ test('account-owned continuation and admission authorization cannot move to anot
   assert.equal(gatewayRetryDecision(rejected, { stateBound: true }), 'never')
   assert.equal(poolAdmissionRetry('quota_exhausted'), 'next-channel')
   assert.equal(poolAdmissionRetry('pool_wait_queue_full'), 'next-channel')
+  assert.equal(poolAdmissionRetry('session_queue_timeout'), 'next-channel')
+  assert.equal(poolAdmissionRetry('session_queue_full'), 'next-channel')
+  assert.equal(poolAdmissionRetry('session_node_busy'), 'next-channel')
+  assert.equal(poolAdmissionRetry('pool_overloaded'), 'next-channel')
+  assert.equal(poolAdmissionRetry('no_capacity'), 'next-channel')
   assert.equal(poolAdmissionRetry('vm_pool_unavailable'), 'never')
   assert.equal(poolAdmissionRetry('response_not_portable'), 'never')
+  assert.equal(
+    gatewayRetryDecision({ ok: false, status: 503, body: { error: { code: 'websocket_connection_limit_reached' } } }),
+    'next-channel',
+  )
 })
 
 test('HTTP errors expose only the explicit gateway decision, defaulting to never', () => {

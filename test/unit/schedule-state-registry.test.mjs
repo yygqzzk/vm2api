@@ -17,7 +17,7 @@ import {
   waitForSlotDrain,
 } from '../../src/lib/vm/vm-registry.mjs'
 import { restoreScheduleAfterLiveCredential } from '../../src/lib/oauth/oauth-credentials.mjs'
-import { tryAcquireOpenAISlot } from '../../src/lib/pool/openai-account-runtime.mjs'
+import { acquireCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 
 function project(records) {
@@ -153,14 +153,14 @@ test('targeted maintenance preserves peer records and the selected slot scheduli
 })
 
 test('maintenance drain waits for Codex requests on the selected slot only', async (t) => {
-  const selected = tryAcquireOpenAISlot('drain-codex-selected')
-  const peer = tryAcquireOpenAISlot('drain-codex-peer')
+  const releaseSelected = acquireCodexKernelInFlight('drain-codex-selected')
+  const releasePeer = acquireCodexKernelInFlight('drain-codex-peer')
   t.after(() => {
-    selected.release()
-    peer.release()
+    releaseSelected()
+    releasePeer()
   })
   assert.deepEqual(await waitForSlotDrain(null, ['drain-codex-selected'], { timeoutMs: 0 }), { ok: false, inflight: 1 })
-  const timer = setTimeout(() => selected.release(), 20)
+  const timer = setTimeout(() => releaseSelected(), 20)
   t.after(() => clearTimeout(timer))
   assert.deepEqual(await waitForSlotDrain(null, ['drain-codex-selected'], { timeoutMs: 1000 }), {
     ok: true,
@@ -200,13 +200,13 @@ test('panel maintenance accepts an explicit slot scope and rejects invalid scope
   }
   assert.equal((await call({ ids: ['vm-a', 'vm-held'], reason: 'sample' })).status, 409)
   assert.equal(read(root, 'vm-a').schedule_hold, undefined)
-  const lease = tryAcquireOpenAISlot('vm-a')
-  t.after(() => lease.release())
+  const releaseLease = acquireCodexKernelInFlight('vm-a')
+  t.after(() => releaseLease())
   const pending = call({ ids: ['vm-a'], reason: 'sample' })
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.equal(read(root, 'vm-a').schedulable, false)
   assert.equal(read(root, 'vm-b').schedulable, true)
-  lease.release()
+  releaseLease()
   const result = await pending
   assert.equal(result.status, 200)
   assert.equal(result.payload.data.paused, 1)

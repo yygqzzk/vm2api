@@ -20,6 +20,7 @@ import {
   createSseFrameSplitter,
   normalizeGeminiUsage,
   parseInboundToGemini,
+  validateAntigravityTargetAdmission,
 } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import {
@@ -80,6 +81,230 @@ function makeReq({ method = 'POST', url, body, headers = {}, groupType = 'gemini
   req.apiKeyRecord = { id: 'key-gem-1', user_id: 9, group_id: 1, group_type: groupType }
   return req
 }
+
+test('#2436 Responses context overflow uses a failed SSE terminal only before streaming output', async (t) => {
+  const model = 'gemini-4-neon'
+  const overflowBody = { model, input: 'x'.repeat(190001), stream: true }
+  const rejectOpts = { routingOverrides: { prompt_overflow_policy: 'reject' } }
+  const admissionError = () => {
+    try {
+      validateAntigravityTargetAdmission('openai-responses', overflowBody, rejectOpts)
+      assert.fail('expected real admission overflow')
+    } catch (error) {
+      assert.equal(error.code, 'gemini_invalid_request')
+      assert.deepEqual(error.details, {
+        reason: 'prompt_part_too_long',
+        limit: 190000,
+        actual: 190001,
+        policy: 'reject',
+      })
+      return error
+    }
+  }
+  const routes = [
+    ['Responses', '/v1/responses', { model, input: 'hello' }],
+    ['Chat', '/v1/chat/completions', { model, messages: [{ role: 'user', content: 'hello' }] }],
+    ['Anthropic', '/v1/messages', { model, max_tokens: 32, messages: [{ role: 'user', content: 'hello' }] }],
+    [
+      'Gemini',
+      `/v1beta/models/${model}:streamGenerateContent`,
+      { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    ],
+  ]
+  const run = async ({
+    route = routes[0],
+    stream = true,
+    change = () => {},
+    emitted = false,
+    dispatchAdmission = false,
+    store = null,
+  } = {}) => {
+    const error = admissionError()
+    change(error)
+    const rows = []
+    const handler = createGeminiPublicHandler({
+      json: jsonResponder,
+      readBody: async () => ({}),
+      scheduler: {
+        stream: async (options) => {
+          if (dispatchAdmission)
+            validateAntigravityTargetAdmission(options.inboundProtocol, options.rawInboundBody, rejectOpts)
+          if (emitted) options.onEvent({ kind: 'text', text: 'already written' })
+          throw error
+        },
+      },
+      requestLog: {
+        start: (req) =>
+          store?.start(req, { protocol: 'openai.responses' }) || { request_id: 'context-overflow', t0: Date.now() },
+        finish: (ctx, row) => {
+          rows.push(row)
+          store?.finish(ctx, row)
+        },
+      },
+    })
+    const res = makeRes()
+    await handler(makeReq({ url: route[1], body: dispatchAdmission ? overflowBody : { ...route[2], stream } }), res)
+    assert.equal(res.writableEnded, true)
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].status, res.statusCode)
+    assert.equal(rows[0].final_state, 'failed')
+    assert.equal(rows[0].error_code, error.code)
+    assert.equal(rows[0].usage, undefined)
+    return { res, error }
+  }
+
+  await t.test('streaming Responses admission overflow returns exactly one response.failed without usage', async () => {
+    const store = tmpLogStore('normal')
+    t.after(() => {
+      store.db.close()
+      fs.rmSync(store.dataDir, { recursive: true, force: true })
+    })
+    const { res, error } = await run({ dispatchAdmission: true, store })
+    assert.equal(res.statusCode, 200)
+    assert.match(res.headers['content-type'], /^text\/event-stream/)
+    const frames = res.bodyText().trim().split('\n\n')
+    assert.equal(frames.length, 1)
+    const [event, data] = frames[0].split('\n')
+    assert.equal(event, 'event: response.failed')
+    const payload = JSON.parse(data.slice('data: '.length))
+    assert.match(payload.response.id, /^resp_[a-f0-9]+$/)
+    const { id, ...response } = payload.response
+    assert.deepEqual(
+      { ...payload, response },
+      {
+        type: 'response.failed',
+        response: {
+          object: 'response',
+          status: 'failed',
+          model,
+          output: [],
+          error: { code: 'context_length_exceeded', message: error.message, limit: 190000, actual: 190001 },
+        },
+      },
+    )
+    assert.doesNotMatch(res.bodyText(), /response\.completed|\[DONE\]|"usage"/)
+    const row = store.queryNormal({ limit: 1 }).items[0]
+    assert.equal(row.status, 200)
+    assert.equal(row.final_state, 'failed')
+    assert.equal(row.error_code, 'gemini_invalid_request')
+    assert.equal(row.input_tokens || 0, 0)
+    assert.equal(row.output_tokens || 0, 0)
+    assert.equal(row.total_cost || 0, 0)
+    assert.equal(row.actual_cost || 0, 0)
+  })
+
+  for (const route of routes) {
+    for (const stream of route[0] === 'Gemini' ? [true] : [false, true]) {
+      if (route[0] === 'Responses' && stream) continue
+      await t.test(`${route[0]} stream=${stream} keeps the original HTTP 400 envelope`, async () => {
+        const { res, error } = await run({ route, stream })
+        assert.equal(res.statusCode, 400)
+        assert.match(res.headers['content-type'], /^application\/json/)
+        const expected = {
+          type: 'invalid_request_error',
+          code: error.code,
+          message: error.message,
+          details: { ...error.details, retryable: false },
+        }
+        assert.deepEqual(
+          res.jsonBody(),
+          route[0] === 'Gemini'
+            ? {
+                error: {
+                  code: 400,
+                  message: error.message,
+                  status: 'INVALID_ARGUMENT',
+                  details: [
+                    {
+                      '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                      reason: error.code,
+                      metadata: {
+                        reason: 'prompt_part_too_long',
+                        limit: '190000',
+                        actual: '190001',
+                        policy: 'reject',
+                        retryable: 'false',
+                      },
+                    },
+                  ],
+                },
+              }
+            : route[0] === 'Anthropic'
+              ? { type: 'error', error: expected }
+              : { error: expected },
+        )
+      })
+    }
+  }
+
+  const invalidDetails = [
+    ['actual equals limit', { actual: 190000 }],
+    ['actual below limit', { actual: 189999 }],
+    ['other reason', { reason: 'invalid_tools' }],
+    ['missing reason', { reason: undefined }],
+    ...['limit', 'actual'].flatMap((field) => [
+      [`missing ${field}`, { [field]: undefined }],
+      [`null ${field}`, { [field]: null }],
+      [`string ${field}`, { [field]: field === 'limit' ? '190000' : '190001' }],
+      [`fractional ${field}`, { [field]: field === 'limit' ? 190000.5 : 190001.5 }],
+      [`NaN ${field}`, { [field]: NaN }],
+      [`infinite ${field}`, { [field]: field === 'limit' ? -Infinity : Infinity }],
+      [`unsafe ${field}`, { [field]: field === 'limit' ? -(2 ** 53) : 2 ** 53 }],
+    ]),
+  ]
+  for (const [name, details] of invalidDetails) {
+    await t.test(`${name} keeps HTTP 400`, async () => {
+      const { res } = await run({ change: (error) => Object.assign(error.details, details) })
+      assert.equal(res.statusCode, 400)
+      assert.equal(res.jsonBody().error.code, 'gemini_invalid_request')
+    })
+  }
+  for (const [name, change, status] of [
+    [
+      'no details',
+      (error) => {
+        delete error.details
+      },
+      400,
+    ],
+    [
+      'other 400 code',
+      (error) => {
+        error.code = 'gemini_unsupported_turn'
+      },
+      400,
+    ],
+    [
+      '401',
+      (error) => {
+        error.status = 401
+      },
+      401,
+    ],
+    [
+      '429',
+      (error) => {
+        error.status = 429
+      },
+      429,
+    ],
+  ]) {
+    await t.test(`${name} keeps the original HTTP error`, async () => {
+      const { res, error } = await run({ change })
+      assert.equal(res.statusCode, status)
+      assert.equal(res.jsonBody().error.code, error.code)
+    })
+  }
+  await t.test('headers already sent keeps the existing in-stream error', async () => {
+    const { res, error } = await run({ emitted: true })
+    assert.equal(res.statusCode, 200)
+    assert.match(res.bodyText(), /already written/)
+    assert.match(res.bodyText(), /event: error\ndata: /)
+    assert.match(res.bodyText(), /"code":"gemini_invalid_request"/)
+    assert.match(res.bodyText(), new RegExp(error.message.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    assert.doesNotMatch(res.bodyText(), /response\.failed|context_length_exceeded|response\.completed|\[DONE\]/)
+  })
+})
 
 function jsonResponder(res, status, payload) {
   res.writeHead(status, { 'Content-Type': 'application/json' })
@@ -686,7 +911,7 @@ test('API-backend Gemini path records first_byte_ms, first_token_ms, generation_
     apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
     schedulerRuntime: createMockSchedulerRuntime(),
     apiScheduler: {
-      pick: () => ({
+      matchEndpoints: () => ({
         ok: true,
         endpoint: { id: 'ep-gem', kind: 'gemini', protocol: 'gemini', base_url: 'https://gemini.invalid' },
         requested_model: 'gemini-3-pro-high',
@@ -947,7 +1172,7 @@ test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_misma
     resControl,
   )
   assert.equal(resControl.statusCode, 200)
-  assert.equal(resControl.jsonBody().modelVersion, 'gemini-4-hydrogen-high')
+  assert.equal(resControl.jsonBody().modelVersion, 'gemini-4-hydrogen')
 
   assert.deepEqual(dispatched, [
     'gemini-4-hydrogen-high',
@@ -965,12 +1190,13 @@ test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_misma
 
   // Streaming, non-streaming, and late-chunk mismatch all record Neon + model_mismatch = 1, while preserving effort from dispatched Hydrogen-high.
   for (const row of rows.slice(0, 3)) {
-    assert.equal(row.model, 'gemini-4-hydrogen-high')
+    assert.equal(row.model, 'gemini-4-hydrogen')
     assert.equal(row.requested_model, 'gemini-4-hydrogen-high')
     assert.equal(row.upstream_model, 'gemini-4-neon')
     assert.equal(row.model_mismatch, 1)
     assert.equal(row.reasoning_effort, 'high')
   }
+  assert.equal(rows[3].model, 'gemini-4-hydrogen')
   assert.equal(rows[3].requested_model, 'gemini-4-hydrogen-high')
   assert.equal(rows[3].upstream_model, 'gemini-4-hydrogen-high')
   assert.equal(rows[3].model_mismatch, 0)
@@ -1443,3 +1669,101 @@ test('body reader errors are classified as body_too_large (413) or invalid_json 
     assert.equal(logs.at(-1).attempt_count, 0)
   }
 })
+
+// #2323: a trailing all-zero usageMetadata (the synthetic terminal frame of a tool turn)
+// carries no information and must not erase usage already reported by an earlier frame.
+for (const [label, frames, expected] of [
+  ['usage in the functionCall frame, all-zero terminal frame', ['call-with-usage', 'zero-terminal'], [5000, 300]],
+  ['only an all-zero terminal frame stays zero', ['call-no-usage', 'zero-terminal'], [0, 0]],
+]) {
+  test(`Gemini trailing all-zero usageMetadata does not erase earlier usage: ${label}`, async (t) => {
+    const store = tmpLogStore('debug')
+    t.after(() => {
+      store.db.close()
+      fs.rmSync(store.dataDir, { recursive: true, force: true })
+    })
+    const meta = { conversation_id: 'gc_abcdef0123456789abcdef01', awaiting_tool_results: true }
+    const call = {
+      candidates: [
+        {
+          content: { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'Bash', args: { command: 'pwd' } } }] },
+          index: 0,
+        },
+      ],
+      modelVersion: 'gemini-4-neon',
+      responseId: 'r1',
+      craggeminiMeta: meta,
+    }
+    const frameByName = {
+      'call-with-usage': {
+        ...call,
+        usageMetadata: { promptTokenCount: 5000, candidatesTokenCount: 300, totalTokenCount: 5300 },
+      },
+      'call-no-usage': call,
+      'zero-terminal': {
+        candidates: [{ content: { role: 'model', parts: [] }, index: 0, finishReason: 'STOP' }],
+        modelVersion: 'gemini-4-neon',
+        responseId: 'r1',
+        usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 },
+        craggeminiMeta: meta,
+      },
+    }
+    const scheduler = createGeminiScheduler({
+      schedulerRuntime: createMockSchedulerRuntime(),
+      callHost: async (op) => {
+        if (op === 'list')
+          return {
+            payload_state: 'installed',
+            environments: [
+              {
+                id: 'env-zero-1',
+                proxy_id: 'px-1',
+                auth_state: 'authorized',
+                auth_method: 'oauth',
+                models_discovered: true,
+                models: ['gemini-4-neon-xhigh'],
+                capabilities: [...FULL_GEMINI_CAPABILITIES],
+              },
+            ],
+          }
+        if (op === 'get') return { id: 'env-zero-1', proxy_id: 'px-1', auth_method: 'oauth' }
+        throw new Error(`unexpected op ${op}`)
+      },
+      callHostStream: async () =>
+        delayedSseResponse(
+          frames.map((name) => ({ delayMs: 5, data: `data: ${JSON.stringify(frameByName[name])}\n\n` })),
+        ),
+      resolveProxy: () => 'socks5h://192.0.2.10:1080',
+    })
+    const handler = createGeminiPublicHandler({
+      json: jsonResponder,
+      readBody: async () => ({}),
+      scheduler,
+      requestLog: store,
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+    const res = makeRes()
+    await handler(
+      makeReq({
+        url: '/v1beta/models/gemini-4-neon-xhigh:streamGenerateContent?alt=sse',
+        body: {
+          contents: [{ role: 'user', parts: [{ text: 'run checks' }] }],
+          tools: [{ functionDeclarations: [{ name: 'Bash' }] }],
+        },
+      }),
+      res,
+    )
+    assert.equal(res.statusCode, 200)
+    const rows = store.db.prepare('SELECT input_tokens, output_tokens FROM usage_logs').all()
+    assert.equal(rows.length, 1)
+    assert.deepEqual([rows[0].input_tokens, rows[0].output_tokens], expected)
+    const sent = res
+      .bodyText()
+      .split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => JSON.parse(line.slice(5)).usageMetadata)
+      .filter(Boolean)
+    assert.equal(sent.at(-1).promptTokenCount, expected[0])
+    assert.equal(sent.at(-1).candidatesTokenCount, expected[1])
+  })
+}

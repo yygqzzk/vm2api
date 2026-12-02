@@ -47,7 +47,6 @@ import {
   GEMINI_INVENTORY_KEY,
   geminiResource,
 } from '@/features/import/gemini-operations'
-import { usageQueryOptions } from '@/features/overview/queries'
 import { buildNodePoolsIndex } from '@/features/pools/node-pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
@@ -158,10 +157,6 @@ export function VmListPage() {
     retry: false,
   })
   usePoolSeatStream()
-  const usage = useQuery({
-    ...usageQueryOptions(5000),
-    enabled: me.data?.role !== 'user',
-  })
   const qc = useQueryClient()
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState<VmZoneFilter>('all')
@@ -265,7 +260,23 @@ export function VmListPage() {
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  const vms: Vm[] = vmsQ.data?.items || []
+  // `stampVmBilling` 写入了今日/5h/7d/累计计费字段但未单独回传 `today_output_tokens`，
+  // 直接由 `today_tokens` 扣除输入与缓存反推，免去每 5s 冗余轮询 `/api/panel/usage`。
+  const vms: Vm[] = useMemo(
+    () =>
+      (vmsQ.data?.items || []).map((vm) => {
+        if (vm.today_output_tokens != null || vm.today_tokens == null) return vm
+        const derivedOut = Math.max(
+          0,
+          Number(vm.today_tokens) -
+            Number(vm.today_input_tokens || 0) -
+            Number(vm.today_cache_read_tokens || 0) -
+            Number(vm.today_cache_creation_tokens || 0)
+        )
+        return { ...vm, today_output_tokens: derivedOut }
+      }),
+    [vmsQ.data?.items]
+  )
   const geminiInventory = isAdmin ? gemini.data : undefined
   const geminiNeedsMaintenance =
     gemini.isError ||
@@ -291,7 +302,6 @@ export function VmListPage() {
       })
     : rawSlots
   const poolQueue = vmsQ.data?.pool_queue
-  const accounts = usage.data?.accounts
   const canCreate =
     me.data?.role === 'admin' ||
     (me.data?.role === 'user' && (me.data.vm_create_quota || 0) > 0)
@@ -304,12 +314,7 @@ export function VmListPage() {
     matchesSupplierFilter(vm, supplierFilter)
   )
   const scoped = filterVms(supplierScoped, '', 'all', kind)
-  const list = sortVms(
-    filterVms(supplierScoped, q, filter, kind),
-    sort,
-    dir,
-    accounts
-  )
+  const list = sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir)
   const slotById = useMemo(
     () => new Map(slots.map((vm) => [vm.id, vm])),
     [slots]
@@ -454,7 +459,6 @@ export function VmListPage() {
         <FleetPulse
           className='mb-3'
           vms={scoped}
-          accounts={accounts}
           filter={filter}
           onFilter={setFilter}
         />
@@ -631,7 +635,6 @@ export function VmListPage() {
         ) : null}
         <VmActionsProvider
           slots={slots}
-          accounts={accounts}
           onReset={
             perms.admin
               ? (vm) => {
@@ -654,19 +657,13 @@ export function VmListPage() {
             view === 'grid' ? (
               <VmRack
                 vms={list}
-                accounts={accounts}
                 filter={filter}
                 size={size}
                 selection={batchSelection}
                 onCreate={canCreate ? () => setCreateOpen(true) : undefined}
               />
             ) : (
-              <VmTable
-                vms={list}
-                accounts={accounts}
-                zoom={zoom}
-                selection={batchSelection}
-              />
+              <VmTable vms={list} zoom={zoom} selection={batchSelection} />
             )
           ) : (
             <EmptyState

@@ -766,74 +766,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   await new Promise((r) => setTimeout(r, 80))
   assert.ok(finishBags.length >= 3)
   assert.equal(finishBags[0].hop_meta?.codex_vm_timing?.attempts?.[0]?.upstream?.transport, 'websocket')
-  // Stateless HTTP callers resend complete histories, including inline images.
-  const image = {
-    type: 'input_image',
-    image_url: 'data:image/png;base64,' + Buffer.alloc(384 * 1024, 42).toString('base64'),
-  }
   const user = (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
-  const opening = { ...user('shared opening'), content: [image, ...user('shared opening').content, image] }
-  async function httpTurn(input) {
-    const response = await fetch(`http://127.0.0.1:${gwPort}/v1/responses`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'gpt-5.4', input, stream: false }),
-    })
-    assert.equal(response.status, 200)
-    return response.json()
-  }
-  const head = [opening, user('work on A')]
-  const firstHttp = await httpTurn(head)
-  const fullBytes = Buffer.byteLength(JSON.stringify(wsReceivedMessages.at(-1)))
-  const originalSocket = wsConnections.at(-1)
-  const appended = [...head, ...firstHttp.output, user('continue A')]
-  const continued = await httpTurn(appended)
-  assert.equal(wsReceivedMessages.at(-1).previous_response_id, firstHttp.id)
-  assert.deepEqual(wsReceivedMessages.at(-1).input, [user('continue A')])
-  assert.equal(wsConnections.at(-1), originalSocket)
-  const deltaBytes = Buffer.byteLength(JSON.stringify(wsReceivedMessages.at(-1)))
-  assert.ok(deltaBytes < 2048 && fullBytes > 1024 * 1024)
-  t.diagnostic(`Upstream response.create JSON: full ${fullBytes} bytes, appended turn ${deltaBytes} bytes`)
-
-  const forked = [opening, user('work on B')]
-  await httpTurn(forked)
-  assert.ok(!wsReceivedMessages.at(-1).previous_response_id)
-  assert.deepEqual(wsReceivedMessages.at(-1).input, forked)
-  assert.notEqual(wsConnections.at(-1).sessionId, originalSocket.sessionId)
-  const bag = finishBags.at(-1)
-  assert.equal(bag.hop_meta.codex_history.image_count, 2)
-  assert.equal(bag.hop_meta.codex_history.inline_image_bytes, 768 * 1024)
-  assert.equal(typeof bag.hop_meta.codex_history.session_gate_wait_ms, 'number')
-
-  for (const socket of wss.clients) socket.terminate()
-  const afterDisconnect = [...appended, ...continued.output, user('after disconnect')]
-  const beforeReconnect = wsReceivedMessages.length
-  await httpTurn(afterDisconnect)
-  assert.equal(wsReceivedMessages.length, beforeReconnect + 1)
-  assert.ok(!wsReceivedMessages.at(-1).previous_response_id)
-  assert.deepEqual(wsReceivedMessages.at(-1).input, afterDisconnect)
-  // The same explicit caller can send full history via separate downstream WebSockets.
-  async function socketTurn(input) {
-    const ws = new WebSocket(`ws://127.0.0.1:${gwPort}/v1/responses`, {
-      headers: { 'x-session-id': 'full-ws-session' },
-    })
-    try {
-      await new Promise((resolve, reject) => {
-        ws.once('open', resolve)
-        ws.once('error', reject)
-      })
-      const reply = nextFrame(ws, (f) => f.type === 'response.completed')
-      ws.send(JSON.stringify({ type: 'response.create', model: 'gpt-5.4', input }))
-      return (await reply).response
-    } finally {
-      ws.close()
-    }
-  }
-  const wsBase = await socketTurn(head)
-  await socketTurn([...head, ...wsBase.output, user('full WS follow-up')])
-  assert.equal(wsReceivedMessages.at(-1).previous_response_id, wsBase.id)
-  assert.deepEqual(wsReceivedMessages.at(-1).input, [user('full WS follow-up')])
-
   // Hold one real inference open while an independent DSH branch arrives on the same key and slot.
   async function chatTurn(branch) {
     const response = await fetch(`http://127.0.0.1:${gwPort}/v1/chat/completions`, {
@@ -907,27 +840,6 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     })
     return { status: res.status, body: await res.json() }
   }
-  const memory = poolTurn('official-session', 'hold memory job', true)
-  try {
-    await Promise.race([heldMemory.promise, memory.then((r) => assert.fail(`memory not held: ${JSON.stringify(r)}`))])
-    assert.equal((await poolTurn('official-session', 'interactive while memory runs', false)).status, 200)
-    assert.equal((await poolTurn('official-session', 'memory in another pool', true, otherPool.id)).status, 200)
-    assert.equal(finishBags.at(-1).hop_meta.codex_history.work_class, 'memory')
-    const blocked = await poolTurn('another-session', 'second memory job', true)
-    assert.equal(blocked.status, 429)
-    assert.equal(blocked.body.error.code, 'session_queue_timeout')
-    assert.equal(blocked.body.error.gate_holder, undefined)
-    const metrics = finishBags.at(-1).hop_meta.codex_history
-    assert.equal(metrics.gate_holder.work_class, 'memory')
-    assert.ok(metrics.gate_holder.held_ms >= 1000)
-    assert.ok(!JSON.stringify(wsReceivedMessages).includes('second memory job'))
-  } finally {
-    releaseMemory.resolve()
-    assert.equal((await memory).status, 200)
-  }
-  const holder = finishBags.find((b) => b.hop_meta?.codex_history?.gate_holder)?.hop_meta.codex_history.gate_holder
-  assert.equal(finishBags.at(-1).hop_meta.codex_history.scheduler_request_id, holder.scheduler_request_id)
-  assert.equal((await poolTurn('another-session', 'next memory job', true)).status, 200)
 
   // Establish a real sticky binding before adding a second healthy account.
   const session = 'quota-session'

@@ -5,10 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
-
-beforeEach(() => resetOpenAIAccountRuntime())
 
 const rejectedToolSchema = {
   ok: false,
@@ -236,9 +233,11 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     end() {},
   }
   let leaseSeq = 0
+  const acquired = []
   const slotIds = ['gpt-a', 'gpt-b']
   const mockSchedulerRuntime = {
     async acquireNode(params) {
+      acquired.push(params)
       const excluded = new Set(params.excludeNodes || [])
       const picked = slotIds.find((id) => !excluded.has(`codex_vm:${id}`) && !excluded.has(id))
       if (!picked) {
@@ -292,7 +291,41 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
         }),
     },
   }
-  return { args, res, chunks }
+  return { args, res, chunks, acquired }
+}
+
+for (const [name, toggle, previous, protocol = 'openai.responses'] of [
+  ['default without routing', undefined, null],
+  ['explicitly disabled', false, null],
+  ['enabled without previous response', true, null],
+  ['body previous response', true, 'body'],
+  ['inboundSession previous response only', true, 'inboundSession'],
+  ['non-boolean toggle', 'true', null],
+  ['Chat compatibility', true, null, 'openai.chat'],
+  ['Completions compatibility', true, null, 'openai.completions'],
+]) {
+  test(`Codex SessionGate: ${name}`, async (t) => {
+    const fx = fixture(t, {
+      protocol,
+      headers: { 'x-session-id': 'gate-session' },
+      body: {
+        ...(protocol === 'openai.chat' && { messages: [{ role: 'user', content: 'hi' }] }),
+        ...(protocol === 'openai.completions' && { prompt: 'hi' }),
+        ...(previous === 'inboundSession' && { previous_response_id: 'resp_previous' }),
+      },
+    })
+    if (toggle === undefined) delete fx.args.routing
+    else fx.args.routing = { codex: { skip_session_gate: toggle } }
+    if (previous === 'body') fx.args.body = { previous_response_id: 'resp_previous' }
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 200)
+    assert.equal(fx.acquired.length, 1)
+    const params = fx.acquired[0]
+    const shouldSkip = toggle === true && !previous
+    assert.equal(Object.hasOwn(params, 'skipSessionGate'), shouldSkip)
+    assert.equal(params.skipSessionGate, shouldSkip ? true : undefined)
+    assert.equal(params.sessionId, 'gate-session')
+  })
 }
 
 test('Codex retains uncertainty from earlier slots even if the final slot explicitly rejects', async (t) => {
@@ -310,10 +343,10 @@ test('Codex retains uncertainty from earlier slots even if the final slot explic
   assert.equal(fx.res._kinGatewayRetry, 'outcome-unknown')
 })
 
-test('account-bound turn-state forbids outer retry on both admission and kernel rejection', async (t) => {
+test('account-bound previous_response_id forbids outer retry on both admission and kernel rejection', async (t) => {
   for (const admission of [false, true]) {
     const fx = fixture(t, {
-      headers: { 'x-codex-turn-state': 'opaque-account-owned-state' },
+      body: { previous_response_id: 'resp_prev_state' },
       hop: async () => ({ ok: false, status: 503, body: { error: { code: 'server_error' } } }),
     })
     fx.args.routing = { failover: { max_total_attempts: 1, max_same_account_retries: 0 } }
@@ -614,174 +647,28 @@ test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, an
   assert.equal(attempt?.node?.first_generated_event_type, 'response.completed')
 })
 
-test('Codex memory uses a separate scheduler and upstream session without changing foreground continuity', async (t) => {
-  const sessions = []
-  const fx = fixture(t, {
-    body: { input: [{ role: 'user', content: 'history to summarize' }], store: false },
-    headers: {
-      'session-id': 'interactive',
-      'x-codex-turn-metadata': JSON.stringify({ request_kind: 'memory', thread_source: 'memory_consolidation' }),
-    },
-    hop: async ({ envelope }) => {
-      sessions.push(envelope)
-      return { ok: true, status: 200, terminalState: 'verified', body: response }
-    },
-  })
-  const a = fx.args
-  a.routing = { sticky: { outbound_session: 'passthrough' } }
-  a.historyTenant = 'key:test'
-  a.poolAccess = {
-    legacy: false,
-    originPool: { id: 'p', slug: 'business' },
-    effectivePool: { id: 'p', slug: 'business', provider_scope: 'openai' },
-  }
-  const acquired = []
-  const orig = a.schedulerRuntime.acquireNode
-  a.schedulerRuntime.acquireNode = async (p) => {
-    acquired.push(p)
-    return orig(p)
-  }
-  await handleCodexProtocol(a)
-  a.poolAccess.effectivePool.slug = 'renamed'
-  await handleCodexProtocol(a)
-  a.req.headers['x-codex-turn-metadata'] = JSON.stringify({ request_kind: 'turn', thread_source: 'user' })
-  await handleCodexProtocol(a)
-  assert.equal(acquired[1].sessionIdSource, 'codex_memory')
-  assert.equal(acquired[0].sessionIdSource, 'codex_memory')
-  assert.equal(acquired[0].isEphemeralProbe, false)
-  assert.equal(acquired[0].sessionId, acquired[1].sessionId)
-  assert.notEqual(acquired[0].sessionId, 'interactive')
-  assert.equal(acquired[2].sessionId, 'interactive')
-  assert.notEqual(sessions[0].session.session_id, 'interactive')
-  assert.equal(sessions[0].session.session_id, sessions[1].session.session_id)
-  assert.equal(sessions[0].body.prompt_cache_key, sessions[0].session.session_id)
-  assert.equal(sessions[2].session.session_id, 'interactive')
-})
-
-test('memory admission preserves pool routing and legacy account restrictions', async (t) => {
-  const originPool = { id: 'primary', slug: 'alpha', provider_scope: 'mixed', fallback_pool_id: 'spare' }
-  const downgrade = { id: 'restricted', slug: 'restricted', provider_scope: 'openai' }
-  const sessions = new Set()
-  for (const poolAccess of [
-    { legacy: false, originPool, effectivePool: originPool },
-    { legacy: false, originPool, effectivePool: downgrade, isDowngraded: true },
-    { legacy: true, effectivePool: null },
-  ]) {
-    const fx = fixture(t, {
-      body: { input: 'summarize this text', store: false },
-      headers: {
-        'session-id': 'interactive',
-        'x-codex-turn-metadata': JSON.stringify({ request_kind: 'memory', thread_source: 'memory_consolidation' }),
-      },
-    })
-    const a = fx.args
-    a.historyTenant = 'key:test'
-    a.poolAccess = poolAccess
-    a.jevDowngradePoolId = poolAccess.isDowngraded ? downgrade.id : null
-    a.keyScope = { allowed_vms: ['gpt-a'] }
-    const acquire = a.schedulerRuntime.acquireNode
-    let seen
-    a.schedulerRuntime.acquireNode = (params) => {
-      seen = params
-      return acquire(params)
-    }
-    await handleCodexProtocol(a)
-    assert.equal(fx.res.statusCode, 200)
-    assert.equal(seen.sessionIdSource, 'codex_memory')
-    sessions.add(seen.sessionId)
-    assert.equal(seen.poolAccess, poolAccess)
-    assert.equal(seen.originPoolId, poolAccess.legacy ? '__virtual_codex__' : originPool.id)
-    assert.equal(seen.jevDowngradePoolId, a.jevDowngradePoolId)
-    assert.deepEqual(seen.allowedNodeKeys, poolAccess.legacy ? ['codex_vm:gpt-a'] : undefined)
-  }
-  assert.equal(sessions.size, 3, 'separate upstream sessions for the origin, downgrade and virtual pool')
-})
-
-test('memory admission preserves state-bound, unclassified and out-of-scope calls', async (t) => {
-  const metadata = { request_kind: 'memory', thread_source: 'memory_consolidation' }
-  for (const variant of [
-    'previous',
-    'turn-state',
-    'body-state',
-    'conversation',
-    'tool-result',
-    'file',
-    'encrypted',
-    'item-reference',
-    'stored',
-    'missing-session',
-    'malformed',
-    'wrong-kind',
-    'wrong-source',
-    'diagnostic',
-    'other-protocol',
-    'disabled',
-  ]) {
-    const fx = fixture(t, {
-      body: { input: [{ type: 'message', role: 'user', content: 'summarize' }], store: false },
-      headers: { 'session-id': 'user-session', 'x-codex-turn-metadata': JSON.stringify(metadata) },
-    })
-    const a = fx.args,
-      headers = a.req.headers,
-      body = a.inbound
-    a.historyTenant = 'key:canary'
-    a.poolAccess = { legacy: false, effectivePool: { id: 'p', slug: 'business', provider_scope: 'openai' } }
-    if (variant === 'previous') body.previous_response_id = 'resp_previous'
-    if (variant === 'turn-state') headers['x-codex-turn-state'] = 'opaque'
-    if (variant === 'body-state') body.client_metadata = { 'x-codex-turn-state': 'opaque' }
-    if (variant === 'conversation') body.conversation = 'conv-1'
-    if (variant === 'tool-result') body.input = [{ type: 'function_call_output', call_id: 'missing', output: 'data' }]
-    if (variant === 'file') body.input = [{ role: 'user', content: [{ type: 'input_file', file_id: 'f' }] }]
-    if (variant === 'encrypted') body.input = [{ type: 'reasoning', encrypted_content: 'opaque' }]
-    if (variant === 'item-reference') body.input = [{ type: 'item_reference', id: 'prior' }]
-    if (variant === 'stored') body.store = true
-    if (variant === 'missing-session') delete headers['session-id']
-    if (variant === 'wrong-kind')
-      headers['x-codex-turn-metadata'] = JSON.stringify({ ...metadata, request_kind: 'turn' })
-    if (variant === 'wrong-source')
-      headers['x-codex-turn-metadata'] = JSON.stringify({ ...metadata, thread_source: 'user' })
-    if (variant === 'malformed') headers['x-codex-turn-metadata'] = '{'
-    if (variant === 'diagnostic') a.isAdminDiagnostic = true
-    if (variant === 'other-protocol') a.protocol = 'openai.chat'
-    const acquire = a.schedulerRuntime.acquireNode
-    let seen
-    a.schedulerRuntime.acquireNode = (p) => {
-      seen = p
-      return acquire(p)
-    }
-    const old = process.env.VM2API_CODEX_MEMORY_LANE
-    try {
-      if (variant === 'disabled') process.env.VM2API_CODEX_MEMORY_LANE = '0'
-      await handleCodexProtocol(a)
-    } finally {
-      if (old == null) delete process.env.VM2API_CODEX_MEMORY_LANE
-      else process.env.VM2API_CODEX_MEMORY_LANE = old
-    }
-    assert.ok(seen, variant)
-    assert.notEqual(seen.sessionIdSource, 'codex_memory', variant)
-  }
-})
-
-test('FIFO rejection retains holder evidence in debug only and does not start inference', async (t) => {
+test('session_queue_timeout admission failure authorizes next-channel unless stateBound', async (t) => {
   const fx = fixture(t, { hop: () => assert.fail('rejected waiter reached kernel') })
-  const holder = { scheduler_request_id: 'held-request', work_class: 'memory', held_ms: 61000 }
   fx.args.schedulerRuntime.acquireNode = async () => {
     throw new SchedulerApiError({
       status: 429,
       code: 'session_queue_timeout',
       message: 'session FIFO queue wait timed out',
-      rawBody: { error: { gate_holder: holder } },
     })
   }
   await handleCodexProtocol(fx.args)
   assert.equal(fx.res.statusCode, 429)
-  assert.equal(fx.res._kinGatewayRetry, 'never')
+  assert.equal(fx.res._kinGatewayRetry, 'next-channel')
   assert.equal(fx.args.logBag.attempt_count, 0)
-  const metrics = fx.args.logBag.hop_meta.codex_history
-  assert.deepEqual(metrics.gate_holder, holder)
-  assert.ok(metrics.scheduler_request_id)
-  assert.ok(metrics.acquire_elapsed_ms >= 0)
-  assert.ok(!JSON.stringify(fx.res.body).includes('held-request'))
+
+  const pinned = fixture(t, {
+    body: { previous_response_id: 'resp_prev_1' },
+    hop: () => assert.fail('rejected waiter reached kernel'),
+  })
+  pinned.args.schedulerRuntime.acquireNode = fx.args.schedulerRuntime.acquireNode
+  await handleCodexProtocol(pinned.args)
+  assert.equal(pinned.res.statusCode, 429)
+  assert.equal(pinned.res._kinGatewayRetry, 'never')
 })
 
 const quotaReceipt = {
@@ -809,26 +696,64 @@ const additionalTools = {
 }
 const toolsTurn = [additionalTools, { type: 'message', role: 'user', content: 'hello' }]
 
-for (const [name, body, headers, change] of [
-  ['turn state', {}, { 'x-codex-turn-state': 'state' }],
-  ['previous response', { previous_response_id: 'r' }],
-  ['server conversation', { conversation: 'c' }],
-  ['item reference', { input: [{ type: 'item_reference', id: 'i' }] }],
-  ['file reference', { input: [{ role: 'user', content: [{ type: 'input_file', file_id: 'f' }] }] }],
-  [
-    'tool with account files',
-    { input: [{ ...additionalTools, tools: [{ type: 'file_search', vector_store_ids: ['vs'] }] }, ...toolsTurn] },
-  ],
-  ['encrypted history with tools', { input: [...toolsTurn, { type: 'reasoning', encrypted_content: 'opaque' }] }],
-  ['unfinished tool call', { input: [{ type: 'function_call', call_id: 'c', name: 'example', arguments: '{}' }] }],
-  ['committed output', {}, {}, { committed: true }],
-  ['unknown delivery', {}, {}, { upstreamSent: 'unknown' }],
+test('WS first-event usage_limit_reached fails over even with x-codex-turn-state and encrypted reasoning and strips stale turn-state on switch', async (t) => {
+  const seen = []
+  const fx = fixture(t, {
+    body: { stream: true, input: [...toolsTurn, { type: 'reasoning', encrypted_content: 'opaque' }] },
+    headers: { 'x-codex-turn-state': 'slot-a-state' },
+    hop: async ({ exec, envelope, onEvent }) => {
+      seen.push({ vmId: exec.vmId, turnState: envelope.headers['x-codex-turn-state'] ?? null })
+      if (exec.vmId === 'gpt-a') return quotaReceipt
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, terminalState: 'verified' }
+    },
+  })
+  let failure
+  fx.args.schedulerRuntime.switchNode = async ({ failure: rep }) => {
+    failure = rep
+    return { lease_id: 'lease-2', selected_node: { node_id: 'gpt-b' }, stood_in: false }
+  }
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.deepEqual(seen, [
+    { vmId: 'gpt-a', turnState: 'slot-a-state' },
+    { vmId: 'gpt-b', turnState: null },
+  ])
+  assert.equal(failure.error_class, 'quota_exhausted')
+  assert.ok(failure.retry_after_sec >= 179)
+  assert.equal(fx.args.logBag.hop_meta.codex_vm_timing.attempts[0].account_quota.action, 'switched')
+})
+
+test('activeStoodIn strips x-codex-turn-state on the stand-in hop', async (t) => {
+  let capturedTurnState = 'unset'
+  const fx = fixture(t, {
+    body: { stream: true, input: toolsTurn },
+    headers: { 'x-codex-turn-state': 'home-slot-state' },
+    hop: async ({ envelope, onEvent }) => {
+      capturedTurnState = envelope.headers['x-codex-turn-state'] ?? null
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, terminalState: 'verified' }
+    },
+  })
+  fx.args.schedulerRuntime.acquireNode = async () => ({
+    lease_id: 'lease-standin',
+    selected_node: { node_id: 'gpt-b' },
+    stood_in: true,
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(capturedTurnState, null)
+})
+
+for (const [name, change, expectedRetry] of [
+  ['committed output', { committed: true }, 'never'],
+  ['unknown delivery', { upstreamSent: 'unknown' }, 'outcome-unknown'],
 ]) {
-  test(`Codex quota parks the account and preserves replay boundary: ${name}`, async (t) => {
+  test(`Codex quota parks the account and blocks replay on ${name}`, async (t) => {
     let calls = 0
     const fx = fixture(t, {
-      body,
-      headers,
+      body: {},
+      headers: {},
       hop: async () => {
         calls++
         return { ...quotaReceipt, ...change }
@@ -842,7 +767,7 @@ for (const [name, body, headers, change] of [
     assert.equal(fx.res.statusCode, 429)
     assert.equal(fx.res.body.error.code, 'usage_limit_reached')
     assert.equal(calls, 1)
-    assert.equal(fx.res._kinGatewayRetry, 'never')
+    assert.equal(fx.res._kinGatewayRetry, expectedRetry)
     assert.equal(failure.error_class, 'quota_exhausted')
     assert.ok(failure.retry_after_sec >= 179)
   })
@@ -860,10 +785,11 @@ test('quota text in an ordinary 400 does not penalize the account', async (t) =>
   assert.equal(telemetry, 0)
 })
 
-test('when all permitted accounts reject quota before output the caller receives one 429', async (t) => {
+test('when all permitted accounts reject quota before output the caller receives one 429 with next-channel', async (t) => {
   const seen = []
   const fx = fixture(t, {
     body: { stream: true, input: toolsTurn },
+    headers: { 'x-codex-turn-state': 'turn-state-1' },
     hop: async ({ exec }) => {
       seen.push(exec.vmId)
       return quotaReceipt
@@ -877,6 +803,16 @@ test('when all permitted accounts reject quota before output the caller receives
   assert.deepEqual(seen, ['gpt-a', 'gpt-b'])
 })
 
+test('when previous_response_id is present exhausted quota returns 429 with retry never', async (t) => {
+  const fx = fixture(t, {
+    body: { previous_response_id: 'resp_prev_1', input: toolsTurn },
+    hop: async () => quotaReceipt,
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 429)
+  assert.equal(fx.res._kinGatewayRetry, 'never')
+})
+
 test('a verified quota rejection may leave VM channels when the scheduler cannot switch accounts', async (t) => {
   const fx = fixture(t, { body: { input: toolsTurn }, hop: async () => quotaReceipt })
   fx.args.schedulerRuntime.switchNode = async () => {
@@ -886,6 +822,76 @@ test('a verified quota rejection may leave VM channels when the scheduler cannot
   assert.equal(fx.res.statusCode, 429)
   assert.equal(fx.res._kinExternalFallback, true)
   assert.deepEqual(fx.chunks, [])
+})
+
+test('websocket_connection_limit_reached switches slots without cooling down account and maps exhausted to 429/503 next-channel', async (t) => {
+  const wsLimitErr = {
+    ok: false,
+    status: 400,
+    committed: false,
+    upstreamSent: '0',
+    body: {
+      error: {
+        code: 'websocket_connection_limit_reached',
+        message: 'Responses websocket connection limit reached (60 minutes).',
+      },
+    },
+  }
+  let telemetryCalls = 0
+  const fx = fixture(t, {
+    body: { stream: true, input: toolsTurn },
+    hop: async ({ exec, onEvent }) => {
+      if (exec.vmId === 'gpt-a') return wsLimitErr
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, terminalState: 'verified' }
+    },
+  })
+  fx.args.schedulerRuntime.enqueueCodexVmTelemetry = () => {
+    telemetryCalls++
+  }
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(telemetryCalls, 0)
+  assert.equal(fx.args.logBag.attempt_count, 2)
+
+  // Exhausted across all slots: non-panel client gets 429 (rewritten from 503) with next-channel
+  const exhausted = fixture(t, {
+    body: { stream: true, input: toolsTurn },
+    hop: async () => wsLimitErr,
+  })
+  await handleCodexProtocol(exhausted.args)
+  assert.equal(exhausted.res.statusCode, 429)
+  assert.equal(exhausted.res._kinGatewayRetry, 'next-channel')
+})
+
+test('WS first-event rate_limit_exceeded and server_error normalize and fail over to replacement account', async (t) => {
+  for (const upstreamError of [
+    { stage: 'websocket_first_event', type: 'rate_limit_exceeded', status: 429 },
+    { stage: 'websocket_first_event', type: 'server_error', status: 500 },
+  ]) {
+    const seen = []
+    const fx = fixture(t, {
+      body: { stream: true, input: toolsTurn },
+      hop: async ({ exec, onEvent }) => {
+        seen.push(exec.vmId)
+        if (exec.vmId === 'gpt-a') {
+          return {
+            ok: false,
+            status: 400,
+            committed: false,
+            upstreamSent: '1',
+            body: { error: { code: 'upstream_status', message: 'upstream error' } },
+            upstreamError,
+          }
+        }
+        await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+        return { ok: true, status: 200, body: response, terminalState: 'verified' }
+      },
+    })
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 200)
+    assert.ok(seen.includes('gpt-b'))
+  }
 })
 
 test('a streaming client sees only the replacement account response after a first-event rejection', async (t) => {
@@ -976,6 +982,32 @@ test('Codex 401 revoked does not rotate or retry', async (t) => {
   assert.equal(fx.args.logBag.codex_access_rotated, undefined)
   // 两个槽都没碰 token 端点
   assert.equal(refreshCalls, 0)
+})
+
+test('Codex 401 invalid_grant rotation race refreshes and retries without parking', async (t) => {
+  let hops = 0
+  let refreshes = 0
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops++
+      if (hops === 1) return { ok: false, status: 401, body: { error: { code: 'invalid_grant' } } }
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    refresh: async () => {
+      refreshes++
+      return { ok: true, access_token: 'at-race', refresh_token: 'rt-race' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(refreshes, 1)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(fx.args.logBag.vm_id, 'gpt-a')
+  const vm = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a.json'), 'utf8'))
+  assert.equal(vm.schedulable, true)
+  assert.equal(vm.unschedulable, undefined)
 })
 
 test('Codex 401 token-expired passes through when the rotation fails', async (t) => {
