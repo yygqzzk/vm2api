@@ -81,6 +81,7 @@ import {
   canOfficialCc,
   isApiKeyMode,
   isAnySetupTokenMode,
+  isOfficialSetupTokenGrant,
   isOfficialSetupTokenMode,
   isSetupTokenMode,
   looksLikeConsoleApiKey,
@@ -268,6 +269,7 @@ import {
   resolveKernelDataplane,
   SESSION_SLOT_MAX,
   SESSION_SLOT_MIN,
+  slotSupportsMachineProfileKernel,
   validateInferenceRoutingPatch,
 } from '../vm/slot-engine.mjs'
 import {
@@ -1008,7 +1010,6 @@ export function createPanelHandler(ctx) {
     geminiSlotPrefs: ctx.geminiSlotPrefs || null,
     geminiOwnersRepo: ctx.geminiOwnersRepo || null,
     schedulerRuntime: resolveSchedulerRuntime,
-    stickyRouter: () => ctx.stickyRouter,
     writeSSEHeaders: ctx.writeSSEHeaders || null,
     json,
     readBody,
@@ -6455,9 +6456,10 @@ export function createPanelHandler(ctx) {
           const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
           const slotDir = path.join(cfg.paths.project, 'vms', id)
           try {
-            await slotHost(prev).clearSlotState?.(prev, slotDir)
+            await (slotHost(prev).wipeSlotCredentials?.(prev, slotDir) ??
+              slotHost(prev).clearSlotState?.(prev, slotDir))
           } catch (err) {
-            console.warn(`[credential/clear] vm=${id} clearSlotState failed: ${err?.message || err}`)
+            console.warn(`[credential/clear] vm=${id} wipeSlotCredentials failed: ${err?.message || err}`)
           }
           const removed = []
           for (const file of [
@@ -6500,7 +6502,19 @@ export function createPanelHandler(ctx) {
               record.expires_at = null
               record.codex = {}
               record.claude = {}
+              const hadMachineProfile = Boolean(
+                (record.machine_profile && typeof record.machine_profile === 'object') ||
+                  record.machine_profile_opt_in === true ||
+                  record.machine_profile_mode === '3os',
+              )
               delete record.machine_profile
+              if (hadMachineProfile) {
+                record.machine_profile_opt_in = true
+                if (record.fingerprint && typeof record.fingerprint === 'object') {
+                  delete record.fingerprint.device_id
+                  delete record.fingerprint.os_family
+                }
+              }
               record.slot_epoch = (Number(record.slot_epoch) || 0) + 1
               record.worker_credential = null
               record.refresh_status = null
@@ -6610,6 +6624,9 @@ export function createPanelHandler(ctx) {
               },
               { forceReseed: true },
             )
+            if (ensured.profile) {
+              vm.machine_profile_opt_in = true
+            }
             if (ensured.profile?.reseed_nonce) {
               vm.profile_reseed_nonce = ensured.profile.reseed_nonce
             }
@@ -6626,10 +6643,16 @@ export function createPanelHandler(ctx) {
             try {
               const liveCred = readWorkerCredentialFile(homeDir)
               if (liveCred && ensured.profile) {
-                writeWorkerCredentialFile(homeDir, {
-                  ...liveCred,
-                  machineProfile: toPublicSlotMachineProfile(ensured.profile),
-                })
+                const kernelSupportsMp = slotSupportsMachineProfileKernel(cfg.paths.project, vm, { homeDir })
+                if (kernelSupportsMp) {
+                  writeWorkerCredentialFile(homeDir, {
+                    ...liveCred,
+                    machineProfile: toPublicSlotMachineProfile(ensured.profile),
+                  })
+                } else {
+                  const { machineProfile: _mp1, machine_profile: _mp2, ...restCred } = liveCred
+                  writeWorkerCredentialFile(homeDir, restCred, { includeMachineProfile: false })
+                }
               }
             } catch {}
             resetSlotSessionState({
@@ -6879,9 +6902,10 @@ export function createPanelHandler(ctx) {
           if ((timezone || locale) && !isCodexVm(vm) && vm.machine_profile && typeof vm.machine_profile === 'object') {
             const slotDir = path.join(cfg.paths.project, 'vms', id)
             const homeDir = path.join(slotDir, 'cli-home')
+            const kernelSupportsMp = slotSupportsMachineProfileKernel(cfg.paths.project, vm, { homeDir })
             try {
               const liveCred = readWorkerCredentialFile(homeDir)
-              if (liveCred) {
+              if (liveCred && kernelSupportsMp) {
                 writeWorkerCredentialFile(homeDir, {
                   ...liveCred,
                   machineProfile: toPublicSlotMachineProfile(vm.machine_profile),
@@ -7656,8 +7680,9 @@ export function createPanelHandler(ctx) {
             try {
               const slotDir = path.join(cfg.paths.project, 'vms', id)
               const homeDir = path.join(slotDir, 'cli-home')
+              const kernelSupportsMp = slotSupportsMachineProfileKernel(cfg.paths.project, vm, { homeDir })
               const liveCred = readWorkerCredentialFile(homeDir)
-              if (liveCred) {
+              if (liveCred && kernelSupportsMp) {
                 writeWorkerCredentialFile(homeDir, {
                   ...liveCred,
                   machineProfile: toPublicSlotMachineProfile(vm.machine_profile),
@@ -8185,7 +8210,7 @@ export function createPanelHandler(ctx) {
             })
             return json(res, 200, panel.ok({ ...committed, source: oauth.source, flavor: 'codex' }))
           }
-          const code = body.code || body.auth_code || ''
+          const code = body.code || body.auth_code || body.callback || body.callback_url || ''
           const flavor = body.flavor || body.type || ''
           const sessionKey = String(body.session_id || body.sessionId || '')
           let oauth
@@ -8215,24 +8240,24 @@ export function createPanelHandler(ctx) {
               proxyPool,
             })
           }
-          // The paste-code mint is the CLI's own setup token: inference-only,
-          // one year, no refresh. That is `official-setup-token`; the converted
-          // setup-token mode is the one that still carries a refresh token.
-          const mintedSetupToken =
-            (normalizeOauthFlavor(flavor) === 'setup_token' ||
-              oauth.flavor === 'setup_token' ||
-              oauth.flavor === 'setup-token') &&
-            !String(oauth.refresh_token || '').trim()
-          if (looksLikeOfficialSetupToken(code) || oauth.flavor === SETUP_TOKEN_FLAVOR || mintedSetupToken) {
-            oauth.type = 'official-setup-token'
-            oauth.mode = 'official-setup-token'
-          } else if (
+          // Official CLI `claude setup-token` grants inference-only without refresh;
+          // browser setup-token link exchange runs the same full-scope OAuth + post-token
+          // sequence as sessionKey setup-token import and registers under Console mode.
+          const wantsSetupToken =
             normalizeOauthFlavor(flavor) === 'setup_token' ||
             oauth.flavor === 'setup_token' ||
             oauth.flavor === 'setup-token'
+          if (
+            looksLikeOfficialSetupToken(code) ||
+            oauth.flavor === SETUP_TOKEN_FLAVOR ||
+            isOfficialSetupTokenGrant(oauth)
           ) {
+            oauth.type = 'official-setup-token'
+            oauth.mode = 'official-setup-token'
+          } else if (wantsSetupToken) {
             oauth.type = 'setup-token'
             oauth.mode = 'setup-token'
+            oauth.oauth_registration = 'console'
           }
           if (body.auth_scheme || body.authScheme) oauth.auth_scheme = body.auth_scheme || body.authScheme
           if (oauth.access_token && !oauthFromVm) {
@@ -8253,7 +8278,10 @@ export function createPanelHandler(ctx) {
             res,
             200,
             panel.ok({
-              vm: summarizeVm(existing, cfg.paths.project, ctx.routingConfig),
+              vm: attachSupplierFields(
+                summarizeVm(existing, cfg.paths.project, ctx.routingConfig),
+                supplierTagStore.get('vm', id),
+              ),
               proxy_used: !!slotProxy.proxyUrl,
               oauth_email: existing.claude?.email,
               has_refresh: existing.claude?.has_refresh,

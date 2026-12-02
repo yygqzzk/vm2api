@@ -24,6 +24,7 @@ import { importWorkerCredential, syncClaudeClientCredentials } from '../transpor
 import {
   notifyRustKernelSlotReset,
   rustKernelHealth,
+  rustKernelProcessUp,
   rustKernelReachable,
   rustKernelBusy,
 } from '../transport/rust-kernel-client.mjs'
@@ -246,9 +247,10 @@ export function createImportCommit(ctx) {
     }
     if (accountSwapped) {
       try {
-        await slotHost(existing).clearSlotState?.(existing, slotDir)
+        await (slotHost(existing).wipeSlotCredentials?.(existing, slotDir) ??
+          slotHost(existing).clearSlotState?.(existing, slotDir))
       } catch (err) {
-        console.warn(`[import-commit] vm=${vmId} clearSlotState failed before swap: ${err?.message || err}`)
+        console.warn(`[import-commit] vm=${vmId} wipeSlotCredentials failed before swap: ${err?.message || err}`)
       }
       wipeSlotSessionAndTelemetryState(slotDir)
     }
@@ -306,11 +308,23 @@ export function createImportCommit(ctx) {
     const activeCragManifest = !isCodexVm(existing)
       ? activeCragManifestForSlot(ctx.cfg.paths.project, existing, workerExec.homeDir)
       : null
-    const kernelSupportsMachineProfile = supportsSlotMachineProfileKernel({
-      manifest: activeCragManifest,
-      capabilities: liveKernelHealth?.capabilities || existing?.workerStatus?.capabilities || null,
-    })
-    if (!isCodexVm(existing) && existing.machine_profile && kernelSupportsMachineProfile) {
+    const observedCaps = liveKernelHealth?.capabilities || existing?.workerStatus?.capabilities || null
+    const observedVersion = liveKernelHealth?.software_version || liveKernelHealth?.version || null
+    const kernelSupportsMachineProfile =
+      fromNativeLogin &&
+      !activeCragManifest &&
+      !rustKernelProcessUp(liveKernelHealth) &&
+      !Array.isArray(observedCaps) &&
+      !observedVersion
+        ? Boolean(existing.machine_profile)
+        : supportsSlotMachineProfileKernel({
+            manifest: activeCragManifest,
+            capabilities: observedCaps,
+            version: observedVersion,
+          })
+    const includeMachineProfile =
+      !isCodexVm(existing) && Boolean(existing.machine_profile) && kernelSupportsMachineProfile
+    if (includeMachineProfile) {
       importedCredential.machineProfile = toPublicSlotMachineProfile(existing.machine_profile)
     } else {
       delete importedCredential.machineProfile
@@ -319,7 +333,7 @@ export function createImportCommit(ctx) {
       typeof ctx.importWorkerCredential === 'function' ? ctx.importWorkerCredential : importWorkerCredential
     let workerImport = null
     for (let attempt = 0; attempt < 30; attempt++) {
-      workerImport = await importCred(workerExec, importedCredential)
+      workerImport = await importCred(workerExec, importedCredential, { includeMachineProfile })
       if (workerImport.ok) break
       if (process.env.KIN_CRS_MOCK === '1') break
       await new Promise((resolve) => setTimeout(resolve, 100))

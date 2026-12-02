@@ -2,6 +2,7 @@
  * Codex hop from handle-protocol backed solely by Rust `kin-scheduler` (M3 / D4).
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
+import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
@@ -846,6 +847,10 @@ export async function handleCodexProtocol({
       error: { type: 'permission_error', code: restriction.code, message: restriction.message },
     })
   }
+  if (protocol === 'openai.responses') {
+    const replay = codexViewOfResponsesHistory(ctx.body)
+    if (replay !== ctx.body) ctx = { ...ctx, body: replay }
+  }
   let pfCompile = null
   if (pfMode === 'go') {
     try {
@@ -1062,11 +1067,12 @@ export async function handleCodexProtocol({
   const inboundSession = sessionFrom(req, converted.body)
   const stateBound = Boolean(inboundSession.previous_response_id || preCheck.pin)
   const sessionMode = outboundSessionMode(routing)
-  const callerSession = extractCallerSession({
-    inbound: converted.body,
-    body: converted.body,
-    headers: req.headers,
-  })
+  const callerSession =
+    extractCallerSession({
+      inbound: converted.body,
+      body: converted.body,
+      headers: req.headers,
+    }) || String(req?._responsesWsChainSessionId || '').trim()
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
   const hop = ops.streamCodexKernel || streamCodexKernel
@@ -1142,6 +1148,8 @@ export async function handleCodexProtocol({
   let activeLeaseId = null
   let activeVmId = null
   let activeStoodIn = false
+  let activeResetGeneration = 0
+  let activeSlotSwitched = false
   let activeCommitted = false
   let commitPromise = null
   let releaseLocalInFlight = null
@@ -1196,10 +1204,22 @@ export async function handleCodexProtocol({
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
     activeStoodIn = acquired.stood_in === true
+    activeResetGeneration = Number(acquired.reset_generation) || 0
+    const priorNodeKey = String(acquired.prior_node_key || '').trim()
+    const selectedNodeKey = activeVmId ? formatNodeKey('codex_vm', activeVmId) : ''
+    activeSlotSwitched = Boolean(
+      activeStoodIn ||
+        acquired.sticky_rebound === true ||
+        (priorNodeKey && selectedNodeKey && priorNodeKey !== selectedNodeKey),
+    )
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
     const switchCodexNode = async (failureReport) => {
       releaseLocalInFlightNow()
+      if (gone.signal.aborted) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        return { ok: false, aborted: true }
+      }
       excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
       switches += 1
       if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
@@ -1214,7 +1234,6 @@ export async function handleCodexProtocol({
         return { ok: false, exhausted: true }
       }
       const prevLeaseId = activeLeaseId
-      activeLeaseId = null
       try {
         const switched = await rt.switchNode(
           {
@@ -1229,14 +1248,25 @@ export async function handleCodexProtocol({
           { signal: gone.signal },
         )
         activeLeaseId = switched.lease_id
+        if (gone.signal.aborted) {
+          await releaseActiveLeaseNow({ outcome: 'aborted' })
+          return { ok: false, aborted: true }
+        }
         activeVmId = String(switched.selected_node?.node_id || '')
         activeStoodIn = switched.stood_in === true
+        activeResetGeneration = Number(switched.reset_generation) || activeResetGeneration
+        activeSlotSwitched = true
         activeCommitted = false
         commitPromise = null
         if (switched.resolved_pool_id) logBag.resolved_pool_id = switched.resolved_pool_id
         return { ok: true }
       } catch (switchErr) {
-        if (isAbortErr(switchErr, gone.signal)) return { ok: false, aborted: true }
+        if (isAbortErr(switchErr, gone.signal)) {
+          // The scheduler may have consumed the old lease; release by ID is idempotent.
+          await releaseActiveLeaseNow({ outcome: 'aborted' })
+          return { ok: false, aborted: true }
+        }
+        activeLeaseId = null
         if (
           switchErr instanceof SchedulerUnavailableError ||
           switchErr?.code === 'scheduler_unavailable' ||
@@ -1338,19 +1368,26 @@ export async function handleCodexProtocol({
       let streamedImageUsage = null
       let conversionError = null
       const attemptStartedAt = Date.now()
+      const codexBaseEpoch = `${activeStoodIn ? 'standin' : 'vm'}:${vm.id}`
       const sessionOptions = {
         vmId: vm.id,
         accountId: vm.id,
         firstUserIdentity,
         clientIp: clientIp(req),
         userAgent: req.headers?.['user-agent'] || '',
-        epoch: `${activeStoodIn ? 'standin' : 'vm'}:${vm.id}`,
+        slotSwitched: activeSlotSwitched,
+        sessionPurified: activeSlotSwitched || activeResetGeneration > 0,
+        epoch: activeResetGeneration > 0 ? `${codexBaseEpoch}:rg${activeResetGeneration}` : codexBaseEpoch,
       }
       const outboundSessionId =
-        sessionMode === 'passthrough'
+        sessionMode === 'passthrough' && !activeSlotSwitched && activeResetGeneration === 0
           ? inboundSession.session_id ||
             resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: 'passthrough', officialClient: true })
-          : resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: sessionMode })
+          : resolveOutboundSessionId(callerSession, {
+              ...sessionOptions,
+              mode: sessionMode,
+              ...(sessionMode === 'passthrough' ? { officialClient: true } : {}),
+            })
       const session = {
         session_id: outboundSessionId,
         previous_response_id: inboundSession.previous_response_id,
@@ -1736,14 +1773,18 @@ export async function handleCodexProtocol({
       }
       if (res.headersSent || hopEmitted) {
         if (!gone.signal.aborted) recordFinal400?.(result)
-        await releaseActiveLeaseNow({
-          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-          http_status: failureReport.http_status || undefined,
-          error_class: failureReport.error_class,
-          error_signature: failureReport.error_signature,
-          error_message: failureReport.error_message,
-          retry_after_sec: failureReport.retry_after_sec,
-        })
+        if (gone.signal.aborted || isClientCancelledResult(result)) {
+          await releaseActiveLeaseNow({ outcome: 'aborted' })
+        } else {
+          await releaseActiveLeaseNow({
+            outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+            http_status: failureReport.http_status || undefined,
+            error_class: failureReport.error_class,
+            error_signature: failureReport.error_signature,
+            error_message: failureReport.error_message,
+            retry_after_sec: failureReport.retry_after_sec,
+          })
+        }
         stats.errors++
         logBag.error_code = result?.body?.error?.code || 'codex_upstream'
         logBag.upstream_status = result?.status || 0

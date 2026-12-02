@@ -49,6 +49,7 @@ import {
   parseGeminiGeneratePath,
   parseGeminiModelGetPath,
   parseMasterPinnedGeminiEnvId,
+  runGeminiLoopbackTestChat,
   checkGeminiAccounts,
   warmGeminiEnvironments,
 } from './lib/gemini/routes.mjs'
@@ -83,7 +84,7 @@ import {
   isCragZombieGuardTarget,
   normalizeCragZombieGuardConfig,
 } from './lib/vm/crag-zombie-guard.mjs'
-import { kernelFaults, rustKernelHealth } from './lib/transport/rust-kernel-client.mjs'
+import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
 import { recycleStaleCodexKernels } from './lib/transport/codex-kernel-supervisor.mjs'
 import { slotExec } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
@@ -122,7 +123,7 @@ import { filterModelCatalogForKey } from './lib/admin/key-models.mjs'
 import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
 import { bootstrapSchedulerPools } from './lib/db/repos/scheduler-pools-repo.mjs'
-import { createSchedulerRuntime, formatNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
+import { createSchedulerRuntime, formatNodeKey, parseNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
 import { createDailySessionGate } from './lib/pool/daily-session-gate.mjs'
 import { SettingsRepo } from './lib/db/repos/settings-repo.mjs'
 import { ApiEndpointStore } from './lib/admin/api-endpoints.mjs'
@@ -190,7 +191,9 @@ import { atomicWriteJson, vmLockBusy, withVmLock } from './lib/vm/vm-file.mjs'
 import { slotImageSpec } from './lib/cluster/slot-image.mjs'
 import { OS_CATALOG } from './lib/vm/os-catalog.mjs'
 import { isKvmRuntime } from './lib/vm/runtime-kind.mjs'
+import { slotHost } from './lib/vm/slot-host.mjs'
 import { resolveKernelDataplane } from './lib/vm/slot-engine.mjs'
+import { resetSlotSessionState } from './lib/protocol/issued-tool-replay.mjs'
 import {
   assertCragSubscriptionTarget,
   isCragSubscriptionSlotEnabled,
@@ -778,12 +781,6 @@ if (routingConfig?.logging) {
     mutedErrorClasses: routingConfig.logging.muted_error_classes,
   })
 }
-runAtActivation('request-log-cleanup', () => {
-  try {
-    requestLog.cleanup()
-  } catch {}
-  requestLog.startCleanupScheduler()
-})
 
 // Set once the cluster manager exists; node local rows probe through it.
 let localEgressCluster = null
@@ -839,7 +836,7 @@ try {
   console.warn('[bootstrap] local egress seed failed', e?.message || e)
 }
 
-initPoolRuntime()
+initPoolRuntime({ startMaintenance: false })
 try {
   applyRoutingTierConcurrency(routingConfig.tiers, { preserveExisting: true })
 } catch (e) {
@@ -903,48 +900,23 @@ healthMonitor = createHealthProbeMonitor({
       prompt: real.prompt,
       max_tokens: real.max_tokens,
       timeoutMs: real.timeout_ms,
-      personaMode: 'overwrite',
       baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
-      unofficial: false,
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
     }),
   listGeminiTargets: async () => {
     if (!geminiScheduler?.catalog) return { models: [], accounts: [] }
     return geminiScheduler.catalog()
   },
-  runGeminiProbe: async ({ model, prompt, timeout_ms }) => {
-    if (!geminiScheduler?.complete) return { ok: false, error: 'gemini_scheduler_unavailable' }
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeout_ms || 60_000)
-    try {
-      const turn = await geminiScheduler.complete({
-        model,
-        text: prompt || 'hello',
-        startedAt: Date.now(),
-        signal: controller.signal,
-        allowUnprefixedNonGemini: false,
-      })
-      return {
-        ok: true,
-        status: turn?.upstream_status ?? 200,
-        text: turn?.text || 'ok',
-        vm_id: turn?.account_id ? `gemini:${turn.account_id}` : 'gemini',
-        account_id: turn?.account_id || null,
-        model: turn?.response_model || turn?.model || model,
-        stop_reason: turn?.stopReason || 'end_turn',
-        usage: turn?.usage || { input_tokens: 0, output_tokens: 0 },
-      }
-    } catch (error) {
-      return {
-        ok: false,
-        status: error?.upstreamStatus || error?.status || 0,
-        error: error?.message || error?.code || String(error),
-      }
-    } finally {
-      clearTimeout(timer)
-    }
-  },
+  runGeminiProbe: async ({ model, prompt, timeout_ms }) =>
+    runGeminiLoopbackTestChat({
+      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
+      apiKey: cfg.api_key,
+      model,
+      prompt: prompt || 'hello',
+      timeoutMs: timeout_ms || 60_000,
+      extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
+    }),
 })
 const testReports = new TestReports({
   db: getDb(),
@@ -1999,6 +1971,55 @@ schedulerRuntime = createSchedulerRuntime({
     console.warn(`[scheduler-runtime] ${info?.phase || 'error'}:`, err?.message || err)
   },
 })
+schedulerRuntime.setResetSlotKernelHandler(async ({ filter = {}, nodeKey = null, sessionIds = [] } = {}) => {
+  const allowAll = Boolean(filter.allowAll || filter.all)
+  const targetSession = filter.session_id ? String(filter.session_id).trim() : null
+  const vmIds = new Set()
+  if (filter.node_id && (!filter.node_type || filter.node_type === 'claude_vm')) {
+    vmIds.add(String(filter.node_id).trim())
+  }
+  if (nodeKey) {
+    try {
+      const parsed = parseNodeKey(nodeKey)
+      if (parsed?.node_id && parsed.node_type === 'claude_vm') vmIds.add(String(parsed.node_id).trim())
+    } catch {}
+  }
+  if (allowAll) {
+    resetSlotSessionState({ all: true })
+  } else {
+    for (const sid of new Set([targetSession, ...(Array.isArray(sessionIds) ? sessionIds : [])].filter(Boolean))) {
+      resetSlotSessionState({ sessionId: sid })
+    }
+    if (!targetSession) {
+      for (const vmId of vmIds) {
+        const vm = getVm(cfg.paths.project, vmId)
+        resetSlotSessionState({
+          vmId,
+          accountId: vm?.claude?.account_uuid || vm?.account_uuid || null,
+        })
+      }
+    }
+  }
+  const targetVms = allowAll
+    ? listVms(cfg.paths.project, routingConfig)
+        .map((v) => v?.id)
+        .filter(Boolean)
+    : [...vmIds]
+  for (const vmId of targetVms) {
+    const vm = getVm(cfg.paths.project, vmId)
+    if (!vm || isCodexVm(vm)) continue
+    const slotDir = path.join(cfg.paths.project, 'vms', vmId)
+    if (!targetSession) {
+      try {
+        await slotHost(vm).resetSessionState?.(vm, slotDir)
+      } catch {}
+    }
+    triggerRustKernelSlotReset(vm, slotDir, {
+      sessionId: targetSession,
+      wipeDisk: !targetSession,
+    })
+  }
+})
 poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)
 apiScheduler?.setSchedulerRuntime?.(schedulerRuntime)
@@ -3004,6 +3025,13 @@ server.listen(cfg.port, cfg.host, () => {
       startDashboardAggregator(getPgPool())
       onLeaderStop(() => stopDashboardAggregator())
     }
+    try {
+      Promise.resolve(requestLog.cleanup()).catch(() => {})
+    } catch {}
+    requestLog.startCleanupScheduler()
+    onLeaderStop(() => requestLog.stopCleanupScheduler())
+    poolScheduler?.startMaintenance?.()
+    onLeaderStop(() => poolScheduler?.stopMaintenance?.())
     {
       stopRiskGcTimer()
       riskGcTimer = setInterval(() => {
