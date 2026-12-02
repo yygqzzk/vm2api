@@ -7,6 +7,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { maxRequestBytes } from '../core/config.mjs'
 import { callGoWorker, interruptWorker, streamGoWorker, workerHealth, workerPaths } from './go-worker-client.mjs'
+import { isCodexStreamCommitEvent } from './codex-stream-policy.mjs'
 import http from 'node:http'
 import fs from 'node:fs'
 
@@ -427,7 +428,7 @@ export async function callCodexKernel(opts = {}) {
   }
 }
 
-export async function streamCodexKernel(opts = {}) {
+export async function streamCodexKernel({ forwardLifecycle = false, ...opts } = {}) {
   const exec = withCodexKernelExec(opts.exec)
   const usePacked = canUseUdsPacked(exec, opts)
   const vmId = String(opts?.exec?.vmId || opts?.exec?.vm?.id || '').trim()
@@ -436,6 +437,7 @@ export async function streamCodexKernel(opts = {}) {
     const out = remapVia(
       await streamGoWorker({
         ...opts,
+        commitEvent: forwardLifecycle ? isCodexStreamCommitEvent : undefined,
         maxRequestBytes: maxRequestBytes(opts.routing),
         exec,
         requestPath: usePacked

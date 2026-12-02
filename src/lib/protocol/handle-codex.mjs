@@ -1420,6 +1420,7 @@ export async function handleCodexProtocol({
             redactionSession: String(req.headers?.['x-session-id'] || inboundSession.session_id || ''),
             gatewayRequestId: res?._kinRequestId || null,
             onInterruptReady: req?._onCodexInterruptReady,
+            forwardLifecycle: stream && protocol === 'openai.responses',
             body: outboundBody,
             envelope: {
               body: outboundBody,
