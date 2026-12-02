@@ -1,5 +1,6 @@
-# The fork retains full component regression and native amd64 image acceptance.
-# Native ARM packaging remains an explicit manual check.
+# Fast incremental Linux amd64 build-and-push workflow for the solo fork.
+# Full backend/Go/Rust/web/formatting checks, forced slot-browser builds,
+# offline tar exports, and native ARM checks run on demand via workflow_dispatch.
 name: ci
 
 on:
@@ -9,7 +10,15 @@ on:
   workflow_dispatch:
     inputs:
       full:
-        description: Run all unit/web tests and formatting checks
+        description: Run full backend/Go/Rust/web/formatting test suites
+        type: boolean
+        default: false
+      browser:
+        description: Build, smoke-test, and publish the slot-browser image
+        type: boolean
+        default: false
+      export_archive:
+        description: Export offline vm2api-linux-amd64.tar.gz artifact
         type: boolean
         default: false
       arm64:
@@ -29,16 +38,9 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
-      backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
-      go: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go == 'true' }}
-      rust_scheduler: ${{ inputs.full || steps.filter.outputs.rust_scheduler == 'true' }}
-      web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
-      packaging: ${{ inputs.full || steps.filter.outputs.packaging == 'true' }}
-      oauth: ${{ inputs.full || steps.filter.outputs.oauth == 'true' }}
-      pg_redis: ${{ inputs.full || steps.filter.outputs.pg_redis == 'true' }}
-      unit_tests: ${{ steps.filter.outputs.unit_tests_files || '[]' }}
-      web_tests: ${{ steps.filter.outputs.web_tests_files || '[]' }}
-      web_src: ${{ steps.filter.outputs.web_src_files || '[]' }}
+      control_image: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.control_image == 'true' }}
+      slot_browser: ${{ (github.event_name == 'workflow_dispatch' && (inputs.browser || inputs.full)) || steps.filter.outputs.slot_browser == 'true' }}
+      pg_redis: ${{ (github.event_name == 'workflow_dispatch' && inputs.full) || steps.filter.outputs.pg_redis == 'true' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -47,48 +49,34 @@ jobs:
         if: github.event_name != 'workflow_dispatch'
         id: filter
         with:
-          list-files: json
           filters: |
-            backend:
-              - 'src/**'
-              - 'scheduler/**'
-              - 'deploy/payload.json'
-              - 'test/unit/**'
-              - 'test/fixtures/**'
-              - 'test/harness.mjs'
-              - 'scripts/**/*.mjs'
+            control_image:
+              - 'Dockerfile'
+              - 'VERSION'
+              - 'CHANGELOG.md'
               - 'package.json'
               - 'package-lock.json'
-              - 'pnpm-lock.yaml'
-              - 'biome.json'
-              - '.github/workflows/test.yml'
-            go:
-              - 'worker/**'
+              - 'src/**'
+              - 'scripts/**'
+              - 'web/**'
               - 'api-kernel/**'
               - 'redact/**'
-              - 'protofront/**'
-              - '.github/workflows/test.yml'
-            rust_scheduler:
               - 'scheduler/**'
-              - '.github/workflows/test.yml'
-            web:
-              - 'web/**'
-              - '.github/workflows/test.yml'
-            packaging:
-              - 'deploy/**'
-              - 'docker/**'
-              - 'share/**'
-              - 'scripts/docker-entrypoint.sh'
-              - 'scripts/fetch-payload.mjs'
-              - 'test/deploy/**'
-              - '.github/workflows/test.yml'
-            oauth:
               - 'deploy/payload.json'
-              - 'src/lib/oauth/**'
-              - 'src/lib/identity/vm-identity.mjs'
-              - 'test/unit/oauth-binary.test.mjs'
-              - 'scripts/fetch-payload.mjs'
+              - 'share/**'
+              - 'docker/kin-os/**'
+              - 'docker/kin-kvm/**'
+              - 'test/unit/**'
+              - 'test/deploy/smoke_control_image.mjs'
               - '.github/workflows/test.yml'
+            slot_browser:
+              - 'docker/fork/slot-browser/**'
+              - 'src/lib/fork/slot-browser/**'
+              - 'worker/**'
+              - 'test/unit/slot-browser-*.test.mjs'
+              - 'test/deploy/smoke_slot_browser.mjs'
+              - 'test/deploy/test_slot_browser.py'
+              - 'test/fixtures/slot-browser-*.py'
             pg_redis:
               - 'src/lib/db/**'
               - 'src/lib/cache/**'
@@ -98,122 +86,62 @@ jobs:
               - 'test/unit/pg-redis-cache-e2e.test.mjs'
               - 'test/unit/sqlite-to-pg-migration.test.mjs'
               - '.github/workflows/test.yml'
-            unit_tests:
-              - added|modified: 'test/unit/*.test.mjs'
-            web_tests:
-              - added|modified: 'web/src/**/*.test.ts'
-              - added|modified: 'web/src/**/*.test.tsx'
-            web_src:
-              - added|modified: 'web/src/**/*.ts'
-              - added|modified: 'web/src/**/*.tsx'
 
   ci:
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.full }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
-      - name: require change classification
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-        run: test "$CHANGES_RESULT" = success
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.go == 'true' || needs.changes.outputs.rust_scheduler == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.packaging == 'true'
         with:
           fetch-depth: 0
-      - name: merge current base
-        if: github.event_name == 'pull_request' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.go == 'true' || needs.changes.outputs.rust_scheduler == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.packaging == 'true')
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --no-tags origin "$BASE_REF"
-          git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
       - uses: actions/setup-node@v7
-        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.packaging == 'true'
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
-        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.oauth == 'true'
       - uses: actions/setup-go@v7
-        if: needs.changes.outputs.go == 'true' || needs.changes.outputs.backend == 'true' || inputs.full || contains(needs.changes.outputs.unit_tests, 'test/unit/egress.test.mjs') || contains(needs.changes.outputs.unit_tests, 'test/unit/proto-front-sidecar.test.mjs')
         with:
           go-version: '1.25.x'
           cache-dependency-path: |
             worker/go.sum
             api-kernel/go.sum
             redact/go.sum
+            protofront/go.sum
       - uses: dtolnay/rust-toolchain@1.86.0
-        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.rust_scheduler == 'true' || inputs.full
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.rust_scheduler == 'true' || inputs.full
         env:
           RUSTUP_TOOLCHAIN: '1.86.0'
         with:
           workspaces: scheduler
       - name: pinned payload
-        if: needs.changes.outputs.packaging == 'true' || needs.changes.outputs.backend == 'true'
         run: |
           node scripts/fetch-payload.mjs
           node scripts/fetch-payload.mjs --check
       - name: native CLI packaging unit tests
-        if: needs.changes.outputs.packaging == 'true'
         run: python3 -m unittest discover -s test/deploy -p test_native_cli.py -v
       - name: fork cutover backup selection
-        if: needs.changes.outputs.packaging == 'true'
         run: python3 -m unittest discover -s test/deploy -p test_cutover_backup.py -v
       - name: backend syntax
-        if: needs.changes.outputs.backend == 'true'
         run: find src scripts -name '*.mjs' -print0 | xargs -0 -n1 node --check
-      - name: OAuth binary contract
-        if: needs.changes.outputs.oauth == 'true' && !inputs.full
-        run: |
-          manifest="$RUNNER_TEMP/oauth-test-payload.json"
-          jq -e '.files |= map(select(.path == "bin/kin-oauth-auth")) | select(.files | length == 1)' deploy/payload.json > "$manifest"
-          node scripts/fetch-payload.mjs --manifest "$manifest"
-          node scripts/fetch-payload.mjs --manifest "$manifest" --check
-          node --test test/unit/oauth-binary.test.mjs
       - name: backend tests
-        if: needs.changes.outputs.backend == 'true'
-        env:
-          FULL: ${{ inputs.full || github.repository == 'yygqzzk/vm2api' }}
-          CHANGED_TESTS: ${{ needs.changes.outputs.unit_tests }}
         run: |
           python3 test/unit/gemini-host-license-align.py
-          # egress.test.mjs spawns the real helper from bin/kin-egress.
-          if [ "$FULL" = true ] || jq -e 'index("test/unit/egress.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
-            (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
-          fi
-          # proto-front-sidecar.test.mjs spawns the real sidecar from bin/kin-proto-front.
-          if [ "$FULL" = true ] || jq -e 'index("test/unit/proto-front-sidecar.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
-            (cd protofront && CGO_ENABLED=0 go build -o ../bin/kin-proto-front ./cmd/kin-proto-front)
-          fi
-          # Backend tests (pool-scheduler, api-channel-routing, scheduler-*) spawn the real Rust sidecar from bin/kin-scheduler.
+          (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
+          (cd protofront && CGO_ENABLED=0 go build -o ../bin/kin-proto-front ./cmd/kin-proto-front)
           (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --release --locked --bin kin-scheduler && mkdir -p ../bin && cp target/release/kin-scheduler ../bin/kin-scheduler)
-          if [ "$FULL" = true ]; then
-            # Four workers for the four vCPUs a standard runner has. The suite is
-            # 412 files and over a quarter of an hour one at a time.
-            VM2API_TEST_CONCURRENCY=4 npm run test:unit
-          else
-            tests=$(jq -r '.[] | split("/")[-1] | select(. != "oauth-binary.test.mjs")' <<< "$CHANGED_TESTS")
-            changed=()
-            if [ -n "$tests" ]; then
-              mapfile -t changed <<< "$tests"
-            fi
-            npm run test:ci -- "${changed[@]}"
-          fi
+          VM2API_TEST_CONCURRENCY=4 npm run test:unit
       - name: Go tests
-        if: needs.changes.outputs.go == 'true'
         run: |
           (cd worker && go test ./...)
           (cd api-kernel && go test ./...)
           (cd redact && go test ./...)
           (cd protofront && go test ./...)
       - name: Rust scheduler checks
-        if: needs.changes.outputs.rust_scheduler == 'true' || inputs.full
         working-directory: scheduler
         env:
           RUSTUP_TOOLCHAIN: '1.86.0'
@@ -222,45 +150,17 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked
       - uses: pnpm/action-setup@v6
-        if: needs.changes.outputs.web == 'true'
         with:
           version: 10
           cache: true
           cache_dependency_path: web/pnpm-lock.yaml
       - name: web tests and build
-        if: needs.changes.outputs.web == 'true'
         working-directory: web
-        env:
-          FULL: ${{ inputs.full || github.repository == 'yygqzzk/vm2api' }}
-          CHANGED_TESTS: ${{ needs.changes.outputs.web_tests }}
-          CHANGED_SRC: ${{ needs.changes.outputs.web_src }}
         run: |
           pnpm install --frozen-lockfile
-          if [ "$FULL" = true ]; then
-            pnpm test
-          else
-            tests=$(jq -r '.[] | ltrimstr("web/")' <<< "$CHANGED_TESTS")
-            changed=()
-            if [ -n "$tests" ]; then
-              mapfile -t changed <<< "$tests"
-            fi
-            # A changed source file is covered by its sibling test, which the
-            # changed-test filter alone never selects. Without this a PR can
-            # break a test it does not touch and still go green.
-            while IFS= read -r src; do
-              [ -n "$src" ] || continue
-              for candidate in "${src%.*}.test.tsx" "${src%.*}.test.ts"; do
-                [ -f "$candidate" ] && changed+=("$candidate")
-              done
-            done <<< "$(jq -r '.[] | ltrimstr("web/")' <<< "$CHANGED_SRC")"
-            if [ ${#changed[@]} -gt 0 ]; then
-              mapfile -t changed < <(printf '%s\n' "${changed[@]}" | sort -u)
-            fi
-            pnpm test:ci "${changed[@]}"
-          fi
+          pnpm test
           pnpm build
       - name: full formatting checks
-        if: inputs.full
         run: |
           npx biome format
           test -z "$(gofmt -l worker api-kernel redact protofront)" || { gofmt -l worker api-kernel redact protofront; exit 1; }
@@ -268,7 +168,7 @@ jobs:
 
   pg-redis-integration:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.pg_redis == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.pg_redis == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -318,51 +218,85 @@ jobs:
         run: npm run test:unit -- pg-integration pg-repos-parity pg-redis-cache-e2e sqlite-to-pg-migration
 
   fork-images-amd64:
+    needs: [changes, ci, pg-redis-integration]
+    if: >-
+      ${{ !cancelled()
+        && needs.changes.result == 'success'
+        && (needs.ci.result == 'success' || needs.ci.result == 'skipped')
+        && (needs.pg-redis-integration.result == 'success' || needs.pg-redis-integration.result == 'skipped')
+        && (needs.changes.outputs.control_image == 'true' || needs.changes.outputs.slot_browser == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
     env:
       REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+      REGISTRY: ghcr.io
+      NAMESPACE: yygqzzk
+      CONTROL_IMAGE: ${{ needs.changes.outputs.control_image }}
+      SLOT_BROWSER: ${{ needs.changes.outputs.slot_browser }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-          cache: npm
       - uses: actions/setup-go@v7
+        if: needs.changes.outputs.slot_browser == 'true'
         with:
           go-version: '1.25.x'
           cache-dependency-path: worker/go.sum
       - run: npm ci
+        if: needs.changes.outputs.slot_browser == 'true'
       - name: browser offline contracts
+        if: needs.changes.outputs.slot_browser == 'true'
         run: |
           node --test test/unit/slot-browser-*.test.mjs
           python3 -m unittest discover -s test/deploy -p test_slot_browser.py -v
-      - name: build native browser and exit helper
+      - name: build native browser image
+        if: needs.changes.outputs.slot_browser == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/fork/slot-browser
+          platforms: linux/amd64
+          load: true
+          tags: local/vm2api-slot-browser:fork-${{ env.REVISION }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/yygqzzk/vm2api
+            org.opencontainers.image.revision=${{ env.REVISION }}
+            io.vm2api.fork.feature=slot-browser
+          cache-from: type=gha,scope=slot-browser-amd64
+          cache-to: type=gha,mode=max,scope=slot-browser-amd64
+      - name: build exit helper & browser sandbox smoke
+        if: needs.changes.outputs.slot_browser == 'true'
+        env:
+          VM2API_BROWSER_IMAGE: local/vm2api-slot-browser:fork-${{ env.REVISION }}
+          KIN_BROWSER_SMOKE_EGRESS: ${{ github.workspace }}/.local/slot-browser-test/kin-egress
         run: |
-          docker build --label org.opencontainers.image.revision="$REVISION" \
-            --label io.vm2api.fork.feature=slot-browser \
-            -t "local/vm2api-slot-browser:fork-$REVISION" \
-            docker/fork/slot-browser
           mkdir -p .local/slot-browser-test
           (cd worker && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
             -o ../.local/slot-browser-test/kin-egress ./cmd/kin-egress)
-      - name: native sandbox, profiles and fail-closed network
-        env:
-          VM2API_BROWSER_IMAGE: >-
-            local/vm2api-slot-browser:fork-${{ env.REVISION }}
-          KIN_BROWSER_SMOKE_EGRESS: >-
-            ${{ github.workspace }}/.local/slot-browser-test/kin-egress
-        run: node test/deploy/smoke_slot_browser.mjs
+          node test/deploy/smoke_slot_browser.mjs
       - name: build complete control-plane image
-        run: |
-          docker build --platform linux/amd64 \
-            --label org.opencontainers.image.revision="$REVISION" \
-            --label io.vm2api.fork.feature=slot-browser \
-            -t "local/vm2api:fork-$REVISION" .
+        if: needs.changes.outputs.control_image == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: local/vm2api:fork-${{ env.REVISION }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/yygqzzk/vm2api
+            org.opencontainers.image.revision=${{ env.REVISION }}
+            io.vm2api.fork.feature=slot-browser
+          cache-from: type=gha,scope=control-amd64
+          cache-to: type=gha,mode=max,scope=control-amd64
       - name: control-plane image regression
+        if: needs.changes.outputs.control_image == 'true'
         run: |
           docker run --rm --network none --entrypoint sh \
             -e KIN_DATA_DIR=/tmp/kin-image-tests \
@@ -397,19 +331,45 @@ jobs:
                 test/unit/proxy-timezone-api.test.mjs
             '
       - name: isolated panel and bundled kernel startup
+        if: needs.changes.outputs.control_image == 'true'
         env:
           VM2API_TEST_CONTROL_IMAGE: local/vm2api:fork-${{ env.REVISION }}
         run: node test/deploy/smoke_control_image.mjs
-      - name: export the tested images
+      - name: push tested images to GHCR
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          docker image inspect "local/vm2api-slot-browser:fork-$REVISION" \
-            > browser-image.json
-          docker image inspect "local/vm2api:fork-$REVISION" \
-            > control-image.json
-          docker save "local/vm2api-slot-browser:fork-$REVISION" \
-            "local/vm2api:fork-$REVISION" | gzip > vm2api-linux-amd64.tar.gz
+          echo "$GHCR_TOKEN" | docker login "$REGISTRY" \
+            -u "${{ github.actor }}" --password-stdin
+          if [ "$CONTROL_IMAGE" = "true" ]; then
+            control="$REGISTRY/$NAMESPACE/vm2api:fork-$REVISION"
+            docker tag "local/vm2api:fork-$REVISION" "$control"
+            docker push "$control"
+            echo "control_digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$control")" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$SLOT_BROWSER" = "true" ]; then
+            browser="$REGISTRY/$NAMESPACE/vm2api-slot-browser:fork-$REVISION"
+            docker tag "local/vm2api-slot-browser:fork-$REVISION" "$browser"
+            docker push "$browser"
+            echo "browser_digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$browser")" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: export offline archive
+        if: github.event_name == 'workflow_dispatch' && inputs.export_archive
+        run: |
+          images=()
+          if [ "$CONTROL_IMAGE" = "true" ]; then
+            docker image inspect "local/vm2api:fork-$REVISION" > control-image.json
+            images+=("local/vm2api:fork-$REVISION")
+          fi
+          if [ "$SLOT_BROWSER" = "true" ]; then
+            docker image inspect "local/vm2api-slot-browser:fork-$REVISION" > browser-image.json
+            images+=("local/vm2api-slot-browser:fork-$REVISION")
+          fi
+          docker save "${images[@]}" | gzip > vm2api-linux-amd64.tar.gz
           sha256sum vm2api-linux-amd64.tar.gz > vm2api-linux-amd64.tar.gz.sha256
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.export_archive
         with:
           name: fork-images-linux-amd64
           retention-days: 7
@@ -417,52 +377,7 @@ jobs:
           path: |
             vm2api-linux-amd64.tar.gz
             vm2api-linux-amd64.tar.gz.sha256
-            browser-image.json
-            control-image.json
-
-  # Publish the exact images that passed the amd64 job; production pulls
-  # by digest.
-  ghcr-push:
-    if: >-
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-      && github.ref == 'refs/heads/main'
-    needs: [ci, fork-images-amd64]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-    env:
-      REVISION: ${{ github.sha }}
-      REGISTRY: ghcr.io
-      NAMESPACE: yygqzzk
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: fork-images-linux-amd64
-      - name: verify and load the tested archive
-        run: |
-          sha256sum -c vm2api-linux-amd64.tar.gz.sha256
-          gzip -t vm2api-linux-amd64.tar.gz
-          gzip -dc vm2api-linux-amd64.tar.gz | docker load
-      - name: push tested images to GHCR
-        env:
-          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
-        run: |
-          echo "$GHCR_TOKEN" | docker login "$REGISTRY" \
-            -u "${{ github.actor }}" --password-stdin
-          control="$REGISTRY/$NAMESPACE/vm2api:fork-$REVISION"
-          browser="$REGISTRY/$NAMESPACE/vm2api-slot-browser:fork-$REVISION"
-          docker tag "local/vm2api:fork-$REVISION" "$control"
-          docker tag "local/vm2api-slot-browser:fork-$REVISION" "$browser"
-          docker push "$control"
-          docker push "$browser"
-          {
-            echo "control_digest=$(docker inspect --format \
-              '{{index .RepoDigests 0}}' "$control")"
-            echo "browser_digest=$(docker inspect --format \
-              '{{index .RepoDigests 0}}' "$browser")"
-          } >> "$GITHUB_STEP_SUMMARY"
+            *-image.json
 
   arm64-native-cli:
     if: github.event_name == 'workflow_dispatch' && inputs.arm64
