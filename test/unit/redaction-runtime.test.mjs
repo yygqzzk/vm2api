@@ -202,10 +202,12 @@ http.createServer((req, res) => {
   })
 
   it('marks state unready when helper crashes and recovers on next ensureRedaction', { timeout: 60_000 }, async () => {
-    execFileSync('go', ['build', '-o', bin, './cmd/kin-redact'], {
-      cwd: path.join(process.cwd(), 'redact'),
-      stdio: 'inherit',
-    })
+    if (!fs.existsSync(bin)) {
+      execFileSync('go', ['build', '-o', bin, './cmd/kin-redact'], {
+        cwd: path.join(process.cwd(), 'redact'),
+        stdio: 'inherit',
+      })
+    }
     const policy = { enabled: true, secrets: true, personal: false, words: [], rules: [] }
     const first = await ensureRedaction({ redaction: policy }, { projectRoot: root, binPath: bin })
     helper = first.child

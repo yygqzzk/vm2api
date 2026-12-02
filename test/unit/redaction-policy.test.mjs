@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { defaultRedaction, normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
+import { normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
 
 describe('redaction policy', () => {
   it('treats a missing block as off without inventing protection', () => {
-    assert.deepEqual(normalizeRedaction(undefined), defaultRedaction())
+    assert.deepEqual(normalizeRedaction(undefined), {
+      enabled: false,
+      secrets: true,
+      personal: true,
+      words: [],
+      wordsAnyCase: false,
+      rules: [],
+      kinds: {},
+      allow: [],
+    })
   })
 
   it('rejects coerced booleans and unknown fields', () => {
