@@ -14,11 +14,14 @@ import {
   codexKernelBinDigest,
   codexKernelRequestOptions,
   codexKernelSupervisorStats,
+  codexKernelTracked,
   ensureCodexKernel,
   finishCodexRecycle,
+  kernelEnv,
   recycleStaleCodexKernels,
   resetCodexKernelSupervisorCachesForTests,
   stopCodexKernel,
+  stopIdleCodexKernel,
   writeCodexKernelConfig,
   shouldRecycleCodexKernel,
 } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
@@ -651,4 +654,72 @@ test('codexKernelDescribe fails promptly on truncated response body instead of h
   )
   assert.equal(described.ok, false)
   assert.ok(Date.now() - started < 1500, 'truncated describe response must settle without waiting for timeout')
+})
+
+test('kernelEnv strips proxy variables, supplies glibc MALLOC defaults, and honors overrides', () => {
+  const defaultEnv = kernelEnv({
+    HTTP_PROXY: 'http://proxy.test:8080',
+    HTTPS_PROXY: 'http://proxy.test:8443',
+    ALL_PROXY: 'socks5://127.0.0.1:1080',
+    NO_PROXY: 'localhost',
+    PATH: '/usr/bin',
+  })
+  assert.equal(defaultEnv.HTTP_PROXY, undefined)
+  assert.equal(defaultEnv.HTTPS_PROXY, undefined)
+  assert.equal(defaultEnv.ALL_PROXY, undefined)
+  assert.equal(defaultEnv.NO_PROXY, undefined)
+  assert.equal(defaultEnv.PATH, '/usr/bin')
+  assert.equal(defaultEnv.MALLOC_ARENA_MAX, '2')
+  assert.equal(defaultEnv.MALLOC_MMAP_THRESHOLD_, '131072')
+  assert.equal(defaultEnv.MALLOC_TRIM_THRESHOLD_, '131072')
+
+  const customEnv = kernelEnv({
+    MALLOC_ARENA_MAX: '4',
+    MALLOC_MMAP_THRESHOLD_: '262144',
+    MALLOC_TRIM_THRESHOLD_: '65536',
+  })
+  assert.equal(customEnv.MALLOC_ARENA_MAX, '4')
+  assert.equal(customEnv.MALLOC_MMAP_THRESHOLD_, '262144')
+  assert.equal(customEnv.MALLOC_TRIM_THRESHOLD_, '65536')
+})
+
+test('stopIdleCodexKernel skips untracked or busy kernels, stops idle kernels, and allows respawn', async (t) => {
+  if (process.platform === 'win32') return t.skip('Unix sockets')
+  const vmId = 'vm-stop-idle'
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-stop-idle-'))
+  const exec = { vmId, homeDir: path.join(root, 'vms', vmId, 'cli-home') }
+  t.after(() => {
+    stopCodexKernel(vmId)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const untracked = await stopIdleCodexKernel(exec)
+  assert.equal(untracked.ok, true)
+  assert.equal(untracked.stopped, false)
+  assert.equal(untracked.reason, 'not_running')
+
+  const bin = path.join(root, 'kin-codex-kernel')
+  writeFakeUdsKernel(bin, 'v1', true)
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin })
+  writeCodexKernelConfig(root, { id: vmId }, { token: 'tok', proxyRequired: false })
+
+  const started = await ensureCodexKernel(exec, { timeoutMs: 2000 })
+  assert.equal(started.ok, true)
+  assert.equal(codexKernelTracked(vmId), true)
+
+  const busy = await stopIdleCodexKernel(exec, { getInFlight: () => 1 })
+  assert.equal(busy.ok, true)
+  assert.equal(busy.stopped, false)
+  assert.equal(busy.reason, 'busy')
+  assert.equal(codexKernelTracked(vmId), true)
+
+  const stopped = await stopIdleCodexKernel(exec, { getInFlight: () => 0 })
+  assert.equal(stopped.ok, true)
+  assert.equal(stopped.stopped, true)
+  assert.equal(codexKernelTracked(vmId), false)
+
+  const respawned = await ensureCodexKernel(exec, { timeoutMs: 2000 })
+  assert.equal(respawned.ok, true)
+  assert.notEqual(respawned.reused, true)
+  assert.equal(codexKernelTracked(vmId), true)
 })

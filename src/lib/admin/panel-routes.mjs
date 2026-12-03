@@ -106,7 +106,7 @@ import {
 } from '../oauth/sub2api-account.mjs'
 import { officialCcHome, readOfficialCcStatus, scheduleOfficialCcBootstrap } from '../oauth/official-cc-bootstrap.mjs'
 import { invalidateLiveCredentialCache } from './panel-live-credentials.mjs'
-import { ensureCodexKernel, stopCodexKernel } from '../transport/codex-kernel-supervisor.mjs'
+import { ensureCodexKernel, stopCodexKernel, stopIdleCodexKernel } from '../transport/codex-kernel-supervisor.mjs'
 import { listOfficialModels, seedModelCatalog } from '../protocol/models.mjs'
 import { jevUsageDroppedEvents, jevUsageStorageErrors } from '../protocol/jev-usage.mjs'
 import { getModelPolicy, saveModelPolicy, resetModelPolicy, listPolicyModels } from '../protocol/model-policy.mjs'
@@ -6433,6 +6433,12 @@ export function createPanelHandler(ctx) {
         const reason = body.schedulable ? null : body.reason || 'disabled'
         const summary = setScheduleOff(cfg.paths.project, id, !body.schedulable, { reason, preserveStatus: true })
         ctx.testReports?.auto.sync(id)
+        if (!body.schedulable && summary?.schedulable === false && isCodexVm(currentVm)) {
+          void stopIdleCodexKernel({
+            vmId: id,
+            homeDir: path.join(cfg.paths.project, 'vms', id, 'cli-home'),
+          }).catch(() => {})
+        }
         try {
           const provider = isCodexVm(currentVm) ? 'openai' : 'anthropic'
           const healthy = summary?.schedulable !== false

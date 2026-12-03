@@ -1,8 +1,11 @@
+import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { withTransaction } from '../../db/database.mjs'
 import { VM_TEST_SCHEDULE_PREFIX } from '../../admin/vm-test-schedule.mjs'
 import { vmOwnerId } from '../../admin/resource-owner.mjs'
+import { isCodexVm } from '../../vm/vm-kind.mjs'
 import { patchVmRecord } from '../../vm/vm-registry.mjs'
+import { stopIdleCodexKernel } from '../../transport/codex-kernel-supervisor.mjs'
 import { applyScheduleOff, deriveScheduleFields } from '../../pool/schedule-state.mjs'
 import { reportOutcome, TestReportError } from './rules.mjs'
 
@@ -295,6 +298,12 @@ export class TestAutoSchedule {
       state.pending = null
       state.error = null
       state.last_action.status = 'applied'
+      if ((intent.kind === 'hold' || intent.kind === 'manual') && updated.schedulable === false && isCodexVm(updated)) {
+        void stopIdleCodexKernel({
+          vmId: id,
+          homeDir: path.join(this.projectRoot, 'vms', id, 'cli-home'),
+        }).catch(() => {})
+      }
     } catch (error) {
       state.error = `调度动作未完成：${error.code || error.message}`.slice(0, 240)
       state.last_action.status = 'failed'
