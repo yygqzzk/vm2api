@@ -502,6 +502,10 @@ function imagePayloadSummary(value) {
   return '[omitted-image]'
 }
 
+function inlineImageUrl(key, value) {
+  return key === 'image_url' && typeof value === 'string' && /^data:image\//i.test(value)
+}
+
 function redactImagePayloads(value, seen = new WeakSet()) {
   if (!value || typeof value !== 'object') return value
   if (seen.has(value)) return '[Circular]'
@@ -511,7 +515,7 @@ function redactImagePayloads(value, seen = new WeakSet()) {
   const isImage = type === 'image' || type === 'input_image' || type === 'image_url' || value.source || value.image_url
   const out = {}
   for (const [key, nested] of Object.entries(value)) {
-    if (IMAGE_DATA_KEYS.has(key) && typeof nested === 'string' && nested.length > 32) {
+    if (inlineImageUrl(key, nested) || (IMAGE_DATA_KEYS.has(key) && typeof nested === 'string' && nested.length > 32)) {
       out[key] = imagePayloadSummary(nested)
       continue
     }
@@ -572,7 +576,7 @@ export function sanitizeRequestBodySnapshot(value, opts = {}, seen = new WeakSet
         .map((t) => ({ type: t?.type || 'function', name: t?.name || t?.function?.name || null }))
       continue
     }
-    if (IMAGE_DATA_KEYS.has(k) && typeof v === 'string' && v.length > 32) {
+    if (inlineImageUrl(k, v) || (IMAGE_DATA_KEYS.has(k) && typeof v === 'string' && v.length > 32)) {
       out[k] = imagePayloadSummary(v)
       continue
     }
@@ -583,6 +587,10 @@ export function sanitizeRequestBodySnapshot(value, opts = {}, seen = new WeakSet
         url: Boolean(v.url),
         bytes: typeof v.data === 'string' ? v.data.length : 0,
       }
+      continue
+    }
+    if (k === 'image_url' && v && typeof v === 'object' && inlineImageUrl('image_url', v.url)) {
+      out[k] = { url: true, detail: v.detail || null }
       continue
     }
     out[k] = sanitizeRequestBodySnapshot(v, opts, seen, depth + 1)

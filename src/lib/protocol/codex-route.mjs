@@ -8,6 +8,10 @@ import { normalizeCodexCatalogVersion } from './codex-models.mjs'
 
 export { isCodexVm, normalizeVmKind } from '../vm/vm-kind.mjs'
 
+export function isResponsesPath(pathname) {
+  return pathname === '/v1/responses' || pathname === '/responses'
+}
+
 export const DEFAULT_CODEX_USER_AGENT = 'auto'
 export const CODEX_UPSTREAM_TRANSPORTS = Object.freeze(['prefer_websocket', 'http'])
 

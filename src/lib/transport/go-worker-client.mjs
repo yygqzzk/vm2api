@@ -116,6 +116,10 @@ async function checkInferencePost(beforeInferencePost) {
   if (rejection) throw new InferencePostDenied(rejection)
 }
 
+function throwIfWorkerRequestAborted(signal) {
+  if (signal?.aborted) throw Object.assign(new Error('The operation was aborted'), { code: 'ABORT_ERR' })
+}
+
 async function workerRequest(
   exec,
   {
@@ -134,7 +138,7 @@ async function workerRequest(
     requireInternalToken = false,
   } = {},
 ) {
-  if (signal?.aborted) throw Object.assign(new Error('The operation was aborted'), { code: 'ABORT_ERR' })
+  throwIfWorkerRequestAborted(signal)
   const { socketPath } = workerPaths(exec)
   if (!socketPath) {
     throw Object.assign(new Error('slot worker socket is not configured'), { code: 'worker_socket_missing' })
@@ -149,7 +153,7 @@ async function workerRequest(
           : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))
   // Non-managed inference may serialize on an async codec. Authorize after it, before opening HTTP.
   if (beforeInferencePost && !signal?.aborted) await checkInferencePost(beforeInferencePost)
-  if (signal?.aborted) throw Object.assign(new Error('The operation was aborted'), { code: 'ABORT_ERR' })
+  throwIfWorkerRequestAborted(signal)
   return new Promise((resolve, reject) => {
     const checkedBytes = logicalSize > 0 ? logicalSize : payload?.length || 0
     // Include the headers, session metadata and request_id added around the caller's body.
@@ -412,7 +416,8 @@ async function sendPreparedInference(
       beforeInferencePost: gate,
       onRequestStarted: armAttemptCancel,
     })
-  const first = packedCodec.prepare({ exec, rawBuf, sessionId })
+  throwIfWorkerRequestAborted(signal)
+  const first = await packedCodec.prepare({ exec, rawBuf, sessionId })
   let attempt = first
   let response = await sendPacked(first, beforeInferencePost)
   let cacheMissRetried = false
@@ -422,10 +427,12 @@ async function sendPreparedInference(
     String(response.headers?.['x-kin-uds-miss'] || '') === '1' &&
     String(response.headers?.['x-kin-upstream-sent'] || '') === '0'
   ) {
-    await readAll(response, 64 * 1024).catch(() => {})
+    // This attempt has no upstream job. Keep listening for client cancellation across the retry.
     disarmAttemptCancel?.()
+    await readAll(response, 64 * 1024).catch(() => {})
     packedCodec.evict?.(exec, first.baseSent)
-    attempt = packedCodec.prepareFull({ exec, rawBuf })
+    throwIfWorkerRequestAborted(signal)
+    attempt = await packedCodec.prepareFull({ exec, rawBuf })
     cacheMissRetried = true
     response = await sendPacked(attempt, undefined)
   }
@@ -1618,7 +1625,10 @@ async function callGoWorkerRaw({
     stopAttemptCancel()
     stopAttemptCancel = () => {}
   }
-  let stopCancel = disarmAttemptCancel
+  const stopCancel = () => {
+    hopSignal.disarm()
+    disarmAttemptCancel()
+  }
   const clusterSlot = requestPath === '/internal/v1/messages' && !!vmNodeId(exec?.vm)
   let requestStarted = false
   let nativeHandoff = false
@@ -1685,11 +1695,7 @@ async function callGoWorkerRaw({
     const armAttemptCancel = () => {
       requestStarted = true
       nativeHandoff = useNativeHandoff
-      const stopRemoteCancel = cancelOnAbort(exec, hopSignal.signal, requestId, resolvedCancelSessionId)
-      stopAttemptCancel = () => {
-        hopSignal.disarm()
-        stopRemoteCancel()
-      }
+      stopAttemptCancel = cancelOnAbort(exec, hopSignal.signal, requestId, resolvedCancelSessionId)
     }
     const sent = await sendPreparedInference(exec, {
       stream: false,
@@ -1992,7 +1998,10 @@ async function streamGoWorkerRaw({
     stopAttemptCancel()
     stopAttemptCancel = () => {}
   }
-  let stopCancel = disarmAttemptCancel
+  const stopCancel = () => {
+    hopSignal.disarm()
+    disarmAttemptCancel()
+  }
   const clusterSlot = requestPath === '/internal/v1/messages' && !!vmNodeId(exec?.vm)
   let requestStarted = false
   let nativeHandoff = false
@@ -2069,11 +2078,7 @@ async function streamGoWorkerRaw({
     const armAttemptCancel = () => {
       requestStarted = true
       nativeHandoff = useNativeHandoff
-      const stopRemoteCancel = cancelOnAbort(exec, hopSignal.signal, requestId, resolvedCancelSessionId)
-      stopAttemptCancel = () => {
-        hopSignal.disarm()
-        stopRemoteCancel()
-      }
+      stopAttemptCancel = cancelOnAbort(exec, hopSignal.signal, requestId, resolvedCancelSessionId)
     }
     const sent = await sendPreparedInference(exec, {
       stream: true,

@@ -272,6 +272,48 @@ test('runCodexKernelHop retries an uncommitted 500/502 server_error once with tr
   }
 })
 
+test('HTTP replay retries pass full input without a stale response receipt', async () => {
+  for (const failure of [
+    serverError(500),
+    { ok: false, status: 502, transportError: true, body: { error: { code: 'upstream_transport' } } },
+  ]) {
+    const args = qualifyingArgs()
+    args.envelope.options = { ws_replay: { previous_response_id: 'resp_before_retry' } }
+    const calls = []
+    await runCodexKernelHop({
+      args,
+      httpReplay: true,
+      hop: async (call) => {
+        calls.push(call)
+        return calls.length === 1 ? failure : { ok: true }
+      },
+    })
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[0].envelope.options.ws_replay, { previous_response_id: 'resp_before_retry' })
+    assert.deepEqual(calls[1].envelope.options.ws_replay, {})
+    assert.equal(calls[1].envelope.body, calls[1].body)
+    assert.equal(calls[1].body.input[0], args.body.input[0])
+  }
+})
+
+test('a transport retry without a prebuilt envelope still forwards the original body', async () => {
+  const body = { model: 'gpt-5.4', input: 'hello' }
+  const calls = []
+  const result = await runCodexKernelHop({
+    args: { body },
+    httpReplay: true,
+    hop: async (call) => {
+      calls.push(call)
+      return calls.length === 1
+        ? { ok: false, status: 502, transportError: true, body: { error: { code: 'upstream_transport' } } }
+        : { ok: true }
+    },
+  })
+  assert.equal(result.transport_retried, true)
+  assert.equal(calls[1].body, body)
+  assert.equal(calls[1].envelope, undefined)
+})
+
 test('runCodexKernelHop does not stack reasoning fallback after emit, transport retry, or cancel', async () => {
   let n = 0
   const emitted = await runCodexKernelHop({
