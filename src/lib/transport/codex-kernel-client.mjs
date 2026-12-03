@@ -5,6 +5,7 @@
 import crypto from 'node:crypto'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { promisify } from 'node:util'
 import { maxRequestBytes } from '../core/config.mjs'
 import { callGoWorker, interruptWorker, streamGoWorker, workerHealth, workerPaths } from './go-worker-client.mjs'
 import { isCodexStreamCommitEvent } from './codex-stream-policy.mjs'
@@ -16,6 +17,8 @@ const UDS_PACKED_MAX_ENTRIES = 64
 const UDS_PACKED_TTL_MS = 280_000
 const UDS_MIN_DELTA_COPY_BYTES = 256
 const UDS_MIN_GZIP_BYTES = 256
+const UDS_LARGE_BYTES = 512 * 1024
+const gzipAsync = promisify(zlib.gzip)
 const UDS_ANCHOR_LEN = 64
 const UDS_ROLL_BASE = 257
 const UDS_ROLL_POW = (() => {
@@ -204,7 +207,7 @@ function pickCandidateBase(exec, sessionId = '') {
     if (!entry) return null
     return { baseSha: sha, baseBuf: entry.rawBuf }
   }
-  return (sessionId && trySha(pool.sessionLatest.get(sessionId))) || trySha(pool.mruBase)
+  return trySha(sessionId ? pool.sessionLatest.get(sessionId) : pool.mruBase)
 }
 
 function rememberBase(exec, { sessionId = '', baseSha = '', rawBuf } = {}) {
@@ -215,6 +218,7 @@ function rememberBase(exec, { sessionId = '', baseSha = '', rawBuf } = {}) {
   pruneBasePool(pool)
   const existing = pool.entries.get(baseSha)
   if (existing) {
+    if (pool.sessionLatest.get(existing.sessionId) === baseSha) pool.sessionLatest.delete(existing.sessionId)
     pool.entries.delete(baseSha)
     pool.totalBytes = Math.max(0, pool.totalBytes - existing.rawBuf.length)
   }
@@ -270,10 +274,66 @@ function bytesEqual64(a, aStart, b, bStart) {
   return true
 }
 
+// Compare native buffer slices in chunks, then resolve the differing chunk.
+// This bounds JS work even when a single image spans tens of MB.
+function equalPrefix(base, target) {
+  const end = Math.min(base.length, target.length)
+  let pos = 0
+  const step = 32 * 1024
+  while (pos + step <= end && base.subarray(pos, pos + step).equals(target.subarray(pos, pos + step))) pos += step
+  while (pos < end && base[pos] === target[pos]) pos++
+  return pos
+}
+
+function largeCopySpan(base, target) {
+  const min = Math.max(UDS_MIN_DELTA_COPY_BYTES, Math.ceil(target.length / 10))
+  const prefix = equalPrefix(base, target)
+  let best = prefix >= min ? { offset: 0, insert: 0, count: prefix } : null
+  if (prefix >= Math.min(base.length, target.length) / 2) return best
+  // Locate a shared run after a changed header or a small insertion. Coarse
+  // probes handle changes on both ends. Never scan the entire target per anchor.
+  const window = 32 * 1024
+  const probe = (anchor) => {
+    if (anchor + UDS_ANCHOR_LEN > base.length) return
+    const lo = Math.max(prefix, anchor - window)
+    const region = target.subarray(lo, anchor + window + UDS_ANCHOR_LEN)
+    const found = region.indexOf(base.subarray(anchor, anchor + UDS_ANCHOR_LEN))
+    if (found < 0) return
+    const match = lo + found
+    const right = equalPrefix(base.subarray(anchor), target.subarray(match))
+    if (right < UDS_MIN_DELTA_COPY_BYTES) return
+    let a = anchor,
+      b = match
+    const step = 32 * 1024
+    while (a >= step && b >= step && base.subarray(a - step, a).equals(target.subarray(b - step, b))) {
+      a -= step
+      b -= step
+    }
+    while (a > 0 && b > 0 && base[a - 1] === target[b - 1]) {
+      a--
+      b--
+    }
+    const count = anchor - a + right
+    if (count >= min && count > (best?.count || 0)) best = { offset: a, insert: b, count }
+  }
+  for (const skip of [0, 64, 1024, window]) {
+    probe(prefix + skip)
+    if (best && best.count >= target.length / 2) return best
+  }
+  for (let i = 1; i < 16; i++) {
+    const pos = Math.floor((base.length * i) / 16)
+    if (best && pos >= best.offset && pos < best.offset + best.count) continue
+    probe(pos)
+    if (best && best.count >= target.length / 2) break
+  }
+  return best
+}
+
 export function findUdsCopySpan(baseBuf, targetBuf) {
   if (!Buffer.isBuffer(baseBuf) || !Buffer.isBuffer(targetBuf)) return null
   const minLen = Math.min(baseBuf.length, targetBuf.length)
   if (minLen < UDS_MIN_DELTA_COPY_BYTES) return null
+  if (Math.max(baseBuf.length, targetBuf.length) > UDS_LARGE_BYTES) return largeCopySpan(baseBuf, targetBuf)
 
   let prefixLen = 0
   while (prefixLen < minLen && baseBuf[prefixLen] === targetBuf[prefixLen]) prefixLen += 1
@@ -337,25 +397,37 @@ export function findUdsCopySpan(baseBuf, targetBuf) {
   return best
 }
 
-function compressUdsWireBody(plainBuf) {
-  if (plainBuf.length >= UDS_MIN_GZIP_BYTES) {
-    const gz = zlib.gzipSync(plainBuf, { level: 1 })
-    if (gz.length < plainBuf.length) {
-      return { wireBody: gz, encoding: 'gzip' }
+async function compressUdsWireBody(plainBuf) {
+  const identity = { wireBody: plainBuf, encoding: 'identity' }
+  if (plainBuf.length < UDS_MIN_GZIP_BYTES) return identity
+  let gz
+  if (plainBuf.length > UDS_LARGE_BYTES) {
+    // Images can be followed by text/tool output. Sample the interior and
+    // compress windows independently so a single text block cannot dominate.
+    const sampleBytes = 4096
+    let lowSavings = 0
+    for (let i = 1; i <= 4; i++) {
+      const start = Math.floor((plainBuf.length * i) / 5)
+      const sample = plainBuf.subarray(start, start + sampleBytes)
+      if (zlib.gzipSync(sample, { level: 1 }).length >= sampleBytes * 0.7) lowSavings++
     }
+    if (lowSavings >= 3) return identity
+    gz = await gzipAsync(plainBuf, { level: 1 })
+  } else {
+    gz = zlib.gzipSync(plainBuf, { level: 1 })
   }
-  return { wireBody: plainBuf, encoding: 'identity' }
+  return gz.length < plainBuf.length ? { wireBody: gz, encoding: 'gzip' } : identity
 }
 
 export const udsPackedCodec = {
-  prepare({ exec, rawBuf, sessionId = '' }) {
+  async prepare({ exec, rawBuf, sessionId = '' }) {
     const stored = rawBuf.length <= UDS_PACKED_BUDGET_BYTES
     const candidate = pickCandidateBase(exec, sessionId)
     const span = candidate ? findUdsCopySpan(candidate.baseBuf, rawBuf) : null
     const plainWire = span
       ? Buffer.concat([rawBuf.subarray(0, span.insert), rawBuf.subarray(span.insert + span.count)])
       : rawBuf
-    const { wireBody, encoding } = compressUdsWireBody(plainWire)
+    const { wireBody, encoding } = await compressUdsWireBody(plainWire)
     const headers = {
       'content-encoding': encoding,
       ...(stored ? { 'x-kin-uds-store': '1' } : {}),
@@ -375,9 +447,9 @@ export const udsPackedCodec = {
       wireBytes: wireBody.length,
     }
   },
-  prepareFull({ rawBuf }) {
+  async prepareFull({ rawBuf }) {
     const stored = rawBuf.length <= UDS_PACKED_BUDGET_BYTES
-    const { wireBody, encoding } = compressUdsWireBody(rawBuf)
+    const { wireBody, encoding } = await compressUdsWireBody(rawBuf)
     return {
       wireBody,
       headers: {

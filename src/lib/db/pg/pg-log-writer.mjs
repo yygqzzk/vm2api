@@ -519,11 +519,11 @@ export function normalizeDebugRecord(requestIdOrObj, ts, record, maxDebugBytes =
         }
       }
     }
-    const history = rawRecord?.hop_meta?.codex_history
-    if (history) {
-      // Large image requests are the ones whose timings would otherwise disappear in the body preview.
-      base.hop_meta = { codex_history: history }
-      if (Buffer.byteLength(safeJsonStringify({ ...base, preview: '' })) >= cap) delete base.hop_meta
+    for (const key of ['codex_history', 'codex_vm_timing']) {
+      const value = rawRecord?.hop_meta?.[key]
+      if (!value) continue
+      const hop_meta = { ...base.hop_meta, [key]: value }
+      if (Buffer.byteLength(safeJsonStringify({ ...base, hop_meta, preview: '' })) < cap) base.hop_meta = hop_meta
     }
     const baseJson = safeJsonStringify({ ...base, preview: '' })
     const baseBytes = Buffer.byteLength(baseJson, 'utf8')

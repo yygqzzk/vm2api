@@ -2188,3 +2188,25 @@ test('RequestLogStore.finish invokes lifecycleTracker.recordRequest with committ
   assert.equal(recorded[0].vm_owner_user_id, 'tenant-gem')
   assert.equal(recorded[1].ok, false, 'committed HTTP 200 with final_state=incomplete must record ok=false')
 })
+
+test('debug log summarizes inline Responses images and computer screenshots before serialization', async () => {
+  const { sanitizeRequestBodySnapshot } = await import('../../src/lib/admin/request-log.mjs')
+  const url = 'data:image/png;base64,' + 'SENSITIVEIMAGE'.repeat(100000)
+  const body = {
+    input: [
+      { role: 'user', content: [{ type: 'input_image', image_url: url }] },
+      { type: 'computer_call_output', output: { type: 'computer_screenshot', image_url: url } },
+      { role: 'user', content: [{ type: 'input_image', image_url: 'https://example.test/image' }] },
+    ],
+  }
+  const store = tmpStore('debug')
+  const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'openai.responses' })
+  store.finish(ctx, { status: 200, inbound_body: body, outbound_body: body })
+  const [row] = store.listDebug({ limit: 1 })
+  for (const snap of [row.inbound_body, row.outbound_body, sanitizeRequestBodySnapshot(body)]) {
+    assert.equal(snap.input[0].content[0].image_url, `…[${url.length} bytes]`)
+    assert.equal(snap.input[1].output.image_url, `…[${url.length} bytes]`)
+    assert.equal(snap.input[2].content[0].image_url, 'https://example.test/image')
+    assert.ok(!JSON.stringify(snap).includes('SENSITIVEIMAGE'))
+  }
+})

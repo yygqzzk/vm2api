@@ -11,6 +11,7 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
+import { parseSseDataLine } from '../../src/lib/protocol/stream-keepalive.mjs'
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { createDatabase } from '../../src/lib/db/database.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
@@ -767,6 +768,102 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   assert.ok(finishBags.length >= 3)
   assert.equal(finishBags[0].hop_meta?.codex_vm_timing?.attempts?.[0]?.upstream?.transport, 'websocket')
   const user = (text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
+  await t.test('HTTP image history uses verified WS prefixes and survives disconnects', async (t) => {
+    // Separate HTTP POSTs share only an explicit session and the completed prefix.
+    let httpTurnNumber = 0
+    async function httpImageTurn(input, extraHeaders = {}, { stream = false, path = '/v1/responses' } = {}) {
+      const turn = String(++httpTurnNumber)
+      const response = await fetch(`http://127.0.0.1:${gwPort}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'session-id': 'http-image-session',
+          'x-client-request-id': turn,
+          'x-codex-turn-metadata': JSON.stringify({ turn_id: turn }),
+          'x-codex-turn-state': turn,
+          'x-codex-window-id': 'image-window',
+          ...extraHeaders,
+        },
+        body: JSON.stringify({ model: 'gpt-5.4', stream, store: false, input }),
+      })
+      assert.equal(response.status, 200)
+      if (stream) {
+        assert.match(response.headers.get('content-type'), /^text\/event-stream\b/)
+        const events = (await response.text()).split('\n').map(parseSseDataLine).filter(Boolean)
+        assert.equal(events[0]?.type, 'response.created')
+        assert.equal(events.at(-1)?.type, 'response.completed')
+        return events.at(-1).response
+      }
+      return response.json()
+    }
+    const opening = user('image opening')
+    opening.content.push({
+      type: 'input_image',
+      image_url: 'data:image/png;base64,' + Buffer.alloc(768 * 1024, 73).toString('base64'),
+    })
+    const firstHttp = await httpImageTurn([opening])
+    const fullBytes = Buffer.byteLength(JSON.stringify(wsReceivedMessages.at(-1)))
+    const delta = user('continue')
+    const history = [opening, ...firstHttp.output, delta]
+    const secondHttp = await httpImageTurn(history)
+    assert.equal(wsReceivedMessages.at(-1).previous_response_id, firstHttp.id)
+    assert.deepEqual(wsReceivedMessages.at(-1).input, [delta])
+    assert.equal(finishBags.at(-1).hop_meta.codex_history.prefix_matched, true)
+    const deltaBytes = Buffer.byteLength(JSON.stringify(wsReceivedMessages.at(-1)))
+    assert.ok(fullBytes > 1024 * 1024 && deltaBytes < 2048)
+    t.diagnostic(`HTTP replay upstream JSON: ${fullBytes} -> ${deltaBytes} bytes`)
+
+    for (const socket of wss.clients) socket.terminate()
+    const reconnect = [...history, ...secondHttp.output, user('after disconnect')]
+    const beforeReconnect = wsReceivedMessages.length
+    const thirdHttp = await httpImageTurn(reconnect)
+    assert.equal(wsReceivedMessages.length, beforeReconnect + 1)
+    assert.equal(wsReceivedMessages.at(-1).previous_response_id, undefined)
+    assert.deepEqual(wsReceivedMessages.at(-1).input, reconnect)
+
+    const tuiOutput = thirdHttp.output.map(({ status, ...rest }) => rest)
+    const stripped = [...reconnect, ...tuiOutput, user('status omitted')]
+    await httpImageTurn(stripped)
+    assert.equal(finishBags.at(-1).hop_meta.codex_history.prefix_matched, false)
+    assert.deepEqual(wsReceivedMessages.at(-1).input, stripped)
+    const branch = [opening, user('different branch')]
+    await httpImageTurn(branch)
+    assert.deepEqual(wsReceivedMessages.at(-1).input, branch)
+    const lastBranch = await httpImageTurn([user('window test')])
+    const changedWindow = [user('window test'), ...lastBranch.output, delta]
+    await httpImageTurn(changedWindow, { 'x-codex-window-id': 'another-window' })
+    assert.equal(finishBags.at(-1).hop_meta.codex_history.prefix_matched, false)
+    assert.deepEqual(wsReceivedMessages.at(-1).input, changedWindow)
+    const disabledInput = [user('disabled receipt test')]
+    const seed = await httpImageTurn(disabledInput)
+    const previousFlag = process.env.VM2API_CODEX_HTTP_WS_REPLAY
+    try {
+      process.env.VM2API_CODEX_HTTP_WS_REPLAY = '0'
+      const full = [...disabledInput, ...seed.output, delta]
+      await httpImageTurn(full)
+      assert.equal(finishBags.at(-1).hop_meta.codex_history, undefined)
+      assert.deepEqual(wsReceivedMessages.at(-1).input, full)
+    } finally {
+      if (previousFlag === undefined) delete process.env.VM2API_CODEX_HTTP_WS_REPLAY
+      else process.env.VM2API_CODEX_HTTP_WS_REPLAY = previousFlag
+    }
+    for (const path of ['/v1/responses', '/responses']) {
+      await t.test(`two SSE image turns over ${path}`, async () => {
+        const headers = { 'session-id': `sse-image${path.replaceAll('/', '-')}` }
+        const options = { stream: true, path }
+        const before = wsReceivedMessages.length
+        const first = await httpImageTurn([opening], headers, options)
+        assert.deepEqual(wsReceivedMessages.at(-1).input, [opening])
+        assert.ok(first.id && first.output.length)
+        const second = await httpImageTurn([opening, ...first.output, delta], headers, options)
+        assert.notEqual(second.id, first.id)
+        assert.equal(wsReceivedMessages.length, before + 2)
+        assert.equal(wsReceivedMessages.at(-1).previous_response_id, first.id)
+        assert.deepEqual(wsReceivedMessages.at(-1).input, [delta])
+      })
+    }
+  })
+
   // Hold one real inference open while an independent DSH branch arrives on the same key and slot.
   async function chatTurn(branch) {
     const response = await fetch(`http://127.0.0.1:${gwPort}/v1/chat/completions`, {

@@ -2,6 +2,7 @@
  * Codex hop from handle-protocol backed solely by Rust `kin-scheduler` (M3 / D4).
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
+import { codexImageStats, codexReplayReceipts, hasSelfContainedInput } from './codex-ws-replay.mjs'
 import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
@@ -11,7 +12,7 @@ import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
 import { getVm, listVms, markUnschedulable, persistCodexUsage } from '../vm/vm-registry.mjs'
-import { isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
+import { isCodexProtocolAllowed, isCodexVm, isResponsesPath, normalizeCodexRouting } from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { ownerScopeFromRequest, pinnedVmIdFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { restrictCodexClient } from './codex-restriction.mjs'
@@ -759,20 +760,34 @@ export function reasoningHistoryFallback(args, result) {
   }
 }
 
-export async function runCodexKernelHop({ hop, args = {}, onEvent, onReasoningFallback, onAttempt } = {}) {
+export async function runCodexKernelHop({
+  hop,
+  args = {},
+  onEvent,
+  onReasoningFallback,
+  onAttempt,
+  httpReplay = false,
+} = {}) {
   let emitted = false
   const wrapped = async (line) => {
     emitted = true
     if (onEvent) await onEvent(line)
   }
-  const invoke = async (hopArgs) => {
-    const res = await hop({ ...hopArgs, onEvent: wrapped })
+  const invoke = async (hopArgs, retry = false) => {
+    const envelope = hopArgs.envelope
+    const res = await hop({
+      ...hopArgs,
+      ...(retry &&
+        httpReplay &&
+        envelope && { envelope: { ...envelope, options: { ...envelope.options, ws_replay: {} } } }),
+      onEvent: wrapped,
+    })
     if (onAttempt) onAttempt(res)
     return res
   }
   let result = await invoke(args)
   if (!result?.ok && !emitted && isRetryableCodexTransport(result)) {
-    result = { ...(await invoke(args)), transport_retried: true }
+    result = { ...(await invoke(args, true)), transport_retried: true }
   }
   const fallback = !emitted && !result?.transport_retried ? reasoningHistoryFallback(args, result) : null
   if (fallback) {
@@ -780,7 +795,7 @@ export async function runCodexKernelHop({ hop, args = {}, onEvent, onReasoningFa
       await onReasoningFallback({ originalResult: result, body: fallback.args.body, ...fallback.info })
     if (args.signal?.aborted) return result
     result = {
-      ...(await invoke(fallback.args)),
+      ...(await invoke(fallback.args, true)),
       reasoning_history_retried: true,
       reasoning_history_fallback: fallback.info,
     }
@@ -1511,8 +1526,42 @@ export async function handleCodexProtocol({
       const hopExec = ready?.health
         ? { ...execFor(projectRoot, vm), workerStatus: ready.health, _codexInFlightTracked: true }
         : { ...execFor(projectRoot, vm), _codexInFlightTracked: true }
-      const wsReplay =
-        req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
+      const kernelOptions = codexKernelRequestOptions(routing, vm)
+      const httpReplay =
+        process.env.VM2API_CODEX_HTTP_WS_REPLAY !== '0' &&
+        req.method === 'POST' &&
+        protocol === 'openai.responses' &&
+        isResponsesPath(ctx.path?.split('?', 1)[0]) &&
+        !isResponsesWs &&
+        Boolean(outboundSessionId) &&
+        !inboundSession.previous_response_id &&
+        !ctx.body?.previous_response_id &&
+        !ctx.body?.conversation &&
+        !ctx.body?.background &&
+        ctx.body?.store !== true &&
+        ctx.body?.generate !== false &&
+        kernelOptions.upstream_transport === 'prefer_websocket' &&
+        hasSelfContainedInput(outboundBody)
+      const receipt =
+        httpReplay && attempts === 1
+          ? codexReplayReceipts.begin(outboundBody, outboundHeaders, [
+              req.apiKeyKind,
+              req.apiKeyRecord?.id,
+              preCheck.owner,
+              vm.id,
+              codexIdent.usageAccountId,
+              resolvedOriginPoolId,
+              logBag.resolved_pool_id,
+              resolvedAcquireSessionId,
+              sessionOptions.epoch,
+              kernelOptions,
+              written?.installationId,
+            ])
+          : null
+      const history = httpReplay
+        ? { ...codexImageStats(outboundBody.input), prefix_matched: !!receipt?.wsReplay.previous_response_id }
+        : null
+      if (history) logBag.hop_meta = { ...logBag.hop_meta, codex_history: history }
       const recordTimingAttempt = (attemptResult) => {
         gatewayOutcomeUnknown ||=
           upstreamSentOf(attemptResult) === 'unknown' || gatewayRetryDecision(attemptResult) === 'outcome-unknown'
@@ -1548,6 +1597,7 @@ export async function handleCodexProtocol({
         runCodexKernelHop({
           hop,
           onAttempt: recordTimingAttempt,
+          httpReplay,
           args: {
             exec: hopExec,
             signal: gone.signal,
@@ -1566,9 +1616,10 @@ export async function handleCodexProtocol({
               stream: true,
               session,
               options: {
-                ...codexKernelRequestOptions(routing, vm),
+                ...kernelOptions,
                 installation_id: written?.installationId,
-                ...(wsReplay ? { ws_replay: wsReplay } : {}),
+                ...(isResponsesWs ? { ws_replay: req._responsesWsReplay } : {}),
+                ...(httpReplay ? { ws_replay: attempts === 1 && receipt ? receipt.wsReplay : {} } : {}),
               },
             },
           },
@@ -1777,6 +1828,17 @@ export async function handleCodexProtocol({
       const delivered = !policyRefusal && !conversionError && result?.ok
 
       if (delivered) {
+        if (
+          receipt &&
+          attempts === 1 &&
+          !result.transport_retried &&
+          !result.reasoning_history_retried &&
+          result.turnTiming?.transport === 'websocket' &&
+          result.terminalState === 'verified' &&
+          !gone.signal.aborted
+        ) {
+          receipt.finish(result.body)
+        }
         const serviceTier = normalizeServiceTier(outboundBody.service_tier)
         logBag.upstream_service_tier = responseServiceTier
         const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: serviceTier } : usage)

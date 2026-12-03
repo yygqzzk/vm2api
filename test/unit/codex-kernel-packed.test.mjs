@@ -5,12 +5,13 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
   callCodexKernel,
   codexKernelDescribe,
   codexKernelHealth,
   findUdsCopySpan,
+  udsPackedCodec,
   interruptCodexKernel,
   resetCodexKernelClientCachesForTests,
   streamCodexKernel,
@@ -345,6 +346,31 @@ test('codex-kernel-client packed negotiation, delta splice, 3-signal 409 miss re
   assert.equal(recordedRequests[2].hasCopy, false)
   assert.equal(recordedRequests[2].parsed.body.input.length, turn3Input.length)
 
+  for (const stream of [false, true]) {
+    await t.test(`cancelled packed miss skips full preparation (stream=${stream})`, async (t) => {
+      const envelope = makeEnvelope(turn3Input, stream)
+      const opts = { exec, timeoutMs: 5000, envelope, body: envelope.body }
+      const send = stream ? streamCodexKernel : callCodexKernel
+      assert.equal((await send(opts)).ok, true)
+      const before = recordedRequests.length
+
+      // Abort after the client verifies the 409, while it evicts the missing base.
+      const controller = new AbortController()
+      const evict = udsPackedCodec.evict
+      const miss = t.mock.method(udsPackedCodec, 'evict', (...args) => {
+        evict(...args)
+        controller.abort()
+      })
+      const fullRetry = t.mock.method(udsPackedCodec, 'prepareFull')
+      simulateRestartMissOnce = true
+      const cancelled = await send({ ...opts, signal: controller.signal })
+      assert.equal(miss.mock.callCount(), 1)
+      assert.equal(cancelled.status, 499)
+      assert.equal(fullRetry.mock.callCount(), 0)
+      assert.equal(recordedRequests.length, before)
+    })
+  }
+
   // interruptCodexKernel: 204 ok=true vs 409 ok=false status=409
   const intOk = await interruptCodexKernel(exec, { requestId: 'req_live', responseId: 'resp_p1' })
   assert.equal(intOk.ok, true)
@@ -383,4 +409,40 @@ test('isCodexFailoverError refuses failover when upstream_sent is unknown', () =
     }),
     true,
   )
+})
+
+test('large packed bodies isolate sessions, splice shifted bytes, and skip low-return compression', async (t) => {
+  resetCodexKernelClientCachesForTests()
+  t.after(resetCodexKernelClientCachesForTests)
+  const exec = { vmId: 'pack-large' }
+  const image = Buffer.from(randomBytes(768 * 1024).toString('base64'))
+  const base = Buffer.concat([Buffer.from('header-a'), image, Buffer.from('tail-a')])
+  udsPackedCodec.remember(exec, { sessionId: 'a', baseSha: sha256Hex(base), rawBuf: base })
+  // A new text turn or tool output can fill the tail of an image-heavy envelope.
+  const textTail = Buffer.from('export const answer = 42\n'.repeat(512))
+  const rawBuf = Buffer.concat([Buffer.from('header-long-b'), image, textTail])
+  const other = await udsPackedCodec.prepare({ exec, sessionId: 'b', rawBuf })
+  assert.equal(other.baseSent, null)
+  assert.equal(other.headers['content-encoding'], 'identity')
+  assert.equal(other.wireBody, rawBuf)
+  // A text turn between images can also occupy one of the interior samples.
+  const interleaved = Buffer.from(rawBuf)
+  textTail.copy(interleaved, Math.floor((interleaved.length * 2) / 5))
+  const full = await udsPackedCodec.prepareFull({ rawBuf: interleaved })
+  assert.equal(full.headers['content-encoding'], 'identity')
+  assert.equal(full.wireBody, interleaved)
+  const same = await udsPackedCodec.prepare({ exec, sessionId: 'a', rawBuf })
+  assert.equal(same.baseSent, sha256Hex(base))
+  const [offset, insert, count] = same.headers['x-kin-uds-copy'].split(',').map(Number)
+  assert.ok(count >= image.length)
+  const patch = same.headers['content-encoding'] === 'gzip' ? zlib.gunzipSync(same.wireBody) : same.wireBody
+  assert.ok(
+    Buffer.concat([patch.subarray(0, insert), base.subarray(offset, offset + count), patch.subarray(insert)]).equals(
+      rawBuf,
+    ),
+  )
+  const text = Buffer.alloc(1024 * 1024, 65)
+  const zipped = await udsPackedCodec.prepareFull({ rawBuf: text })
+  assert.equal(zipped.headers['content-encoding'], 'gzip')
+  assert.ok(zlib.gunzipSync(zipped.wireBody).equals(text))
 })

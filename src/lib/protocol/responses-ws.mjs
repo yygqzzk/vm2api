@@ -10,7 +10,7 @@ import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import { Readable } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
-import { computedUpstreamTransport, inferenceWebsocketEnabled } from './codex-route.mjs'
+import { computedUpstreamTransport, inferenceWebsocketEnabled, isResponsesPath } from './codex-route.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, inboundBodyLimit } from '../core/config.mjs'
 import { keyScopeFromRequest, resolvePoolAccessForKey } from '../admin/key-scope.mjs'
 import { isDbOpen } from '../db/database.mjs'
@@ -38,9 +38,7 @@ export const RESPONSES_WS_QUEUE_LIMIT = 32
 export const RESPONSES_WS_REPLAY_MAX_ITEMS = 32
 export const RESPONSES_WS_REPLAY_MAX_BYTES = 8 * 1024 * 1024
 
-export function isResponsesWsPath(pathname) {
-  return pathname === '/v1/responses' || pathname === '/responses'
-}
+export { isResponsesPath as isResponsesWsPath }
 
 export function isProtocolWarmup(body = {}) {
   return body?.generate === false && body?.store !== true
@@ -1186,7 +1184,7 @@ export function createResponsesWsHandler({
     } catch {
       return false
     }
-    if (!isResponsesWsPath(pathname)) return false
+    if (!isResponsesPath(pathname)) return false
     const routing = typeof getRouting === 'function' ? getRouting() || {} : {}
     if (rejectNewWs(socket, routing)) return true
     const res = handshakeRes(socket)
