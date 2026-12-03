@@ -59,9 +59,21 @@ function effectiveCodexInFlight(vmId) {
   return getCodexKernelInFlight(vmId)
 }
 
+const CODEX_KERNEL_MALLOC_DEFAULTS = Object.freeze({
+  MALLOC_ARENA_MAX: '2',
+  MALLOC_MMAP_THRESHOLD_: '131072',
+  MALLOC_TRIM_THRESHOLD_: '131072',
+})
+
 // The kernel exits only through config.proxy_url; inherited proxy variables would give it a second, unseen exit.
-function kernelEnv(env = process.env) {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => !/^(https?|all|no)_proxy$/i.test(key)))
+// Bound glibc per-thread arenas and mmap/trim thresholds for long-lived Rust/glibc kernel processes
+// unless explicitly overridden in the deployment environment.
+export function kernelEnv(env = process.env) {
+  const filtered = Object.fromEntries(Object.entries(env).filter(([key]) => !/^(https?|all|no)_proxy$/i.test(key)))
+  for (const [key, value] of Object.entries(CODEX_KERNEL_MALLOC_DEFAULTS)) {
+    if (!filtered[key]) filtered[key] = value
+  }
+  return filtered
 }
 
 function existingBin(candidate) {
@@ -567,6 +579,24 @@ export async function recycleStaleCodexKernels({
 /** A child this process spawned for the VM that has not exited (it may still be starting or hung). */
 export function codexKernelTracked(vmId) {
   return !childHasExited(starts.get(vmId))
+}
+
+/**
+ * Stop a tracked Codex kernel when its slot is paused (schedulable=false) and idle.
+ * Busy slots keep serving their in-flight turn; later hourly tests lazily spawn a fresh
+ * ~11 MiB process instead of keeping old production heap bloat resident.
+ */
+export async function stopIdleCodexKernel(exec, { getInFlight = null, termMs = 2000, killMs = 1000 } = {}) {
+  const vmId = exec?.vmId
+  if (!vmId) return { ok: true, stopped: false, reason: 'missing_vm_id' }
+  if (isOverlap() || handoverRole() !== 'leader') return { ok: true, stopped: false, reason: 'controller_overlap' }
+  const inFlight = Math.max(
+    getCodexKernelInFlight(vmId),
+    typeof getInFlight === 'function' ? Number(getInFlight(vmId)) || 0 : 0,
+  )
+  if (inFlight > 0) return { ok: true, stopped: false, reason: 'busy', inFlight }
+  if (!codexKernelTracked(vmId)) return { ok: true, stopped: false, reason: 'not_running' }
+  return stopCodexKernelAndWait(exec, { termMs, killMs })
 }
 
 export function stopAllCodexKernels() {

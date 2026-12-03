@@ -746,6 +746,7 @@ export class FailoverRunner {
     attemptsRepo = null,
     rateLimitService = null,
     requestLog = null,
+    lifecycleTracker = null,
     config = {},
     onProxyFailure = null,
     onCredentialFailure = null,
@@ -760,6 +761,7 @@ export class FailoverRunner {
     this.attemptsRepo = attemptsRepo
     this.rateLimitService = rateLimitService
     this.requestLog = requestLog || null
+    this.lifecycleTracker = lifecycleTracker || null
     this.config = { ...DEFAULTS, ...(config || {}) }
     this.onProxyFailure = onProxyFailure
     this.onCredentialFailure = onCredentialFailure
@@ -774,6 +776,10 @@ export class FailoverRunner {
 
   setSchedulerRuntime(rt) {
     this.schedulerRuntime = rt || null
+  }
+
+  setLifecycleTracker(tracker) {
+    this.lifecycleTracker = tracker || null
   }
 
   getSchedulerRuntime(override = null) {
@@ -1003,9 +1009,11 @@ export class FailoverRunner {
     sessionAffinityFirst = undefined,
     schedulerRuntime = null,
     requestLog = null,
+    lifecycleTracker = null,
     onPhase = null,
   } = {}) {
     if (typeof callAttempt !== 'function') throw new Error('FailoverRunner requires callAttempt')
+    const activeLifecycleTracker = lifecycleTracker || this.lifecycleTracker || null
 
     const rt = this.getSchedulerRuntime(schedulerRuntime)
     if (!rt) {
@@ -1030,7 +1038,11 @@ export class FailoverRunner {
     const deadline = budget.deadline
     const accountCap = Number(this.config.max_accounts_per_request)
     const bare429Accounts = new Set()
-    const bindKeys = uniqueStickyKeys(stickyKey, stickyKeys)
+    // A seatless side-call may spill onto a node the main conversation never
+    // pinned; a credential death there must not evict the main session's live
+    // binding (#2541). Keep the read-only stickyKey follow for affinity, but
+    // never hand the conversation's keys to failure bookkeeping.
+    const bindKeys = skipSessionSeat ? [] : uniqueStickyKeys(stickyKey, stickyKeys)
     const reqId = String(requestId || '').trim() || `req_${crypto.randomBytes(8).toString('hex')}`
     // Security: NEVER pass client-controlled X-Request-Id (`reqId`) as Rust scheduler's
     // idempotency `request_id`; mint an unpredictable per-run UUIDv4 for Rust scheduling.
@@ -1933,6 +1945,13 @@ export class FailoverRunner {
           }
           commitLocalFailureSideEffects({ selected, policy, result })
           if (nextStep.done) return nextStep.result
+          try {
+            activeLifecycleTracker?.recordAttemptError?.({
+              slotId: selected?.vmId,
+              provider: 'anthropic',
+              statusCode: nextFailureReport?.http_status || attemptUpstreamStatus(result) || 0,
+            })
+          } catch {}
         } catch (error) {
           if (attemptStarted === undefined) throw error
           const invalidRequest =
@@ -2092,6 +2111,13 @@ export class FailoverRunner {
           }
           commitLocalFailureSideEffects({ selected, policy, result })
           if (nextStep.done) return nextStep.result
+          try {
+            activeLifecycleTracker?.recordAttemptError?.({
+              slotId: selected?.vmId,
+              provider: 'anthropic',
+              statusCode: failureReport?.http_status || result?.status || 0,
+            })
+          } catch {}
         }
       }
     } finally {
