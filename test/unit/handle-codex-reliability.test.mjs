@@ -1525,3 +1525,89 @@ test('Responses history: disabled by default; opt-in filters only gateway-marked
   assert.equal(fx.res.statusCode, 200)
   assert.equal(mixed.input[pure.input.length], marked)
 })
+
+for (const scenario of [
+  { name: 'recover once', retryStatus: 200 },
+  {
+    name: 'stream rejection',
+    failure: { streamError: true, terminalState: 'rejected', upstreamStatus: 200 },
+    retryStatus: 200,
+  },
+  { name: 'total budget', maxAttempts: 1 },
+  { name: 'same account budget', sameRetries: 0 },
+  { name: 'committed', failure: { committed: true } },
+  { name: 'emitted', emit: true },
+  { name: 'unknown outcome', failure: { upstreamSent: 'unknown' } },
+  { name: 'custom refusal', refusal: 'upstream:usage_policy' },
+  { name: 'policy code', code: 'content_policy' },
+  { name: 'model unavailable', code: 'model_not_found' },
+  { name: 'connection limit', code: 'websocket_connection_limit_reached' },
+  { name: 'context length', code: 'context_length_exceeded' },
+  { name: 'first-event quota', failure: quotaReceipt },
+  { name: 'recovery exhausts budget', retryStatus: 503 },
+  { name: 'exact echo', exact: true },
+  { name: 'transport recovery', failure: { status: 502, transportError: true }, retryStatus: 200 },
+]) {
+  test(`HTTP replay handles a rejected history rewrite: ${scenario.name}`, async (t) => {
+    const input = [{ role: 'user', content: 'opener' }]
+    const out = { type: 'message', role: 'assistant', status: 'completed', content: 'answer' }
+    const success = {
+      ok: true,
+      status: 200,
+      terminalState: 'verified',
+      turnTiming: { transport: 'websocket' },
+      body: { ...response, output: [out] },
+    }
+    const failure = {
+      ok: false,
+      status: 400,
+      body: { error: { code: scenario.code || 'invalid_value' } },
+      ...scenario.failure,
+    }
+    const calls = []
+    const observed = []
+    const fx = fixture(t, {
+      body: { input, store: false },
+      headers: { 'session-id': 'replay-' + scenario.name.replaceAll(' ', '-') },
+      hop: async (call) => {
+        calls.push(call)
+        if (calls.length === 2) {
+          if (scenario.emit) await call.onEvent('data: {"type":"response.created"}')
+          return failure
+        }
+        if (calls.length === 3 && scenario.retryStatus === 503)
+          return { ok: false, status: 503, body: { error: { code: 'server_error' } } }
+        return success
+      },
+    })
+    fx.args.captureOutbound = true
+    fx.args.req.method = 'POST'
+    fx.args.ctx.path = '/v1/responses'
+    fx.args.routing.failover = {
+      max_account_switches: 0,
+      max_total_attempts: scenario.maxAttempts ?? 2,
+      max_same_account_retries: scenario.sameRetries ?? 1,
+    }
+    fx.args.afterHop = (result) => {
+      observed.push(result.status)
+      if (result === failure) return scenario.refusal
+    }
+    await handleCodexProtocol(fx.args)
+    const echoed = scenario.exact ? out : { type: 'message', role: 'assistant', content: 'answer' }
+    const appended = [...input, echoed, { role: 'user', content: 'followup' }]
+    fx.args.inbound = fx.args.ctx.body = { ...fx.args.inbound, input: appended }
+    fx.args.logBag = {}
+    await handleCodexProtocol(fx.args)
+    assert.deepEqual(calls[1].envelope.options.ws_replay, { previous_response_id: response.id })
+    assert.equal(calls.length, scenario.retryStatus ? 3 : 2)
+    assert.equal(fx.args.logBag.attempt_count, calls.length - 1)
+    assert.equal(fx.args.logBag.outbound_body, calls.at(-1).body)
+    assert.equal(observed.length, failure.transportError ? 2 : calls.length)
+    assert.equal(fx.args.logBag.codex_failed_over, undefined)
+    if (scenario.retryStatus) {
+      assert.deepEqual(observed, failure.transportError ? [200, 200] : [200, 400, scenario.retryStatus])
+      assert.deepEqual(calls[2].envelope.options.ws_replay, {})
+      assert.deepEqual(calls[2].body.input, appended)
+    }
+  })
+}

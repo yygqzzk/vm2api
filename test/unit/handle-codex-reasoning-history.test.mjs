@@ -419,3 +419,29 @@ test('handleCodexProtocol counts the extra attempt on the same slot and records 
   assert.equal(encryptedItems(logBag.outbound_body.input)[0].encrypted_content, recent)
   fs.rmSync(root, { recursive: true, force: true })
 })
+
+test('transport recovery after a rewritten hop forwards the original body and clears the receipt', async () => {
+  const originalBody = { model: 'gpt-5.4', input: [{ role: 'user', content: 'original' }] }
+  const rewrittenBody = { model: 'gpt-5.4', input: [{ role: 'user', content: 'rewritten' }] }
+  const makeArgs = () => ({
+    body: rewrittenBody,
+    envelope: { body: rewrittenBody, options: { ws_replay: { previous_response_id: 'resp_1' } } },
+  })
+
+  const transportCalls = []
+  const transported = await runCodexKernelHop({
+    args: makeArgs(),
+    httpReplay: true,
+    originalBody,
+    hop: async (call) => {
+      transportCalls.push(call)
+      return transportCalls.length === 1
+        ? { ok: false, status: 502, transportError: true, body: { error: { code: 'upstream_transport' } } }
+        : { ok: true, status: 200 }
+    },
+  })
+  assert.equal(transported.transport_retried, true)
+  assert.equal(transportCalls[1].body, originalBody)
+  assert.equal(transportCalls[1].envelope.body, originalBody)
+  assert.deepEqual(transportCalls[1].envelope.options.ws_replay, {})
+})

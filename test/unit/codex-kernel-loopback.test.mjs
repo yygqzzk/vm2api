@@ -294,16 +294,55 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
 
           const respId = `resp_ws_${turnNum}`
           const replyText = `ws-reply-${turnNum}`
-          const item = {
-            type: 'message',
-            id: `msg_ws_${turnNum}`,
-            role: 'assistant',
-            status: 'completed',
-            content: [{ type: 'output_text', text: replyText }],
-          }
+          const output = textInput.includes('rich codex output')
+            ? [
+                {
+                  type: 'reasoning',
+                  id: `rs_ws_${turnNum}`,
+                  encrypted_content: `enc_${turnNum}`,
+                  summary: [],
+                  content: [],
+                  metadata: { turn_id: `turn_${turnNum}` },
+                  internal_chat_message_metadata_passthrough: { create_time: 100 + turnNum },
+                },
+                {
+                  type: 'message',
+                  id: `msg_ws_${turnNum}`,
+                  role: 'assistant',
+                  status: 'completed',
+                  metadata: { turn_id: `turn_${turnNum}` },
+                  internal_chat_message_metadata_passthrough: { content_token_count: 5 },
+                  content: [{ type: 'output_text', text: replyText, annotations: [], logprobs: [] }],
+                },
+                ...(textInput.includes('rich-turn-1')
+                  ? [
+                      {
+                        type: 'function_call',
+                        id: `fc_ws_${turnNum}`,
+                        call_id: `call_ws_${turnNum}`,
+                        name: 'read_file',
+                        arguments: '{"file_path": "a.txt", "line": 1}',
+                        status: 'completed',
+                        metadata: { turn_id: `turn_${turnNum}` },
+                        internal_chat_message_metadata_passthrough: { create_time: 101 + turnNum },
+                      },
+                    ]
+                  : []),
+              ]
+            : [
+                {
+                  type: 'message',
+                  id: `msg_ws_${turnNum}`,
+                  role: 'assistant',
+                  status: 'completed',
+                  content: [{ type: 'output_text', text: replyText }],
+                },
+              ]
           ws.send(JSON.stringify({ type: 'response.created', response: { id: respId, output: [] } }))
           if (textInput.includes('stream across drain')) await finishStream.promise
-          ws.send(JSON.stringify({ type: 'response.output_item.done', output_index: 0, item }))
+          for (const [oi, item] of output.entries()) {
+            ws.send(JSON.stringify({ type: 'response.output_item.done', output_index: oi, item }))
+          }
           ws.send(
             JSON.stringify({
               type: 'response.completed',
@@ -312,7 +351,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
                 object: 'response',
                 status: 'completed',
                 model: msg.model || 'gpt-5.4',
-                output: [item],
+                output,
                 usage: { input_tokens: 20, output_tokens: 4, total_tokens: 24 },
               },
             }),
@@ -821,11 +860,23 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     assert.equal(wsReceivedMessages.at(-1).previous_response_id, undefined)
     assert.deepEqual(wsReceivedMessages.at(-1).input, reconnect)
 
+    // Omitting completed status (as codex-tui / deepseek-harness do) still reconciles and hits incrementally.
     const tuiOutput = thirdHttp.output.map(({ status, ...rest }) => rest)
     const stripped = [...reconnect, ...tuiOutput, user('status omitted')]
-    await httpImageTurn(stripped)
+    const fourthHttp = await httpImageTurn(stripped)
+    assert.equal(finishBags.at(-1).hop_meta.codex_history.prefix_matched, true)
+    assert.equal(wsReceivedMessages.at(-1).previous_response_id, thirdHttp.id)
+    assert.deepEqual(wsReceivedMessages.at(-1).input, [user('status omitted')])
+
+    // Actually editing historical assistant content misses and sends full history.
+    const edited = [
+      ...stripped,
+      ...fourthHttp.output.map((item) => ({ ...item, content: [{ type: 'output_text', text: 'edited' }] })),
+      user('edited turn'),
+    ]
+    await httpImageTurn(edited)
     assert.equal(finishBags.at(-1).hop_meta.codex_history.prefix_matched, false)
-    assert.deepEqual(wsReceivedMessages.at(-1).input, stripped)
+    assert.deepEqual(wsReceivedMessages.at(-1).input, edited)
     const branch = [opening, user('different branch')]
     await httpImageTurn(branch)
     assert.deepEqual(wsReceivedMessages.at(-1).input, branch)
@@ -862,6 +913,62 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
         assert.deepEqual(wsReceivedMessages.at(-1).input, [delta])
       })
     }
+
+    await t.test(
+      '3-turn Codex Desktop additional_tools + stripped rich outputs hit kernel incremental over SSE',
+      async () => {
+        const headers = { 'session-id': 'codex-desktop-rich-session', 'x-codex-window-id': 'desktop-win:0' }
+        const addTools = {
+          type: 'additional_tools',
+          role: 'developer',
+          id: 'at_desktop_1',
+          tools: [{ type: 'function', name: 'read_file', parameters: { type: 'object' } }],
+        }
+        const imgUser = user('rich codex output rich-turn-1')
+        imgUser.content.push({
+          type: 'input_image',
+          image_url: 'data:image/png;base64,' + Buffer.alloc(768 * 1024, 65).toString('base64'),
+        })
+        const stripEchoed = (items) =>
+          items.map((item) => {
+            const copy = { ...item }
+            delete copy.internal_chat_message_metadata_passthrough
+            delete copy.metadata
+            delete copy.status
+            if (copy.type === 'reasoning') delete copy.content
+            if (copy.type === 'message' && Array.isArray(copy.content)) {
+              copy.content = copy.content.map(({ annotations, logprobs, ...rest }) => rest)
+            }
+            if (copy.type === 'function_call' && typeof copy.arguments === 'string') {
+              copy.arguments = JSON.stringify(JSON.parse(copy.arguments))
+            }
+            return copy
+          })
+
+        const t1 = await httpImageTurn([addTools, imgUser], headers, { stream: true })
+        assert.equal(finishBags.at(-1).hop_meta.codex_history.prefix_matched, false)
+        assert.equal(t1.output.length, 3)
+        const fcCallId = t1.output.find((item) => item.type === 'function_call').call_id
+
+        const toolOut = { type: 'function_call_output', call_id: fcCallId, output: 'rich codex output next' }
+        const t2Echoed = stripEchoed(t1.output)
+        const t2Input = [addTools, imgUser, ...t2Echoed, toolOut]
+        const t2 = await httpImageTurn(t2Input, headers, { stream: true })
+        assert.equal(finishBags.at(-1).hop_meta.codex_history.prefix_matched, true)
+        assert.equal(finishBags.at(-1).hop_meta.codex_vm_timing.attempts[0].upstream.request_mode, 'incremental')
+        assert.equal(wsReceivedMessages.at(-1).previous_response_id, t1.id)
+        assert.deepEqual(wsReceivedMessages.at(-1).input, [toolOut])
+
+        const t3Delta = user('turn 3 after rich outputs')
+        const t3Echoed = stripEchoed(t2.output)
+        const t3 = await httpImageTurn([...t2Input, ...t3Echoed, t3Delta], headers, { stream: true })
+        assert.ok(t3.id)
+        assert.equal(finishBags.at(-1).hop_meta.codex_history.prefix_matched, true)
+        assert.equal(finishBags.at(-1).hop_meta.codex_vm_timing.attempts[0].upstream.request_mode, 'incremental')
+        assert.equal(wsReceivedMessages.at(-1).previous_response_id, t2.id)
+        assert.deepEqual(wsReceivedMessages.at(-1).input, [t3Delta])
+      },
+    )
   })
 
   // Hold one real inference open while an independent DSH branch arrives on the same key and slot.

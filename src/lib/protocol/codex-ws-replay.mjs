@@ -1,9 +1,11 @@
-// Stateless callers can send the whole conversation on every turn. Keep only digests and
-// completed response IDs here. The kernel owns the upstream socket and the final replay decision.
+// The kernel owns the upstream socket. Receipts verify the full history before suggesting a continuation.
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 
 const MAX_TIPS = 2048
 const TIP_TTL_MS = 5 * 60_000
+const MAX_TIP_OVERRIDE_BYTES = 512 * 1024
+const MAX_TOTAL_OVERRIDE_BYTES = 32 * 1024 * 1024
 
 // Frame strings without copying large data URLs into a second JSON string.
 function hashValue(hash, value, depth = 0) {
@@ -30,6 +32,72 @@ function hashValue(hash, value, depth = 0) {
     hash.update(JSON.stringify(value ?? null) + ';')
   }
   return hash
+}
+
+function hashItems(hash, items, start = 0, end = items.length) {
+  for (let i = start; i < end; i++) if (!hashValue(hash, items[i])) return false
+  return hash
+}
+
+function compactArguments(text) {
+  return text.replace(/"(?:\\.|[^"\\])*"|[ \r\n\t]+/gs, (token) => (token[0] === '"' ? token : ''))
+}
+
+function equivalentArguments(a, b) {
+  try {
+    const left = JSON.parse(a)
+    const right = JSON.parse(b)
+    const compactA = compactArguments(a)
+    const compactB = compactArguments(b)
+    if (compactA === compactB) return true
+    // Reordered keys are safe only when parsing round-trips both inputs, including every numeric literal.
+    return JSON.stringify(left) === compactA && JSON.stringify(right) === compactB && isDeepStrictEqual(left, right)
+  } catch {
+    return false
+  }
+}
+
+function reconcileOutput(item, raw) {
+  if (
+    !item ||
+    !raw ||
+    typeof item !== 'object' ||
+    typeof raw !== 'object' ||
+    item.type !== raw.type ||
+    isDeepStrictEqual(item, raw)
+  )
+    return item
+  const echo = { ...raw }
+  for (const key of ['metadata', 'internal_chat_message_metadata_passthrough']) {
+    if (!Object.hasOwn(item, key)) delete echo[key]
+  }
+  if (!Object.hasOwn(item, 'status') && raw.status === 'completed') delete echo.status
+  if (
+    item.type === 'reasoning' &&
+    !Object.hasOwn(item, 'content') &&
+    (raw.content === null || (Array.isArray(raw.content) && !raw.content.length))
+  )
+    delete echo.content
+  if (
+    item.type === 'function_call' &&
+    typeof item.arguments === 'string' &&
+    typeof raw.arguments === 'string' &&
+    item.arguments !== raw.arguments &&
+    equivalentArguments(item.arguments, raw.arguments)
+  )
+    echo.arguments = item.arguments
+  if ((!item.type || item.type === 'message') && Array.isArray(raw.content) && Array.isArray(item.content)) {
+    echo.content = raw.content.map((part, i) => {
+      const client = item.content[i]
+      if (part?.type !== 'output_text' || client?.type !== 'output_text') return part
+      const text = { ...part }
+      for (const key of ['annotations', 'logprobs']) {
+        if (!Object.hasOwn(client, key) && Array.isArray(part[key]) && !part[key].length) delete text[key]
+      }
+      return text
+    })
+  }
+  return isDeepStrictEqual(echo, item) ? raw : item
 }
 
 export function codexImageStats(input) {
@@ -69,14 +137,26 @@ export function hasSelfContainedInput(body) {
   for (const item of body.input) {
     if (typeof item === 'string' || (item?.role && item.content != null && (!item.type || item.type === 'message')))
       continue
+    if (item?.type === 'additional_tools' && Array.isArray(item.tools)) continue
+    if (
+      item?.type === 'web_search_call' &&
+      item.action &&
+      typeof item.action === 'object' &&
+      !Array.isArray(item.action)
+    )
+      continue
     if (['reasoning', 'compaction'].includes(item?.type) && item.encrypted_content) continue
-    if (!item?.call_id) return false
-    if (['function_call', 'custom_tool_call', 'computer_call'].includes(item.type)) {
-      calls.add(item.type + ':' + item.call_id)
+    const callId = item?.call_id ?? (item?.type === 'local_shell_call_output' ? item.id : undefined)
+    if (typeof callId !== 'string' || !callId) return false
+    if (['function_call', 'custom_tool_call', 'computer_call', 'local_shell_call'].includes(item.type)) {
+      calls.add(item.type + ':' + callId)
+      if (item.type === 'local_shell_call' && typeof item.id === 'string' && item.id) {
+        calls.add('local_shell_call:' + item.id)
+      }
     } else if (
       typeof item.type !== 'string' ||
       !item.type.endsWith('_output') ||
-      !calls.has(item.type.slice(0, -7) + ':' + item.call_id)
+      !calls.has(item.type.slice(0, -7) + ':' + callId)
     )
       return false
   }
@@ -90,6 +170,27 @@ const perTurnHeaders = new Set(['x-client-request-id', 'x-codex-turn-metadata', 
 // still receives the full body and validates its own connection-local prefix.
 export class CodexReplayReceipts {
   #tips = new Map()
+  #totalOverrideBytes = 0
+
+  #deleteTip(key) {
+    const prev = this.#tips.get(key)
+    if (!prev) return
+    this.#tips.delete(key)
+    this.#totalOverrideBytes = Math.max(0, this.#totalOverrideBytes - (prev.overrideBytes || 0))
+  }
+
+  #setTip(key, entry) {
+    this.#deleteTip(key)
+    if (this.#tips.size >= MAX_TIPS) this.#deleteTip(this.#tips.keys().next().value)
+    for (const tip of this.#tips.values()) {
+      if (this.#totalOverrideBytes + entry.overrideBytes <= MAX_TOTAL_OVERRIDE_BYTES) break
+      this.#totalOverrideBytes -= tip.overrideBytes
+      tip.overrideBytes = 0
+      tip.outputOverrides = null
+    }
+    this.#tips.set(key, entry)
+    this.#totalOverrideBytes += entry.overrideBytes
+  }
 
   begin(body, headers, scope, now = Date.now()) {
     const { input, ...options } = body
@@ -99,15 +200,37 @@ export class CodexReplayReceipts {
     const key = binding.digest('hex')
     const tip = this.#tips.get(key)
     const inputLength = input.length
-    const hash = createHash('sha256')
-    let previousId
-    for (const [i, item] of input.entries()) {
-      if (tip && tip.expires > now && i === tip.length && hash.copy().digest('hex') === tip.digest) previousId = tip.id
-      if (!hashValue(hash, item)) return null
+    let hash = createHash('sha256')
+    let matchedTip = null
+    let replayBody = body
+    let start = 0
+    if (tip && tip.expires > now && inputLength > tip.length) {
+      let candidate = input
+      for (const [i, raw] of tip.outputOverrides || []) {
+        const item = reconcileOutput(input[i], raw)
+        if (item === input[i]) continue
+        if (candidate === input) candidate = input.slice()
+        candidate[i] = item
+      }
+      if (!hashItems(hash, candidate, 0, tip.length)) return null
+      start = tip.length
+      if (hash.copy().digest('hex') === tip.digest) {
+        matchedTip = tip
+        if (candidate !== input) replayBody = { ...body, input: candidate }
+      } else if (candidate !== input) {
+        // A different branch was sent verbatim. Its next receipt must describe that actual input.
+        hash = createHash('sha256')
+        start = 0
+      }
     }
-
+    if (!hashItems(hash, input, start)) return null
     return {
-      wsReplay: previousId ? { previous_response_id: previousId } : {},
+      wsReplay: matchedTip ? { previous_response_id: matchedTip.id } : {},
+      replayBody,
+      rewritten: replayBody !== body,
+      invalidate: () => {
+        if (matchedTip && this.#tips.get(key) === matchedTip) this.#deleteTip(key)
+      },
       finish: (response) => {
         if (
           response?.status !== 'completed' ||
@@ -118,15 +241,27 @@ export class CodexReplayReceipts {
           !response.output.length
         )
           return
-        const complete = hash.copy()
-        for (const item of response.output) if (!hashValue(complete, item)) return
-        this.#tips.delete(key)
-        if (this.#tips.size >= MAX_TIPS) this.#tips.delete(this.#tips.keys().next().value)
-        this.#tips.set(key, {
+        const complete = hashItems(hash.copy(), response.output)
+        if (!complete) return
+        let nextOverrides = new Map(matchedTip?.outputOverrides)
+        let overrideBytes = matchedTip?.overrideBytes || 0
+        for (const [j, item] of response.output.entries()) {
+          const serialized = JSON.stringify(item)
+          overrideBytes += serialized === undefined ? Infinity : Buffer.byteLength(serialized)
+          if (overrideBytes > MAX_TIP_OVERRIDE_BYTES) {
+            nextOverrides = null
+            overrideBytes = 0
+            break
+          }
+          nextOverrides.set(inputLength + j, JSON.parse(serialized))
+        }
+        this.#setTip(key, {
           length: inputLength + response.output.length,
           digest: complete.digest('hex'),
           id: response.id,
           expires: Date.now() + TIP_TTL_MS,
+          outputOverrides: nextOverrides,
+          overrideBytes,
         })
       },
     }
