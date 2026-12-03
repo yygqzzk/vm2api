@@ -8,6 +8,7 @@ import crypto from 'node:crypto'
 import path from 'node:path'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { gatewayRetryDecision, poolAdmissionRetry } from '../fork/gateway-retry.mjs'
+import { classifyUpstream400 } from '../core/refusal-guard.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
@@ -760,6 +761,41 @@ export function reasoningHistoryFallback(args, result) {
   }
 }
 
+const REPLAY_BODY_ERROR_CATEGORIES = new Set([
+  'state_reference_invalid',
+  'message_structure_invalid',
+  'thinking_history_broken',
+  'tool_pair_broken',
+  'search_or_cache_invalid',
+  'unknown',
+])
+
+function isReplayBodyFallbackEligible(result) {
+  if (Number(result?.status) !== 400 || result.committed || result.transportError || isClientCancelledResult(result))
+    return false
+  if (result.wsConnectionLimitReached || result.accountQuotaRejected || upstreamSentOf(result) === 'unknown')
+    return false
+  const codes = [
+    result.body?.error?.code,
+    result.body?.error?.type,
+    result.upstreamError?.code,
+    result.upstreamError?.type,
+  ]
+  if (codes.some((code) => WS_FIRST_EVENT_RATE_LIMIT_CODES.has(code) || WS_FIRST_EVENT_5XX_CODES.has(code)))
+    return false
+  const failure = classifyCodexFailure(result)
+  // An uncommitted SSE rejection can carry HTTP 200 and a restored provider error status.
+  const rejected =
+    result.streamError && result.terminalState === 'rejected' && Number(result.upstreamStatus) === 200
+      ? { ...result, upstreamStatus: result.status }
+      : result
+  return (
+    failure?.scope === 'request' &&
+    !failure.refusal &&
+    REPLAY_BODY_ERROR_CATEGORIES.has(classifyUpstream400(rejected)?.category)
+  )
+}
+
 export async function runCodexKernelHop({
   hop,
   args = {},
@@ -767,6 +803,8 @@ export async function runCodexKernelHop({
   onReasoningFallback,
   onAttempt,
   httpReplay = false,
+  originalBody = null,
+  reserveRetry = () => true,
 } = {}) {
   let emitted = false
   const wrapped = async (line) => {
@@ -782,18 +820,26 @@ export async function runCodexKernelHop({
         envelope && { envelope: { ...envelope, options: { ...envelope.options, ws_replay: {} } } }),
       onEvent: wrapped,
     })
-    if (onAttempt) onAttempt(res)
+    if (onAttempt) onAttempt(res, hopArgs.body)
     return res
   }
+  const cleanArgs =
+    originalBody && originalBody !== args.body
+      ? {
+          ...args,
+          body: originalBody,
+          ...(args.envelope ? { envelope: { ...args.envelope, body: originalBody } } : {}),
+        }
+      : args
   let result = await invoke(args)
-  if (!result?.ok && !emitted && isRetryableCodexTransport(result)) {
-    result = { ...(await invoke(args, true)), transport_retried: true }
+  if (!result?.ok && !emitted && !args.signal?.aborted && isRetryableCodexTransport(result) && reserveRetry()) {
+    result = { ...(await invoke(cleanArgs, true)), transport_retried: true }
   }
-  const fallback = !emitted && !result?.transport_retried ? reasoningHistoryFallback(args, result) : null
+  const fallback = !emitted && !result?.transport_retried ? reasoningHistoryFallback(cleanArgs, result) : null
   if (fallback) {
     if (onReasoningFallback)
       await onReasoningFallback({ originalResult: result, body: fallback.args.body, ...fallback.info })
-    if (args.signal?.aborted) return result
+    if (args.signal?.aborted || !reserveRetry()) return result
     result = {
       ...(await invoke(fallback.args, true)),
       reasoning_history_retried: true,
@@ -1254,7 +1300,6 @@ export async function handleCodexProtocol({
   let releaseLocalInFlight = null
   let last = null
   let gatewayOutcomeUnknown = false
-  let hops = 0
   let attempts = 0
   let switches = 0
   let counted = false
@@ -1456,7 +1501,6 @@ export async function handleCodexProtocol({
         return sendCodexError(res, json, 503, last.body, { panelDiagnostics })
       }
 
-      hops += 1
       const codexIdent = resolveCodexAccountIdentity(projectRoot, vm, effectiveSlotRegistry)
       logBag.vm_id = vm.id
       logBag.account_id = codexIdent.accountId
@@ -1562,7 +1606,8 @@ export async function handleCodexProtocol({
         ? { ...codexImageStats(outboundBody.input), prefix_matched: !!receipt?.wsReplay.previous_response_id }
         : null
       if (history) logBag.hop_meta = { ...logBag.hop_meta, codex_history: history }
-      const recordTimingAttempt = (attemptResult) => {
+      const recordTimingAttempt = (attemptResult, sentBody) => {
+        if (captureOutbound) logBag.outbound_body = sentBody
         gatewayOutcomeUnknown ||=
           upstreamSentOf(attemptResult) === 'unknown' || gatewayRetryDecision(attemptResult) === 'outcome-unknown'
         const firstTextMs = Number.isFinite(attemptResult?.firstTokenAt)
@@ -1593,11 +1638,23 @@ export async function handleCodexProtocol({
           codex_vm_timing: { attempts: codexTimingAttempts },
         }
       }
-      const runHop = () =>
-        runCodexKernelHop({
+      let sameAccountRetries = 0
+      const reserveSameAccountRetry = () => {
+        if (attempts >= failoverBudget.maxAttempts || sameAccountRetries >= failoverBudget.maxSameAccountRetries)
+          return false
+        sameAccountRetries += 1
+        attempts += 1
+        logBag.attempt_count += 1
+        return true
+      }
+      const runHop = () => {
+        const hopBody = httpReplay && attempts === 1 && receipt?.replayBody ? receipt.replayBody : outboundBody
+        return runCodexKernelHop({
           hop,
           onAttempt: recordTimingAttempt,
           httpReplay,
+          originalBody: hopBody !== outboundBody ? outboundBody : null,
+          reserveRetry: reserveSameAccountRetry,
           args: {
             exec: hopExec,
             signal: gone.signal,
@@ -1609,9 +1666,9 @@ export async function handleCodexProtocol({
             gatewayRequestId: res?._kinRequestId || null,
             onInterruptReady: req?._onCodexInterruptReady,
             forwardLifecycle: stream && protocol === 'openai.responses',
-            body: outboundBody,
+            body: hopBody,
             envelope: {
-              body: outboundBody,
+              body: hopBody,
               headers: outboundHeaders,
               stream: true,
               session,
@@ -1622,9 +1679,6 @@ export async function handleCodexProtocol({
                 ...(httpReplay ? { ws_replay: attempts === 1 && receipt ? receipt.wsReplay : {} } : {}),
               },
             },
-          },
-          onReasoningFallback: ({ body: retryBody }) => {
-            if (captureOutbound) logBag.outbound_body = retryBody
           },
           onEvent: async (line) => {
             hopEmitted = true
@@ -1685,10 +1739,28 @@ export async function handleCodexProtocol({
             }
           },
         }).then(normalizeCodexWsFirstEventError)
+      }
 
       const runAttempt = async () => {
         let result = await runHop()
         let policyRefusal = afterHop?.(result, { blockSessionOn400: false })
+        if (
+          attempts === 1 &&
+          receipt?.rewritten &&
+          !policyRefusal &&
+          !gatewayOutcomeUnknown &&
+          !hopEmitted &&
+          !res.headersSent &&
+          !gone.signal.aborted &&
+          isReplayBodyFallbackEligible(result)
+        ) {
+          receipt.invalidate()
+          if (reserveSameAccountRetry()) {
+            history.replay_body_retried = true
+            result = await runHop()
+            policyRefusal = afterHop?.(result, { blockSessionOn400: false })
+          }
+        }
         const error = result?.body?.error
         if (
           !compatibleTools &&
@@ -1744,7 +1816,6 @@ export async function handleCodexProtocol({
           result = { ...result, grantDead: true }
         } else if (heal.rotated) {
           attempts += 1
-          hops += 1
           logBag.attempt_count += 1
           logBag.codex_access_rotated = true
           hopEmitted = false
@@ -1753,22 +1824,16 @@ export async function handleCodexProtocol({
           policyRefusal = healed.policyRefusal
         }
       }
-      let sameAccountRetries = result?.transport_retried || result?.reasoning_history_retried ? 1 : 0
       while (
         !policyRefusal &&
-        sameAccountRetries < failoverBudget.maxSameAccountRetries &&
-        attempts < failoverBudget.maxAttempts &&
         isRetryableSameCodexAccount(result, {
           headersSent: res.headersSent || hopEmitted,
           conversionError,
           signal: gone.signal,
-        })
+        }) &&
+        reserveSameAccountRetry()
       ) {
         recordCodexAttemptError(effectiveLifecycleTracker, vm.id, result?.status || 0)
-        sameAccountRetries += 1
-        attempts += 1
-        hops += 1
-        logBag.attempt_count += 1
         logBag.codex_same_account_retried = sameAccountRetries
         emitCodexLivePhase({
           requestLog: effectiveRequestLog,
@@ -1817,10 +1882,7 @@ export async function handleCodexProtocol({
         logBag.hop_meta = { ...logBag.hop_meta, hop_request_id: result.hopRequestId }
       }
       if (result?.transport_retried) logBag.transport_retried = true
-      if (result?.reasoning_history_retried) {
-        logBag.attempt_count += 1
-        logBag.reasoning_history_retried = true
-      }
+      if (result?.reasoning_history_retried) logBag.reasoning_history_retried = true
       last = result
       const hopUsage = result.usage || result.body?.usage || result.body?.response?.usage || null
       const preferredUsage = preferUsage(hopUsage, streamedUsage)
@@ -1853,7 +1915,7 @@ export async function handleCodexProtocol({
         logBag.final_state = result.terminalState || 'verified'
         logBag.stop_reason = result.body?.incomplete_details?.reason || null
         logBag.upstream_model = converted.body.model
-        if (hops > 1) logBag.codex_failed_over = true
+        if (switches > 0) logBag.codex_failed_over = true
 
         if (activeLeaseId) {
           await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
