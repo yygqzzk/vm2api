@@ -236,7 +236,9 @@ import {
   persistVmActiveHours,
   persistVmScheduleLevel,
   persistVmOwner,
+  persistVmSubscriptionExpiresAt,
   persistVmTimezone,
+  parseSubscriptionExpiresAt,
 } from '../vm/vm-registry.mjs'
 import {
   HOLD_MAINTENANCE,
@@ -339,6 +341,8 @@ import {
 import { preflightFreshClaudeKernels, recreateVmFiles, seedFreshCliHome } from '../vm/vm-recreate.mjs'
 import { diagnoseSlotServices, powerOnSlot, recoverSlot, redactSecrets } from '../vm/slot-recovery.mjs'
 import { commitVmPackage, exportVmPackage, parseVmPackage } from '../vm/vm-package.mjs'
+import { resolveMigratedVmName } from '../vm/slot-code.mjs'
+import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { slotMigrationBusy, slotMigrationJob, startSlotMigration } from '../cluster/slot-migration.mjs'
 import { isNativeNodeVm, preflightNode, vmNodeId } from '../cluster/placement.mjs'
 import { stageFreshClaudeKernels } from '../cluster/remote-slot-files.mjs'
@@ -445,6 +449,8 @@ import {
   validateNotifyRoutingPatch,
 } from './notify.mjs'
 import { UsageLogsView } from '../db/repos/usage-logs-view.mjs'
+import { getRefusalEvidenceAttempts, pruneOrphanedRefusalEvidence } from '../db/repos/refusal-evidence-logs-repo.mjs'
+import { rowToAttempt } from '../db/repos/request-attempts-repo.mjs'
 import {
   applyOnboardingAction,
   buildOnboardingPayload,
@@ -589,6 +595,8 @@ async function commitImportedCodexVm({
   catalogClientVersion = 'auto',
   routingConfig = {},
   poolScheduler = null,
+  slotRegistry = null,
+  lifecycleTracker = null,
 }) {
   const wasCodex = isCodexVm(existing)
   const previousPolicy = existing.policy && typeof existing.policy === 'object' ? existing.policy : {}
@@ -640,6 +648,52 @@ async function commitImportedCodexVm({
     // The Rust scheduler keeps its own penalty for a revoked grant; clear it too (#2086).
     poolScheduler?.unrestCodexNode?.(existing.id)
   }
+  try {
+    const email = saved.email || existing.codex?.email || null
+    const ensuredSlot = slotRegistry?.ensureSlot?.({
+      rawId: existing.id,
+      provider: 'openai',
+      email,
+      displayName: existing.name || null,
+    })
+    if (ensuredSlot?.slot_code) {
+      const nextName = resolveMigratedVmName(existing.name, existing.id, ensuredSlot.slot_code)
+      if (
+        existing.slot_code !== ensuredSlot.slot_code ||
+        existing.slot_seq !== ensuredSlot.slot_seq ||
+        existing.name !== nextName
+      ) {
+        const syncedVm = patchVmRecord(cfg.paths.project, existing.id, {
+          slot_code: ensuredSlot.slot_code,
+          slot_seq: ensuredSlot.slot_seq,
+          name: nextName,
+        })
+        if (syncedVm) Object.assign(existing, syncedVm)
+        slotRegistry?.syncSlotMetadata?.({ rawId: existing.id, provider: 'openai', displayName: nextName })
+      }
+    }
+    if (lifecycleTracker && (saved.access_token || saved.refresh_token)) {
+      const credKey =
+        deriveCredentialKey({
+          provider: 'openai',
+          chatgptAccountId: saved.chatgpt_account_id || existing.codex?.chatgpt_account_id || null,
+          email,
+          secretMaterial: saved.refresh_token || saved.access_token || null,
+          authMethod: 'oauth',
+        }) || `openai:slot:${existing.id}`
+      lifecycleTracker.onCredentialLoaded({
+        slotId: existing.id,
+        provider: 'openai',
+        credentialKey: credKey,
+        authMethod: 'oauth',
+        externalAccountId: saved.chatgpt_account_id || existing.codex?.chatgpt_account_id || null,
+        email,
+        state: 'normal',
+        isHealthy: existing.schedulable !== false,
+        slotCode: ensuredSlot?.slot_code || null,
+      })
+    }
+  } catch {}
   let catalog = null
   try {
     catalog = await syncCodexCatalog({
@@ -897,6 +951,8 @@ export function createPanelHandler(ctx) {
   const afoBackendModeStore = ctx.afoBackendModeStore || new AfoBackendModeStore(isolatedDb ? { db: isolatedDb } : {})
   const supplierTagStore = ctx.supplierTagStore || new SupplierTagStore(isolatedDb ? { db: isolatedDb } : {})
   const geminiMockStore = ctx.geminiMockStore || new GeminiMockStore(isolatedDb ? { db: isolatedDb } : {})
+  const slotRegistry = ctx.slotRegistry || null
+  const lifecycleTracker = ctx.lifecycleTracker || null
   const geminiPanel = createGeminiPanelHandler({
     json,
     readBody,
@@ -913,6 +969,8 @@ export function createPanelHandler(ctx) {
     afoBackendModeStore,
     supplierTagStore,
     geminiMockStore,
+    slotRegistry,
+    lifecycleTracker,
     ...(typeof ctx.callGeminiHost === 'function' ? { callHost: ctx.callGeminiHost } : {}),
     billingReady: Boolean(ctx.requestLog),
     projectRoot: ctx.cfg?.paths?.project || undefined,
@@ -1009,6 +1067,7 @@ export function createPanelHandler(ctx) {
     geminiScheduler: () => ctx.geminiScheduler,
     geminiSlotPrefs: ctx.geminiSlotPrefs || null,
     geminiOwnersRepo: ctx.geminiOwnersRepo || null,
+    slotRegistry,
     schedulerRuntime: resolveSchedulerRuntime,
     writeSSEHeaders: ctx.writeSSEHeaders || null,
     json,
@@ -1169,7 +1228,14 @@ export function createPanelHandler(ctx) {
         credentialMode: credentialModeOfVm(vm),
       })
     }
-    const probed = await panel.buildProbeOne({ cfg, accountQuota, id, routingConfig: ctx.routingConfig })
+    const probed = await panel.buildProbeOne({
+      cfg,
+      accountQuota,
+      id,
+      routingConfig: ctx.routingConfig,
+      slotRegistry,
+      lifecycleTracker,
+    })
     const probe = probed?.status
       ? { ok: false, error: probed.body?.error?.message || probed.body?.error?.code || 'probe_failed' }
       : { ok: probed?.data?.ok !== false, source: probed?.data?.source || null }
@@ -2406,7 +2472,15 @@ export function createPanelHandler(ctx) {
       if (!requireAuth(req, res)) return
       const id = p.split('/')[3]
       const hop = (await readBody(req, 4096).catch(() => ({})))?.hop !== false
-      const result = await panel.buildProbeOne({ cfg, accountQuota, id, hop, routingConfig: ctx.routingConfig })
+      const result = await panel.buildProbeOne({
+        cfg,
+        accountQuota,
+        id,
+        hop,
+        routingConfig: ctx.routingConfig,
+        slotRegistry,
+        lifecycleTracker,
+      })
       if (result.status) return json(res, result.status, result.body)
       return json(res, 200, { vm_id: id, account_uuid: result.data?.account_uuid, probe: result.data })
     }
@@ -2754,6 +2828,14 @@ export function createPanelHandler(ctx) {
         if (req.method === 'GET') return json(res, 200, panel.ok(slotMigrationJob(cfg.paths.project, id)))
         try {
           const body = await readBody(req, 8192)
+          const migrationIdentity = panelIdentity(req)
+          // Same rule as POST /start: only a master key or a same-origin admin session may re-take a CRAG seat.
+          const bindSubscription =
+            req.apiKeyKind === 'master' ||
+            (!req.apiKeyKind &&
+              migrationIdentity.role === 'admin' &&
+              !!migrationIdentity.user &&
+              sameOriginPost(req, cfg.base_url))
           const { job } = startSlotMigration({
             projectRoot: cfg.paths.project,
             id,
@@ -2762,6 +2844,7 @@ export function createPanelHandler(ctx) {
             proxyPool,
             watchdog: ctx.kernelWatchdog,
             poolScheduler: ctx.poolScheduler,
+            bindSubscription,
             ops: ctx.slotMigrationOps,
           })
           return json(res, 202, panel.ok(job))
@@ -3947,15 +4030,18 @@ export function createPanelHandler(ctx) {
             return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
           }
         }
+        const liveAttempts =
+          (typeof ctx.getAttemptsRepo === 'function' ? ctx.getAttemptsRepo() : ctx.attemptsRepo)?.list?.(requestId) ||
+          []
+        const attempts = liveAttempts.length
+          ? liveAttempts
+          : getRefusalEvidenceAttempts(resolvePanelDb(), requestId).map(rowToAttempt).filter(Boolean)
         return json(
           res,
           200,
           panel.ok({
             request_id: requestId,
-            attempts:
-              (typeof ctx.getAttemptsRepo === 'function' ? ctx.getAttemptsRepo() : ctx.attemptsRepo)?.list?.(
-                requestId,
-              ) || [],
+            attempts,
           }),
         )
       }
@@ -4285,11 +4371,75 @@ export function createPanelHandler(ctx) {
               clusterNodes: clusterNodesOf(ctx),
               supplierTagStore,
               dailySessionGate: resolveDailySessionGate(),
+              slotRegistry,
+              lifecycleTracker,
               bypass,
             }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
         return sendCachedJson(req, res, 200, payload)
+      }
+      // GET /api/panel/credentials/lifecycles — query active + historical credential lifecycles
+      if (req.method === 'GET' && p === '/api/panel/credentials/lifecycles') {
+        const ident = panelIdentity(req)
+        const provider =
+          String(url.searchParams.get('provider') || '')
+            .trim()
+            .toLowerCase() || null
+        const slotId = String(url.searchParams.get('slot_id') || '').trim() || null
+        const credentialKey = String(url.searchParams.get('credential_key') || '').trim() || null
+        const status =
+          String(url.searchParams.get('status') || '')
+            .trim()
+            .toLowerCase() || null
+        const rawLimit = url.searchParams.get('limit')
+        const rawOffset = url.searchParams.get('offset')
+        const limit = rawLimit != null && rawLimit !== '' ? Math.min(200, Math.max(1, Number(rawLimit) || 50)) : 50
+        const offset = rawOffset != null && rawOffset !== '' ? Math.max(0, Number(rawOffset) || 0) : 0
+        if (!lifecycleTracker) {
+          return json(res, 200, panel.ok({ lifecycles: [], total: 0 }))
+        }
+        const filters = {
+          ...(provider ? { provider } : {}),
+          ...(slotId ? { slotId } : {}),
+          ...(credentialKey ? { credentialKey } : {}),
+          ...(status ? { status } : {}),
+        }
+        if (ident.role === 'user') {
+          const ownerId = normalizeOwnerId(req.panelUserId)
+          const visibleVms = new Set(
+            filterVmsForPanel(listVms(cfg.paths.project, ctx.routingConfig), {
+              role: ident.role,
+              userId: ownerId,
+            }).map((vm) => vm.id),
+          )
+          const allRes = await lifecycleTracker.listLifecyclesAsync({ ...filters, limit: 1000, offset: 0 })
+          const scoped = (allRes?.items || []).filter((item) => {
+            if (visibleVms.has(item.slot_id)) return true
+            if (item.provider === 'gemini' && ctx.geminiOwnersRepo?.getOwner) {
+              const rawEnvId = String(item.slot_id || '').replace(/^gemini:/, '')
+              return normalizeOwnerId(ctx.geminiOwnersRepo.getOwner(rawEnvId)) === ownerId
+            }
+            return false
+          })
+          return json(
+            res,
+            200,
+            panel.ok({
+              lifecycles: scoped.slice(offset, offset + limit),
+              total: scoped.length,
+            }),
+          )
+        }
+        const resList = await lifecycleTracker.listLifecyclesAsync({ ...filters, limit, offset })
+        return json(
+          res,
+          200,
+          panel.ok({
+            lifecycles: resList?.items || [],
+            total: Number(resList?.total || 0),
+          }),
+        )
       }
       if (req.method === 'GET' && p === '/api/panel/vms') {
         const ident = panelIdentity(req)
@@ -4321,6 +4471,8 @@ export function createPanelHandler(ctx) {
               clusterNodes: clusterNodesOf(ctx),
               supplierTagStore,
               dailySessionGate: resolveDailySessionGate(),
+              slotRegistry,
+              lifecycleTracker,
               bypass,
             }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
@@ -5292,6 +5444,8 @@ export function createPanelHandler(ctx) {
           clusterNodes: clusterNodesOf(ctx),
           supplierTagStore,
           dailySessionGate: resolveDailySessionGate(),
+          slotRegistry,
+          lifecycleTracker,
           role: ident.role,
           bypass,
         })
@@ -5318,6 +5472,51 @@ export function createPanelHandler(ctx) {
               })
             }
             supplierTagStore.rename('vm', id, renamed.id)
+            try {
+              const provider = isCodexVm(currentVm) ? 'openai' : 'anthropic'
+              const renamedVm = getVm(cfg.paths.project, renamed.id) || currentVm
+              const email = renamedVm?.email || renamedVm?.claude?.email || renamedVm?.codex?.email || null
+              const ensuredNew = slotRegistry?.ensureSlot?.({
+                rawId: renamed.id,
+                provider,
+                email,
+                displayName: renamedVm?.name || null,
+                carryFromSlotId: id,
+              })
+              slotRegistry?.markSlotInactive?.(id, provider)
+              if (
+                ensuredNew?.slot_code &&
+                (renamedVm?.slot_code !== ensuredNew.slot_code || renamedVm?.slot_seq !== ensuredNew.slot_seq)
+              ) {
+                patchVmRecord(cfg.paths.project, renamed.id, {
+                  slot_code: ensuredNew.slot_code,
+                  slot_seq: ensuredNew.slot_seq,
+                })
+              }
+              const prevLc = lifecycleTracker?.getSlotLifecycleSummary?.(id) || null
+              if (prevLc) {
+                lifecycleTracker?.onCredentialEnded?.({
+                  slotId: id,
+                  provider,
+                  status: 'migrated',
+                  reason: 'vm_renamed',
+                })
+                lifecycleTracker?.onCredentialLoaded?.({
+                  slotId: renamed.id,
+                  provider,
+                  credentialKey: prevLc.credential_key,
+                  authMethod: prevLc.auth_method,
+                  externalAccountId:
+                    (provider === 'openai'
+                      ? renamedVm?.codex?.chatgpt_account_id || currentVm?.codex?.chatgpt_account_id
+                      : renamedVm?.claude?.account_uuid || currentVm?.claude?.account_uuid) || null,
+                  email: prevLc.email || email,
+                  state: provider === 'openai' ? 'normal' : 'ok',
+                  isHealthy: renamedVm?.schedulable !== false,
+                  slotCode: ensuredNew?.slot_code || prevLc.slot_code || null,
+                })
+              }
+            } catch {}
             const detail = await panel.buildVmDetail({
               cfg,
               accountQuota,
@@ -5331,6 +5530,8 @@ export function createPanelHandler(ctx) {
               clusterNodes: clusterNodesOf(ctx),
               supplierTagStore,
               dailySessionGate: resolveDailySessionGate(),
+              slotRegistry,
+              lifecycleTracker,
               role: panelIdentity(req).role,
             })
             return json(res, 200, detail)
@@ -5373,6 +5574,7 @@ export function createPanelHandler(ctx) {
           const hasTimezone = body && Object.prototype.hasOwnProperty.call(body, 'timezone')
           const hasWeight = body && Object.prototype.hasOwnProperty.call(body, 'weight')
           const hasName = body && Object.prototype.hasOwnProperty.call(body, 'name')
+          const hasSubscriptionExpiresAt = body && Object.prototype.hasOwnProperty.call(body, 'subscription_expires_at')
           const hasMemory =
             body &&
             (Object.prototype.hasOwnProperty.call(body, 'memory') ||
@@ -5422,6 +5624,7 @@ export function createPanelHandler(ctx) {
             !hasTimezone &&
             !hasWeight &&
             !hasName &&
+            !hasSubscriptionExpiresAt &&
             !hasMemory &&
             !followProxyTz &&
             !afoPatch.any
@@ -5430,7 +5633,7 @@ export function createPanelHandler(ctx) {
               ok: false,
               error: {
                 message:
-                  'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, machine.memory or timezone_follow_proxy required',
+                  'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, subscription_expires_at, machine.memory or timezone_follow_proxy required',
               },
             })
           }
@@ -5449,6 +5652,20 @@ export function createPanelHandler(ctx) {
               })
             }
             nextName = parsedName.value
+          }
+          const parsedSubscriptionExpiresAt = hasSubscriptionExpiresAt
+            ? parseSubscriptionExpiresAt(body.subscription_expires_at)
+            : null
+          if (parsedSubscriptionExpiresAt && !parsedSubscriptionExpiresAt.ok) {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                type: 'invalid_request_error',
+                code: 'invalid_subscription_expires_at',
+                message: parsedSubscriptionExpiresAt.error,
+                param: 'subscription_expires_at',
+              },
+            })
           }
           try {
             if (hasConcurrency && next !== null) strictInteger(next, 1, 256, 'max_concurrency')
@@ -5704,14 +5921,33 @@ export function createPanelHandler(ctx) {
             }
           }
           if (nextName != null && nextName !== String(currentVm.name || '')) {
-            const renamed = patchVmRecord(cfg.paths.project, id, { name: nextName })
+            const slotIdent = slotRegistry?.getBySlotId?.(id) || slotRegistry?.getByRawId?.(id) || null
+            const namePatch = {
+              name: nextName,
+              ...(slotIdent?.slot_code && !currentVm.slot_code ? { slot_code: slotIdent.slot_code } : {}),
+              ...(Number.isInteger(slotIdent?.slot_seq) && currentVm.slot_seq == null
+                ? { slot_seq: slotIdent.slot_seq }
+                : {}),
+            }
+            const renamed = patchVmRecord(cfg.paths.project, id, namePatch)
             if (!renamed) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+            try {
+              slotRegistry?.syncSlotMetadata?.({
+                rawId: id,
+                provider: isCodexVm(currentVm) ? 'openai' : 'anthropic',
+                displayName: nextName,
+              })
+            } catch {}
           }
           if (hasWeight) {
             const nextWeight = body.weight === null ? 1 : body.weight
             const vm = patchVmRecord(cfg.paths.project, id, (record) => ({
               policy: { ...(record.policy || {}), weight: nextWeight },
             }))
+            if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          }
+          if (parsedSubscriptionExpiresAt) {
+            const vm = persistVmSubscriptionExpiresAt(cfg.paths.project, id, parsedSubscriptionExpiresAt.value)
             if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
           }
           let memoryRaiseResult = null
@@ -5792,6 +6028,8 @@ export function createPanelHandler(ctx) {
             clusterNodes: clusterNodesOf(ctx),
             supplierTagStore,
             dailySessionGate: resolveDailySessionGate(),
+            slotRegistry,
+            lifecycleTracker,
             role: panelIdentity(req).role,
           })
           if (slotPolicyResult && detail?.data) {
@@ -5909,6 +6147,8 @@ export function createPanelHandler(ctx) {
           hop: true,
           force: true,
           routingConfig: ctx.routingConfig,
+          slotRegistry,
+          lifecycleTracker,
         })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
@@ -6193,6 +6433,16 @@ export function createPanelHandler(ctx) {
         const reason = body.schedulable ? null : body.reason || 'disabled'
         const summary = setScheduleOff(cfg.paths.project, id, !body.schedulable, { reason, preserveStatus: true })
         ctx.testReports?.auto.sync(id)
+        try {
+          const provider = isCodexVm(currentVm) ? 'openai' : 'anthropic'
+          const healthy = summary?.schedulable !== false
+          lifecycleTracker?.onCredentialStateChange?.({
+            slotId: id,
+            provider,
+            isHealthy: healthy,
+            state: healthy ? (provider === 'openai' ? 'normal' : 'ok') : 'disabled',
+          })
+        } catch {}
         return json(
           res,
           200,
@@ -6308,6 +6558,16 @@ export function createPanelHandler(ctx) {
           fs.unlinkSync(vmPath)
           invalidateVmSlotReadCache(cfg.paths.project, id)
           try {
+            const provider = isCodexVm(vm) ? 'openai' : 'anthropic'
+            lifecycleTracker?.onCredentialEnded?.({
+              slotId: id,
+              provider,
+              status: 'deleted',
+              reason: 'vm_deleted',
+            })
+            slotRegistry?.markSlotInactive?.(id, provider)
+          } catch {}
+          try {
             supplierTagStore.remove('vm', id)
           } catch {}
           try {
@@ -6358,6 +6618,14 @@ export function createPanelHandler(ctx) {
           if (mode === 'traits') await ctx.slotBrowser?.purgeProfile(prev)
           let { vm } = recreateVmFiles(cfg.paths.project, prev, { mode })
           if (mode !== 'keep') {
+            try {
+              lifecycleTracker?.onCredentialEnded?.({
+                slotId: id,
+                provider: isCodexVm(prev) ? 'openai' : 'anthropic',
+                status: 'unloaded',
+                reason: 'vm_reset',
+              })
+            } catch {}
             try {
               await resolveSchedulerRuntime()?.deleteSticky?.({
                 node_type: isCodexVm(prev) ? 'codex_vm' : 'claude_vm',
@@ -6508,6 +6776,8 @@ export function createPanelHandler(ctx) {
                   record.machine_profile_mode === '3os',
               )
               delete record.machine_profile
+              delete record.subscription_expires_at
+              delete record.subscription_expires_account
               if (hadMachineProfile) {
                 record.machine_profile_opt_in = true
                 if (record.fingerprint && typeof record.fingerprint === 'object') {
@@ -6578,6 +6848,16 @@ export function createPanelHandler(ctx) {
             const repo = ctx.accountQuota?.repo
             const row = repo && typeof repo.get === 'function' ? repo.get(id) : null
             if (row && typeof repo.save === 'function') repo.save({ ...row, email: null, name: id })
+          } catch {}
+          try {
+            const provider = isCodexVm(prev) ? 'openai' : 'anthropic'
+            lifecycleTracker?.onCredentialEnded?.({
+              slotId: id,
+              provider,
+              status: 'unloaded',
+              reason: 'credential_cleared',
+            })
+            slotRegistry?.syncSlotMetadata?.({ rawId: id, provider, email: null, clearEmail: true })
           } catch {}
           const saved = getVm(cfg.paths.project, id) || vm
           return json(
@@ -7140,6 +7420,8 @@ export function createPanelHandler(ctx) {
           targetId: id,
           owner: { role: panelIdentity(req).role, userId: req.panelUserId },
           proxyPool,
+          slotRegistry,
+          lifecycleTracker,
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
         await fillTimezoneFromExit(id)
@@ -7189,6 +7471,8 @@ export function createPanelHandler(ctx) {
           proxyPool,
           occupied: historic,
           telemetryDefaultEnabled: telemetryDefaultEnabled(ctx.routingConfig),
+          slotRegistry,
+          lifecycleTracker,
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
         await fillTimezoneFromExit(result.vm.id)
@@ -7466,8 +7750,9 @@ export function createPanelHandler(ctx) {
             error: { code: 'invalid_locale', message: `语言必须是 ${SLOT_LOCALES.join('、')}` },
           })
         }
+        const hasExplicitName = body.name != null && String(body.name).trim() !== ''
         let displayLabel = padVm(idx)
-        if (body.name != null && String(body.name).trim() !== '') {
+        if (hasExplicitName) {
           const parsedName = parseVmDisplayName(body.name)
           if (!parsedName.ok) {
             return json(res, 400, {
@@ -7641,6 +7926,29 @@ export function createPanelHandler(ctx) {
             })
           }
         }
+        let ensuredSlot = null
+        try {
+          const createProvider = isCodexVm(vm) ? 'openai' : 'anthropic'
+          ensuredSlot = slotRegistry?.ensureSlot?.({
+            rawId: id,
+            provider: createProvider,
+            email: vm.email || vm.claude?.email || vm.codex?.email || null,
+            displayName: hasExplicitName ? displayLabel : null,
+            createdAt: vm.created_at || undefined,
+          })
+          if (ensuredSlot?.slot_code) {
+            vm.slot_code = ensuredSlot.slot_code
+            vm.slot_seq = ensuredSlot.slot_seq
+            if (!hasExplicitName) {
+              vm.name = ensuredSlot.slot_code
+              slotRegistry?.syncSlotMetadata?.({
+                rawId: id,
+                provider: createProvider,
+                displayName: vm.name,
+              })
+            }
+          }
+        } catch {}
         atomicWriteJson(vmPath, vm, { mode: 0o600 })
         // The record now books this slot's memory itself.
         releasePlacement()
@@ -7761,6 +8069,17 @@ export function createPanelHandler(ctx) {
           patchVmRecord(cfg.paths.project, id, { status: 'stopped' })
         }
         const saved = getVm(cfg.paths.project, id) || vm
+        if (!ensuredSlot) {
+          try {
+            ensuredSlot = slotRegistry?.ensureSlot?.({
+              rawId: id,
+              provider: isCodexVm(saved) ? 'openai' : 'anthropic',
+              email: saved.email || saved.claude?.email || saved.codex?.email || null,
+              displayName: saved.name || null,
+              createdAt: saved.created_at || undefined,
+            })
+          } catch {}
+        }
         const savedSupplier =
           ident.role === 'admin'
             ? supplierTagStore.applyFromBody('vm', id, body, {
@@ -7777,6 +8096,8 @@ export function createPanelHandler(ctx) {
             vm: attachSupplierFields(
               {
                 ...panel.publicVmBootView(savedSummary),
+                slot_code: savedSummary.slot_code ?? ensuredSlot?.slot_code ?? null,
+                slot_seq: savedSummary.slot_seq ?? ensuredSlot?.slot_seq ?? null,
                 kernel: savedSummary.kernel || null,
                 dataplane: savedSummary.dataplane || null,
                 owner_user_id: savedSummary.owner_user_id ?? null,
@@ -7970,6 +8291,8 @@ export function createPanelHandler(ctx) {
               catalogClientVersion: ctx.routingConfig.codex?.catalog_client_version,
               routingConfig: ctx.routingConfig,
               poolScheduler: ctx.poolScheduler,
+              slotRegistry,
+              lifecycleTracker,
             })
             return json(res, 200, panel.ok(committed))
           }
@@ -8051,7 +8374,11 @@ export function createPanelHandler(ctx) {
             return json(res, 400, { ok: false, error: { message: 'sessionKey or access_token required' } })
           }
           if (body.auth_scheme || body.authScheme) oauth.auth_scheme = body.auth_scheme || body.authScheme
-          if (oauth.access_token && !wantsApiKey && !oauthFromVm) {
+          if (
+            oauth.access_token &&
+            !wantsApiKey &&
+            (!oauthFromVm || (!oauth.email && proxyUrl && process.env.KIN_CRS_MOCK !== '1'))
+          ) {
             oauth = await enrichOauthIdentity(oauth, { proxyUrl })
           }
           const committed = await commitImportedOauth({
@@ -8201,6 +8528,8 @@ export function createPanelHandler(ctx) {
               catalogClientVersion: ctx.routingConfig.codex?.catalog_client_version,
               routingConfig: ctx.routingConfig,
               poolScheduler: ctx.poolScheduler,
+              slotRegistry,
+              lifecycleTracker,
               account: {
                 access_token: oauth.access_token,
                 refresh_token: oauth.refresh_token,
@@ -8260,7 +8589,10 @@ export function createPanelHandler(ctx) {
             oauth.oauth_registration = 'console'
           }
           if (body.auth_scheme || body.authScheme) oauth.auth_scheme = body.auth_scheme || body.authScheme
-          if (oauth.access_token && !oauthFromVm) {
+          if (
+            oauth.access_token &&
+            (!oauthFromVm || (!oauth.email && slotProxy.proxyUrl && process.env.KIN_CRS_MOCK !== '1'))
+          ) {
             oauth = await enrichOauthIdentity(oauth, { proxyUrl: slotProxy.proxyUrl })
           }
           const committed = await commitImportedOauth({
@@ -8490,13 +8822,32 @@ export function createPanelHandler(ctx) {
                 // 并发方已轮换：直接采用其新票，本方轮换结果作废。
                 return { ok: true, adopted: true }
               }
-              upsertCodexAccount(cfg.paths.project, id, {
+              const saved = upsertCodexAccount(cfg.paths.project, id, {
                 access_token: result.access_token,
                 refresh_token: result.refresh_token,
                 id_token: result.id_token || latest.id_token,
                 expires_at: result.expires_at || latest.expires_at,
               })
-              return result
+              try {
+                const nextExpires = saved?.expires_at || result.expires_at || latest.expires_at
+                if (nextExpires || saved?.email || saved?.chatgpt_account_id) {
+                  patchVmRecord(cfg.paths.project, id, (rec) => {
+                    rec.codex = rec.codex && typeof rec.codex === 'object' ? { ...rec.codex } : {}
+                    if (nextExpires) rec.codex.expires_at = nextExpires
+                    if (saved?.email) rec.codex.email = saved.email
+                    if (saved?.chatgpt_account_id) rec.codex.chatgpt_account_id = saved.chatgpt_account_id
+                    if (saved?.chatgpt_plan_type) rec.codex.chatgpt_plan_type = saved.chatgpt_plan_type
+                    if (saved?.chatgpt_subscription_active_until) {
+                      rec.codex.chatgpt_subscription_active_until = saved.chatgpt_subscription_active_until
+                    }
+                  })
+                }
+              } catch {}
+              return {
+                ...result,
+                _savedEmail: saved?.email || null,
+                _savedAccountId: saved?.chatgpt_account_id || null,
+              }
             })
           } catch (err) {
             if (err?.code === 'oauth_refresh_lock_busy') {
@@ -8514,15 +8865,23 @@ export function createPanelHandler(ctx) {
             })
           }
           if (!tok.ok) {
+            try {
+              lifecycleTracker?.onCredentialRefresh?.({ slotId: id, provider: 'openai', ok: false })
+            } catch {}
             // 操作员手动刷新=最强的死活证据源：吊销结论立即落盘摘池（面板显示
             // 「不可调度 · 凭证吊销」），其余失败维持现状只回 502。
             if (tok.error === 'oauth_revoked') {
               try {
                 persistCodexCredentialState(cfg.paths.project, id, { error: 'oauth_revoked' })
-                markCodexGrantDead(cfg.paths.project, id, {
-                  description: tok.description || 'oauth_revoked',
-                  status: tok.status || null,
-                })
+                markCodexGrantDead(
+                  cfg.paths.project,
+                  id,
+                  {
+                    description: tok.description || 'oauth_revoked',
+                    status: tok.status || null,
+                  },
+                  { lifecycleTracker },
+                )
               } catch {}
             }
             const message =
@@ -8539,6 +8898,25 @@ export function createPanelHandler(ctx) {
           try {
             persistCodexCredentialState(cfg.paths.project, id, { error: null })
           } catch {}
+          if (!tok.adopted) {
+            try {
+              lifecycleTracker?.onCredentialRefresh?.({ slotId: id, provider: 'openai', ok: true })
+              if (tok._savedEmail) {
+                slotRegistry?.syncSlotMetadata?.({ rawId: id, provider: 'openai', email: tok._savedEmail })
+                const activeLc = lifecycleTracker?.getSlotLifecycleSummary?.(id)
+                if (activeLc && (!activeLc.email || activeLc.email !== tok._savedEmail)) {
+                  lifecycleTracker?.onCredentialLoaded?.({
+                    slotId: id,
+                    provider: 'openai',
+                    credentialKey: activeLc.credential_key,
+                    authMethod: activeLc.auth_method,
+                    externalAccountId: tok._savedAccountId || vm?.codex?.chatgpt_account_id || null,
+                    email: tok._savedEmail,
+                  })
+                }
+              }
+            } catch {}
+          }
           return json(res, 200, panel.ok({ ok: true, refreshed: true, platform: 'openai' }))
         }
         if (isApiKeyMode(vm?.claude?.mode)) {
@@ -8563,6 +8941,15 @@ export function createPanelHandler(ctx) {
           vm,
           force: true,
         })
+        try {
+          if (data?.ok) {
+            if (data.refreshed !== false) {
+              lifecycleTracker?.onCredentialRefresh?.({ slotId: id, provider: 'anthropic', ok: true })
+            }
+          } else {
+            lifecycleTracker?.onCredentialRefresh?.({ slotId: id, provider: 'anthropic', ok: false })
+          }
+        } catch {}
         if (!data.ok) return json(res, 502, { ok: false, error: data.error, data })
         return json(res, 200, panel.ok(data))
       }
@@ -9065,6 +9452,7 @@ export function createPanelHandler(ctx) {
             error: { type: 'not_found_error', code: 'refusal_guard_not_found', message: '指纹不存在' },
           })
         }
+        pruneOrphanedRefusalEvidence(resolvePanelDb())
         return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-guards') {
@@ -9080,6 +9468,7 @@ export function createPanelHandler(ctx) {
           })
         }
         new RefusalGuardsRepo().clear()
+        pruneOrphanedRefusalEvidence(resolvePanelDb())
         return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-session-blocks') {
@@ -9096,6 +9485,7 @@ export function createPanelHandler(ctx) {
               error: { type: 'not_found_error', code: 'refusal_session_not_found', message: '会话不存在' },
             })
           }
+          pruneOrphanedRefusalEvidence(resolvePanelDb())
           return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
         }
         if (body?.confirm !== true) {
@@ -9110,6 +9500,7 @@ export function createPanelHandler(ctx) {
         }
         repo.clear()
         devicesRepo.clearSessions()
+        pruneOrphanedRefusalEvidence(resolvePanelDb())
         return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-device-blocks') {
@@ -9132,6 +9523,7 @@ export function createPanelHandler(ctx) {
           if (existing?.subject_kind === 'session' && existing.session_id) {
             sessionsRepo.remove(existing.session_id)
           }
+          pruneOrphanedRefusalEvidence(resolvePanelDb())
           return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
         }
         if (body?.confirm !== true) {
@@ -9146,6 +9538,7 @@ export function createPanelHandler(ctx) {
         }
         repo.clear()
         sessionsRepo.clear()
+        pruneOrphanedRefusalEvidence(resolvePanelDb())
         return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'GET' && p === '/api/panel/protocol-entry') {

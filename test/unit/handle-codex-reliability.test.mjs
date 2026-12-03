@@ -910,8 +910,14 @@ for (const [name, change, expectedRetry] of [
   })
 }
 
-test('quota text in an ordinary 400 does not penalize the account', async (t) => {
-  const fx = fixture(t, { hop: async () => ({ ...quotaReceipt, upstreamError: undefined }) })
+test('generic limit text in an ordinary 400 does not penalize the account', async (t) => {
+  const fx = fixture(t, {
+    hop: async () => ({
+      ...quotaReceipt,
+      body: { error: { code: 'upstream_status', message: 'store limit exceeded' } },
+      upstreamError: undefined,
+    }),
+  })
   let telemetry = 0
   fx.args.schedulerRuntime.enqueueCodexVmTelemetry = () => {
     telemetry++
@@ -920,6 +926,28 @@ test('quota text in an ordinary 400 does not penalize the account', async (t) =>
   assert.equal(fx.res.statusCode, 400)
   assert.equal(fx.args.logBag.attempt_count, 1)
   assert.equal(telemetry, 0)
+})
+
+test('message-only 400 usage limit rejection parks the account and fails over (#2523)', async (t) => {
+  const seen = []
+  const fx = fixture(t, {
+    body: { stream: true, input: toolsTurn },
+    hop: async ({ exec, onEvent }) => {
+      seen.push(exec.vmId)
+      if (exec.vmId === 'gpt-a') return { ...quotaReceipt, upstreamError: undefined }
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, terminalState: 'verified' }
+    },
+  })
+  let telemetry = 0
+  fx.args.schedulerRuntime.enqueueCodexVmTelemetry = () => {
+    telemetry++
+  }
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(fx.args.logBag.attempt_count, 2)
+  assert.deepEqual(seen, ['gpt-a', 'gpt-b'])
+  assert.ok(telemetry >= 1)
 })
 
 test('when all permitted accounts reject quota before output the caller receives one 429 with next-channel', async (t) => {
