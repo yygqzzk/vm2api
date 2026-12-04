@@ -2280,16 +2280,8 @@ async function streamGoWorkerRaw({
         clientFirstWriteSourceType =
           firstSeenEventType || (typeof triggerEvent?.type === 'string' && triggerEvent.type ? triggerEvent.type : null)
       }
-      const commitAt = Date.now()
-      const firstByteAt = timing.snapshot().firstByteAt
-      const lifecycleHoldMs = Number.isFinite(firstByteAt) ? Math.max(0, commitAt - firstByteAt) : 0
-      if (typeof onCommit === 'function') {
-        onCommit(mergeRateLimitHeaders(publicHeaders({ ...sseRateHeaders, ...headers })), {
-          firstByteAt,
-          commitAt,
-          lifecycleHoldMs,
-        })
-      }
+      if (typeof onCommit === 'function')
+        onCommit(mergeRateLimitHeaders(publicHeaders({ ...sseRateHeaders, ...headers })))
       if (onEvent) {
         for (const queued of pendingLines) await onEvent(queued)
       }

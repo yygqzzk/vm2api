@@ -9,7 +9,7 @@
 ## 当前处理策略（v1.5.089）
 
 - **HTTP Responses 提交与重试**：延迟释放 `response.created`，到首个 `response.output_*` 或正常终态才交付。输出前收到 `server_is_overloaded` 可在预算内重试同号或改选账号。普通调用方在号池耗尽时收到 HTTP 429，允许外层切换时带 `X-Vm2api-Retry: next-channel`。已受理后断线或发生传输超时的请求返回 `outcome-unknown`，显式续接 ID 只发往原账号。
-- **计时与原生 WS**：HTTP SSE 成功提交时通过 `X-Vm2api-Lifecycle-Hold-Ms` 传递本次尝试从首个协议事件到提交的毫秒数。原生 WS 提前交付有效 response ID 以支持软中断和续接。
+- **计时与原生 WS**：`first_byte_ms` 记录首个上游协议事件，`first_token_ms` 记录首个实际生成输出分片；原生 WS 提前交付有效 response ID 以支持软中断和续接。
 - **WS 首帧结构化错误归一**：`normalizeCodexWsFirstEventError` 在 `classifyCodexFailure` 与 `ingestCodexHop` 之前运行，仅依据结构化错误码和 `upstreamError.stage === 'websocket_first_event'` 识别（不匹配普通 400 文案）：
   - `usage_limit_reached` / `insufficient_quota` → 归一为 `429`（标记 `accountQuotaRejected: true`），记录账号冷却并传递 `retry_after_sec`，随后由 `classifyCodexFailure` + `switchCodexNode` 在当前请求内自动换号。
   - `rate_limit_exceeded` / `too_many_requests`（或 WS `status === 429`）→ 归一为 `429` 并自动冷却换号。

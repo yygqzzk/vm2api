@@ -1656,7 +1656,6 @@ export async function handleCodexProtocol({
         return true
       }
       const runHop = () => {
-        delete res._kinLifecycleHoldMs
         const hopBody = httpReplay && attempts === 1 && receipt?.replayBody ? receipt.replayBody : outboundBody
         return runCodexKernelHop({
           hop,
@@ -1675,17 +1674,6 @@ export async function handleCodexProtocol({
             gatewayRequestId: res?._kinRequestId || null,
             onInterruptReady: req?._onCodexInterruptReady,
             forwardLifecycle: isResponsesWs,
-            onCommit: (_commitHeaders, timingMeta) => {
-              if (
-                stream &&
-                protocol === 'openai.responses' &&
-                !isResponsesWs &&
-                Number.isFinite(timingMeta?.lifecycleHoldMs) &&
-                timingMeta.lifecycleHoldMs > 0
-              ) {
-                res._kinLifecycleHoldMs = Math.round(timingMeta.lifecycleHoldMs)
-              }
-            },
             body: hopBody,
             envelope: {
               body: hopBody,

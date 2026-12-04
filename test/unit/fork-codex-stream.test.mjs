@@ -129,7 +129,7 @@ const options = { timeout: 8000 }
 const envelope = { body: { model: 'gpt-test', stream: true, input: 'ping' }, stream: true }
 
 for (const kind of ['Codex default', 'shared Claude']) {
-  unixTest(`${kind} buffers lifecycle until output and reports lifecycleHoldMs on commit`, options, async (t) => {
+  unixTest(`${kind} buffers lifecycle until output`, options, async (t) => {
     const output = gate()
     const sent = gate()
     t.after(output.release)
@@ -141,7 +141,7 @@ for (const kind of ['Codex default', 'shared Claude']) {
       res.end(frame(delta) + frame(completed))
     })
     const lines = []
-    let commitTiming = null
+    let committed = false
     const client = kind === 'Codex default' ? streamCodexKernel : streamGoWorker
     const request =
       kind === 'Codex default'
@@ -150,21 +150,20 @@ for (const kind of ['Codex default', 'shared Claude']) {
     const pending = client({
       exec: fx.exec,
       envelope: request,
-      onCommit: (_headers, meta) => {
-        commitTiming = meta
+      onCommit: () => {
+        committed = true
       },
       onEvent: (line) => lines.push(line),
     })
     await sent.promise
     await delay(40)
     assert.deepEqual(lines, [])
-    assert.equal(commitTiming, null)
+    assert.equal(committed, false)
     output.release()
     const result = await pending
     assert.equal(result.committed, true)
     assert.match(lines.join('\n'), /response.created/)
     assert.ok(result.ttftMs >= result.firstByteMs)
-    assert.ok(Number.isFinite(commitTiming?.lifecycleHoldMs) && commitTiming.lifecycleHoldMs >= 30)
   })
 }
 
@@ -364,7 +363,7 @@ for (const [protocol, stream] of [
   })
 }
 
-unixTest('HTTP Responses buffers until output and emits x-vm2api-lifecycle-hold-ms', options, async (t) => {
+unixTest('HTTP Responses buffers until output and does not emit x-vm2api-lifecycle-hold-ms', options, async (t) => {
   const fx = await fixture(t, async (_req, res) => {
     res.setHeader('content-type', 'text/event-stream')
     res.write(frame(rateLimits) + frame(created))
@@ -402,12 +401,11 @@ unixTest('HTTP Responses buffers until output and emits x-vm2api-lifecycle-hold-
     await new Promise((resolve) => gateway.close(resolve))
   })
   let wire = ''
-  let holdHeader = null
   await new Promise((resolve, reject) => {
     http
       .get(`http://127.0.0.1:${gateway.address().port}/v1/responses`, (res) => {
         assert.equal(res.statusCode, 200)
-        holdHeader = Number(res.headers['x-vm2api-lifecycle-hold-ms'])
+        assert.equal(res.headers['x-vm2api-lifecycle-hold-ms'], undefined)
         res.on('data', (chunk) => {
           wire += chunk
         })
@@ -416,7 +414,6 @@ unixTest('HTTP Responses buffers until output and emits x-vm2api-lifecycle-hold-
       })
       .on('error', reject)
   })
-  assert.ok(Number.isFinite(holdHeader) && holdHeader >= 80, `unexpected hold header: ${holdHeader}`)
   assert.match(wire, /event: response\.created\ndata:/)
   assert.match(wire, /event: response\.output_text\.delta\ndata:/)
   assert.match(wire, /event: response\.completed\ndata:/)
@@ -485,12 +482,11 @@ unixTest(
       await new Promise((resolve) => gateway.close(resolve))
     })
     let wire = ''
-    let holdHeader = null
     await new Promise((resolve, reject) => {
       http
         .get(`http://127.0.0.1:${gateway.address().port}/v1/responses`, (res) => {
           assert.equal(res.statusCode, 200)
-          holdHeader = Number(res.headers['x-vm2api-lifecycle-hold-ms'])
+          assert.equal(res.headers['x-vm2api-lifecycle-hold-ms'], undefined)
           res.on('data', (chunk) => {
             wire += chunk
           })
@@ -503,7 +499,6 @@ unixTest(
     assert.equal(slot2.calls, 1)
     assert.doesNotMatch(wire, /server_is_overloaded/)
     assert.match(wire, /"delta":"pong"/)
-    assert.ok(Number.isFinite(holdHeader) && holdHeader >= 30 && holdHeader < 500)
   },
 )
 

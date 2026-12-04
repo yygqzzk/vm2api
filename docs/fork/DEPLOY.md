@@ -8,7 +8,7 @@ Codex HTTP 流式 Responses 收到输出事件或完成、未完成终态时释�
 
 原生 WebSocket 收到有效的 `response.created` 或 `response.in_progress` 时立即转发 response ID，供 `response.interrupt` 和后续轮次使用。
 
-`first_byte_ms` 计到首个上游协议事件，`first_token_ms` 计到实际生成内容。HTTP Responses 用 `X-Vm2api-Lifecycle-Hold-Ms` 将本次成功交付尝试的缓冲时长传给 new-api 校准首包日志。
+`first_byte_ms` 计到首个上游协议事件，`first_token_ms` 计到实际生成内容。
 
 提交条件见 `src/lib/transport/codex-kernel-client.mjs`，回归入口是 `test/unit/fork-codex-stream.test.mjs`。
 
