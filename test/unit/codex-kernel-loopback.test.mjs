@@ -339,10 +339,10 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
                 },
               ]
           ws.send(JSON.stringify({ type: 'response.created', response: { id: respId, output: [] } }))
-          if (textInput.includes('stream across drain')) await finishStream.promise
           for (const [oi, item] of output.entries()) {
             ws.send(JSON.stringify({ type: 'response.output_item.done', output_index: oi, item }))
           }
+          if (textInput.includes('stream across drain')) await finishStream.promise
           ws.send(
             JSON.stringify({
               type: 'response.completed',
@@ -971,12 +971,12 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     )
   })
 
-  // Hold one real inference open while an independent DSH branch arrives on the same key and slot.
+  // Independent DSH branches use separate session IDs on the same API key and slot.
   async function chatTurn(branch) {
     const response = await fetch(`http://127.0.0.1:${gwPort}/v1/chat/completions`, {
       method: 'POST',
       signal: AbortSignal.timeout(6000),
-      headers: { 'content-type': 'application/json', 'user-agent': 'deepseek-harness/test' },
+      headers: { 'content-type': 'application/json', 'user-agent': 'deepseek-harness/test', 'session-id': branch === 'branch B' ? 'branch-b' : 'branch-a' },
       body: JSON.stringify({
         model: 'gpt-5.4',
         stream: false,
@@ -999,7 +999,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     releaseChat.resolve()
     await pending
   }
-  // Once a real client sees response.created, maintenance must wait for the same stream to finish.
+  // Once the client sees generated output, maintenance must wait for the same stream to finish.
   const streaming = await fetch(`http://127.0.0.1:${gwPort}/v1/responses`, {
     method: 'POST',
     signal: AbortSignal.timeout(6000),
@@ -1010,7 +1010,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   const decoder = new TextDecoder()
   let events = ''
   try {
-    while (!events.includes('response.created')) {
+    while (!events.includes('response.output_item.done')) {
       const { done, value } = await reader.read()
       assert.equal(done, false)
       events += decoder.decode(value, { stream: true })

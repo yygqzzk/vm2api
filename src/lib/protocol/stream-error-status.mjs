@@ -18,7 +18,7 @@ export function semanticStatusForStreamError(errorBody) {
   if (explicit >= 400 && explicit < 600) return explicit
   if (type === 'rate_limit_error') return 429
   if (type === 'overloaded_error') return 529
-  if (code === 'server_is_overloaded') return 503
+  if (code === 'server_is_overloaded' || type === 'service_unavailable_error') return 503
   if (type === 'authentication_error' || AUTH_ERROR_TEXT.test(message)) return 401
   if (type === 'permission_error' || PERMISSION_ERROR_TEXT.test(message)) return 403
   if (type === 'invalid_request_error') return 400

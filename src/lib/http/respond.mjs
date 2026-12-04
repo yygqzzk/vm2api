@@ -388,6 +388,9 @@ export function createRespond(cfg, options = {}) {
     })
     if (res._kinRequestId) headers['x-request-id'] = res._kinRequestId
     if (res._kinSpecStripped) headers['x-kin-spec-stripped'] = res._kinSpecStripped
+    if (Number.isFinite(res._kinLifecycleHoldMs) && res._kinLifecycleHoldMs > 0) {
+      headers['x-vm2api-lifecycle-hold-ms'] = String(Math.round(res._kinLifecycleHoldMs))
+    }
     res.writeHead(200, headers)
     applySseSocketTuning(res, { tcpNodelay: resolveNodelay() })
   }

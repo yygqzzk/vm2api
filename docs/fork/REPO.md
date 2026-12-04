@@ -6,7 +6,7 @@
 
 - 本仓库是 fork。作者上游是 `dofastted/vm2api`，以远程 URL 为准。
 - `VERSION` 是上游兼容基线。fork 的发布身份是镜像标签和 OCI revision。
-- 现有 fork 行为是 Codex 原生流式 Responses 提前下发上游真实 lifecycle。策略在 `src/lib/transport/codex-stream-policy.mjs`。上游接入点是 `src/lib/protocol/handle-codex.mjs`、`src/lib/transport/codex-kernel-client.mjs`、`src/lib/transport/go-worker-client.mjs`。
+- Codex 的 HTTP Responses 缓冲 lifecycle 到首个输出或正常终态，原生 WebSocket 提前交付真实 response ID 以支持中断和续接。受理判定在 `src/lib/transport/codex-stream-policy.mjs`。上游接入点是 `src/lib/protocol/handle-codex.mjs`、`src/lib/transport/codex-kernel-client.mjs`、`src/lib/transport/go-worker-client.mjs`。
 - 远程 tag `v1.3.226` 留在作者提交上。fork 发布用镜像标签和 revision。
 
 ## 改动

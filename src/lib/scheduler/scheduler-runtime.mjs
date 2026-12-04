@@ -95,11 +95,12 @@ import { activeCragManifestForSlot, resolveKernelDataplane } from '../vm/slot-en
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { getVm, listVms } from '../vm/vm-registry.mjs'
 import { readWorkerEgressMode, readWorkerProxyEndpoint } from '../vm/vm-runtime.mjs'
-import { kernelFaults } from '../transport/rust-kernel-client.mjs'
+import { kernelFaults, rustKernelBusy } from '../transport/rust-kernel-client.mjs'
 import {
   MODEL_GATE_REASONS,
   MODEL_WAIT_REASONS,
   accountIdOf,
+  extractKernelMaxConcurrency,
   quotaGuardConfigOf,
   quotaGuardLevel,
 } from '../pool/pool-scheduler.mjs'
@@ -1412,31 +1413,55 @@ export class SchedulerRuntime {
     return this.#liveSnapshotCache.data || null
   }
 
-  async fetchLiveSnapshot({ force = false, maxAgeMs = 500, timeoutMs } = {}) {
+  isCompletelyUnavailable() {
+    if (!this.#started) return true
+    if (!this.#client || this.#client.stopped) return true
+    if (typeof this.#client.isCompletelyUnavailable === 'function') {
+      return Boolean(this.#client.isCompletelyUnavailable())
+    }
+    return false
+  }
+
+  async fetchLiveSnapshot({ force = false, maxAgeMs = 500, timeoutMs, allowStale = true } = {}) {
     if (!this.#started || this.#client.stopped) return null
     const now = Date.now()
     if (!force && this.#liveSnapshotCache && now - this.#liveSnapshotCache.fetchedAt < maxAgeMs) {
       return this.#liveSnapshotCache.data
     }
+    const resolveResult = (outcome) => {
+      if (outcome.fresh) return outcome.data
+      return allowStale === false ? null : this.#liveSnapshotCache?.data || null
+    }
     if (!force && this.#liveSnapshotInflight) {
-      return this.#liveSnapshotInflight
+      return resolveResult(await this.#liveSnapshotInflight)
     }
     const p = (async () => {
       try {
         const data = await this.#client.liveSnapshot({ timeoutMs })
-        if (data && typeof data === 'object') {
+        if (data && typeof data === 'object' && data.ok !== false && Array.isArray(data.nodes)) {
           this.#liveSnapshotCache = { data, fetchedAt: Date.now() }
-          return data
+          return { fresh: true, data }
         }
-        return null
+        return { fresh: false, data: null }
       } catch {
-        return this.#liveSnapshotCache?.data || null
+        return { fresh: false, data: null }
       } finally {
         if (this.#liveSnapshotInflight === p) this.#liveSnapshotInflight = null
       }
     })()
     this.#liveSnapshotInflight = p
-    return p
+    return resolveResult(await p)
+  }
+
+  async fetchAuthoritativeLiveSnapshot({ timeoutMs } = {}) {
+    if (!this.#started || this.#client.stopped) {
+      return { ok: false, snapshot: null, reason: 'scheduler_stopped' }
+    }
+    const snap = await this.fetchLiveSnapshot({ force: true, allowStale: false, timeoutMs })
+    if (snap && snap.ok !== false && Array.isArray(snap.nodes)) {
+      return { ok: true, snapshot: snap, reason: null }
+    }
+    return { ok: false, snapshot: null, reason: 'live_snapshot_unavailable' }
   }
 
   liveNodeState(nodeKey, now = Date.now()) {
@@ -2566,6 +2591,9 @@ export class SchedulerRuntime {
         member_order: Number.isFinite(Number(m.member_order)) ? Number(m.member_order) : idx,
       }))
       const providerScope = normalizeProviderScope(p.provider_scope)
+      const rawIdleFirstWindow = p.unbound_idle_first_window_seconds ?? poolRouting.unbound_idle_first_window_seconds
+      const hasIdleFirstWindow =
+        rawIdleFirstWindow != null && rawIdleFirstWindow !== '' && Number.isFinite(Number(rawIdleFirstWindow))
       const poolCfg = {
         id: String(p.id),
         slug: String(p.slug || p.id),
@@ -2589,6 +2617,9 @@ export class SchedulerRuntime {
         session_ttl_seconds: clampInt(p.session_ttl_seconds, 60, 604_800, 86_400),
         session_busy_wait_ms: clampInt(p.session_busy_wait_ms, 0, 30_000, 0),
         session_overflow_policy: p.session_overflow_policy || 'spill_immediately',
+        ...(hasIdleFirstWindow
+          ? { unbound_idle_first_window_seconds: clampInt(rawIdleFirstWindow, 0, 86_400, 3_600) }
+          : {}),
         system_prompt_mode: p.system_prompt_mode || defaultSystemPromptModeForProvider(providerScope),
         system_prompt_preset: p.system_prompt_preset || 'official_full',
         system_prompt_text: String(p.system_prompt_text || ''),
@@ -2638,6 +2669,11 @@ export class SchedulerRuntime {
     const virtualStrategy = poolRouting.strategy === 'fill' ? 'fill' : 'least_inflight_swrr'
     const virtualQueueWaitMs = clampInt(poolRouting.fallback_wait_timeout_ms, 0, 60_000, 15_000)
     const virtualQueueMax = clampInt(poolRouting.queue_max, 1, 999, 50)
+    const rawVirtualIdleFirstWindow = poolRouting.unbound_idle_first_window_seconds
+    const hasVirtualIdleFirstWindow =
+      rawVirtualIdleFirstWindow != null &&
+      rawVirtualIdleFirstWindow !== '' &&
+      Number.isFinite(Number(rawVirtualIdleFirstWindow))
     const makeVirtualPool = (id, name, providerScope, promptMode, members) => ({
       id,
       slug: id,
@@ -2662,6 +2698,9 @@ export class SchedulerRuntime {
       // Locked v4 D2 defaults: spill immediately with zero wait
       session_busy_wait_ms: 0,
       session_overflow_policy: 'spill_immediately',
+      ...(hasVirtualIdleFirstWindow
+        ? { unbound_idle_first_window_seconds: clampInt(rawVirtualIdleFirstWindow, 0, 86_400, 3_600) }
+        : {}),
       system_prompt_mode: promptMode,
       system_prompt_preset: 'official_full',
       system_prompt_text: '',
@@ -2850,6 +2889,20 @@ export class SchedulerRuntime {
       if (u5 != null) update.quota_util_5h_pct = u5
       if (u7 != null) update.quota_util_7d_pct = u7
       Object.assign(update, tempUnschedulableTelemetryFields(vm, now))
+      if (!codex) {
+        const cachedHealth =
+          gateCtx.poolScheduler?.healthCache?.get?.(vm.id)?.value ??
+          (gateCtx.projectRoot
+            ? peekRustHealth(
+                { vmId: vm.id, vm, homeDir: path.join(gateCtx.projectRoot, 'vms', vm.id, 'cli-home') },
+                30_000,
+              )?.health
+            : null)
+        if (cachedHealth && typeof cachedHealth === 'object') {
+          update.kernel_busy = Boolean(rustKernelBusy(cachedHealth))
+          update.runtime_max_concurrency = extractKernelMaxConcurrency(cachedHealth)
+        }
+      }
       const runtimeCaps = buildVmRuntimeCapabilities(vm, { projectRoot: this.#cfg?.paths?.project || '', routing })
       if (runtimeCaps) {
         update.runtime_capabilities = runtimeCaps
@@ -3201,6 +3254,7 @@ export class SchedulerRuntime {
     this.#started = true
     if (startLoops) {
       this.#startTelemetryLoop()
+      void this.fetchLiveSnapshot({ force: true }).catch(() => {})
     }
     return res
   }
@@ -3279,6 +3333,9 @@ export class SchedulerRuntime {
           config_snapshot: snapshot,
         })
         this.invalidateLiveSnapshot()
+        if (this.#started && !this.#client.stopped) {
+          void this.fetchLiveSnapshot({ force: true }).catch(() => {})
+        }
       } while (this.#syncPending && !this.#client.stopped)
       return lastRes
     }
@@ -3876,21 +3933,57 @@ export class SchedulerRuntime {
     })
   }
 
-  #dailySessionBlockedStatusesFromExplain(explain, req, extraStatuses = [], now = Date.now()) {
+  #dailySessionBlockedStatusesFromExplain(
+    explain,
+    req,
+    extraStatuses = [],
+    now = Date.now(),
+    dsgExcludedNodeKeys = null,
+  ) {
     const dailyGate = this.#resolveDailySessionGate()
     if (!dailyGate) return []
     if (req?.is_admin_diagnostic) {
       return []
     }
+    if (req?.[JS_GATE]?.waited === true) {
+      return []
+    }
+    const order = Array.isArray(explain?.order) ? explain.order : null
+    if (
+      order?.some((entry) =>
+        String(entry?.node || entry?.node_key || '')
+          .trim()
+          .startsWith('claude_vm:'),
+      )
+    ) {
+      return []
+    }
     const statuses = [...(extraStatuses || [])]
     const excluded = Array.isArray(explain?.excluded) ? explain.excluded : null
     if (excluded) {
-      const hasOtherTempBlock = excluded.some((e) =>
-        ['node_cooldown', 'model_cooldown', 'capacity_full', 'rpm_exceeded', 'quota_exhausted'].includes(
-          String(e?.reason || ''),
-        ),
-      )
-      if (hasOtherTempBlock && statuses.length === 0) return []
+      const hasOtherTempBlock = excluded.some((e) => {
+        const nodeKey = String(e?.node || e?.node_key || '').trim()
+        if (nodeKey && !nodeKey.startsWith('claude_vm:')) return false
+        const reason = String(e?.reason || '')
+        if (
+          [
+            'node_cooldown',
+            'model_cooldown',
+            'capacity_full',
+            'rpm_exceeded',
+            'quota_exhausted',
+            'memory_pressure',
+            'proxy_not_ready',
+          ].includes(reason)
+        ) {
+          return true
+        }
+        if (reason === 'explicit_exclude') {
+          return !(dsgExcludedNodeKeys instanceof Set && dsgExcludedNodeKeys.has(nodeKey))
+        }
+        return false
+      })
+      if (hasOtherTempBlock) return []
       for (const entry of excluded) {
         if (entry?.reason !== 'new_session_blocked') continue
         const nodeKey = String(entry?.node || entry?.node_key || '').trim()
@@ -3900,15 +3993,20 @@ export class SchedulerRuntime {
         const st = dailyGate.statusForVm(vm, now)
         if (st?.blocked) statuses.push(st)
       }
-      if (hasOtherTempBlock && statuses.length === extraStatuses.length) return []
     }
     return statuses
   }
 
-  #dailySessionExhaustedError(err, req, extraStatuses = [], now = Date.now()) {
+  #dailySessionExhaustedError(err, req, extraStatuses = [], now = Date.now(), dsgExcludedNodeKeys = null) {
     if (!(err instanceof SchedulerApiError)) return null
     if (err.code !== 'pool_exhausted' && err.status !== 503) return null
-    const statuses = this.#dailySessionBlockedStatusesFromExplain(err.explain, req, extraStatuses, now)
+    const statuses = this.#dailySessionBlockedStatusesFromExplain(
+      err.explain,
+      req,
+      extraStatuses,
+      now,
+      dsgExcludedNodeKeys,
+    )
     if (!statuses.length) return null
     if (this.#isDailySessionUnavailableOnly(statuses)) {
       return this.#dailySessionUnavailableError(statuses, err.explain ?? null)
@@ -3916,7 +4014,7 @@ export class SchedulerRuntime {
     return this.#dailySessionLimitError(statuses, err.explain ?? null, now)
   }
 
-  #rethrowGated(err, req, dailyRejectedStatuses = []) {
+  #rethrowGated(err, req, dailyRejectedStatuses = [], dsgExcludedNodeKeys = null) {
     if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
       if (fableRequiresMaxFromExhausted(err.explain, req?.[JS_GATE])) {
         throw fableRequiresMaxError(err.explain)
@@ -3925,7 +4023,7 @@ export class SchedulerRuntime {
         throw quotaGuardTooLargeError(err.explain)
       }
     }
-    const dailyErr = this.#dailySessionExhaustedError(err, req, dailyRejectedStatuses)
+    const dailyErr = this.#dailySessionExhaustedError(err, req, dailyRejectedStatuses, Date.now(), dsgExcludedNodeKeys)
     if (dailyErr) throw dailyErr
     throw err
   }
@@ -3968,6 +4066,7 @@ export class SchedulerRuntime {
     let activeReq = req
     const baseRequestId = String(req?.request_id || crypto.randomUUID())
     const raceRejectedStatuses = []
+    const dsgExcludedNodeKeys = new Set()
     const maxRetries = 16
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       if (!shouldGateSchedulerLease(activeReq, res)) {
@@ -4021,6 +4120,7 @@ export class SchedulerRuntime {
         })
       }
       raceRejectedStatuses.push(reserve.status)
+      dsgExcludedNodeKeys.add(nodeKey)
       this.#notifyDailySessionBlock(vm, nodeKey, true, now)
       if (attempt >= maxRetries) {
         throw this.#dailySessionLimitError(raceRejectedStatuses, res?.explain ?? null, now)
@@ -4036,7 +4136,7 @@ export class SchedulerRuntime {
       try {
         res = await this.#client.acquire(activeReq, callOpts)
       } catch (err) {
-        this.#rethrowGated(err, activeReq, raceRejectedStatuses)
+        this.#rethrowGated(err, activeReq, raceRejectedStatuses, dsgExcludedNodeKeys)
       }
       if (!(activeReq.is_admin_diagnostic && activeReq.pin_node_key)) {
         const checked = await this.#ensureGeminiLeaseHasQuota(res, activeReq, requestedEffort, callOpts)
@@ -4048,14 +4148,25 @@ export class SchedulerRuntime {
   }
 
   #poolTimeoutsFor(poolId, opts = {}) {
-    const pool = this.#poolsById.get(String(poolId || ''))
+    const startId = String(poolId || '')
+    const pool = this.#poolsById.get(startId)
+    const chainPools = collectFallbackChainPoolIds(startId, this.#poolsById)
+      .map((id) => this.#poolsById.get(id))
+      .filter(Boolean)
+    const combinedPoolQueueWait =
+      chainPools.length > 0
+        ? chainPools.reduce(
+            (sum, p) => sum + (Number(p?.queue_wait_ms) || 0) + (Number(p?.session_busy_wait_ms) || 0),
+            0,
+          )
+        : undefined
     return {
       signal: opts.signal,
       timeoutMs: opts.timeoutMs,
       sessionQueueTimeoutMs:
         opts.sessionQueueTimeoutMs ?? opts.session_queue_timeout_ms ?? pool?.session_queue_timeout_ms,
       sessionBusyWaitMs: opts.sessionBusyWaitMs ?? opts.session_busy_wait_ms ?? pool?.session_busy_wait_ms,
-      queueWaitMs: opts.queueWaitMs ?? opts.queue_wait_ms ?? pool?.queue_wait_ms,
+      queueWaitMs: opts.queueWaitMs ?? opts.queue_wait_ms ?? combinedPoolQueueWait,
     }
   }
 
@@ -4379,6 +4490,28 @@ export class SchedulerRuntime {
         })
       }
     }
+    const overlayLive = () => {
+      const live = this.peekLiveSnapshot({ now: nowMs })
+      if (!live || !Array.isArray(live.nodes)) return
+      for (const n of live.nodes) {
+        if (!n || !allowed.has(n.node_type)) continue
+        const id = String(n.node_id || '').trim()
+        if (!id || n.permanent_unschedulable) continue
+        const until = Number(n.node_cooldown_until_ms) || 0
+        if (until <= nowMs) {
+          out.delete(id)
+          continue
+        }
+        if (until >= PERMANENT_PENALTY_THRESHOLD_MS) continue
+        if (out.get(id)?.until >= until) continue
+        out.set(id, {
+          until,
+          reason: n.node_cooldown_reason || 'cooldown',
+          ladder_step: Number(n.consecutive_failures) || 0,
+          node_type: n.node_type,
+        })
+      }
+    }
     const db = this.#resolveDb()
     const pgPool = this.#resolvePgPool(db)
     if (pgPool && typeof pgPool.query === 'function') {
@@ -4389,9 +4522,13 @@ export class SchedulerRuntime {
       if (!cache || Date.now() - cache.loadedAt >= ttlMs) {
         void this.refreshActiveNodePenaltiesAsync(nowMs).catch(() => {})
       }
+      overlayLive()
       return out
     }
-    if (!db) return out
+    if (!db) {
+      overlayLive()
+      return out
+    }
     try {
       if (this.#penaltyRepoDb !== db) {
         this.#penaltyRepo = new SchedulerPoolsRepo(db)
@@ -4401,6 +4538,7 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#onError?.(err, { phase: 'active_node_penalties' })
     }
+    overlayLive()
     return out
   }
 

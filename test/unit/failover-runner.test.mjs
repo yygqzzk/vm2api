@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FailoverRunner as RawFailoverRunner, opaque429Tracker } from '../../src/lib/pool/failover-runner.mjs'
+import { createDailySessionGate, shouldGateSchedulerLease } from '../../src/lib/pool/daily-session-gate.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 import { gatewayRetryDecision } from '../../src/lib/fork/gateway-retry.mjs'
 import fs from 'node:fs'
@@ -2305,7 +2307,7 @@ test('a hop that failed with a kernel-named cause ends with that cause, not inco
   assert.deepEqual(scheduler.cooldowns, [], 'no account is penalised for it')
 })
 
-test('the fifth candidate is reached after four VMs fail', async () => {
+test('the default account cap stops before the fourth VM even when later VMs are healthy', async () => {
   const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4), candidate(5)])
   const seen = []
   const result = await new FailoverRunner({
@@ -2326,9 +2328,98 @@ test('the fifth candidate is reached after four VMs fail', async () => {
       }
     },
   })
+  assert.equal(result.status, 529)
+  assert.equal(result.vmId, 'vm-03')
+  assert.equal(result.account_cap, 3)
+  assert.deepEqual(seen, ['vm-01', 'vm-02', 'vm-03'])
+})
+
+test('Web account caps reload live and legacy unlimited values cannot bypass the three-account ceiling', async () => {
+  for (const cap of [1, 2, 3, 0, 50, 'invalid']) {
+    const scheduler = new Scheduler(Array.from({ length: 6 }, (_, i) => candidate(i + 1)))
+    const runner = new FailoverRunner({ scheduler, config: { max_accounts_per_request: 1 } })
+    runner.reloadConfig({ max_accounts_per_request: cap, same_account_retry_delay_ms: 0 })
+    const seen = []
+    const result = await runner.run({
+      model: 'claude-sonnet-test',
+      callAttempt: ({ candidate: selected }) => {
+        seen.push(selected.accountId)
+        return { ok: false, status: 529, body: { error: { message: 'Overloaded' } } }
+      },
+    })
+    const expected = cap === 1 || cap === 2 ? cap : 3
+    assert.equal(seen.length, expected, String(cap))
+    assert.equal(result.account_cap, expected)
+    assert.equal(scheduler.selectCalls, expected, 'do not acquire a fourth account just to reject it')
+  }
+})
+
+test('a lower switch budget stops even when an untried account is healthy', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3)])
+  const seen = []
+  const result = await new FailoverRunner({ scheduler, config: { max_account_switches: 1 } }).run({
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) => {
+      seen.push(selected.vmId)
+      if (selected.vmId === 'vm-03') return success()
+      return { ok: false, status: 529, body: { error: { message: 'Overloaded' } } }
+    },
+  })
+  assert.equal(result.status, 529)
+  assert.deepEqual(seen, ['vm-01', 'vm-02'])
+})
+
+test('reaching the account cap still permits a bounded retry on the current account', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const seen = []
+  const result = await new FailoverRunner({
+    scheduler,
+    config: { max_accounts_per_request: 1, same_account_retry_delay_ms: 0 },
+  }).run({
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) => {
+      seen.push(selected.accountId)
+      if (seen.length > 1) return success()
+      return { ok: false, status: 200, terminalState: 'incomplete', body: { type: 'message', content: [] } }
+    },
+  })
   assert.equal(result.ok, true)
-  assert.equal(result.vmId, 'vm-05')
-  assert.deepEqual(seen, ['vm-01', 'vm-02', 'vm-03', 'vm-04', 'vm-05'])
+  assert.deepEqual(seen, ['account-1', 'account-1'])
+  assert.equal(scheduler.selectCalls, 1)
+})
+
+test('upstream refusal_guard 400 never repairs, switches or penalizes an account', async () => {
+  for (const error of [
+    { code: 'refusal_guard' },
+    { type: 'refusal_guard' },
+    { code: 'invalid_request_error', type: 'refusal_guard' },
+    { code: 'invalid_request_error', upstream_code: 'refusal_guard' },
+  ]) {
+    const scheduler = new Scheduler([candidate(1), candidate(2)])
+    const runner = new FailoverRunner({ scheduler, config: { signature_repair: true } })
+    let calls = 0
+    const rejected = {
+      ok: false,
+      status: 400,
+      terminalState: 'rejected',
+      body: { error: { ...error, message: 'refused: thinking signature invalid; organization has been disabled' } },
+    }
+    const result = await runner.run({
+      model: 'claude-sonnet-test',
+      canonicalBody: { messages: [{ role: 'user', content: 'test' }] },
+      callAttempt: () => {
+        calls++
+        return rejected
+      },
+    })
+    assert.equal(calls, 1)
+    assert.equal(scheduler.selectCalls, 1)
+    assert.equal(result.status, 400)
+    assert.equal(result.policy.action, 'stop')
+    assert.equal(result.policy.reason, 'content_policy_refusal')
+    assert.deepEqual(scheduler.cooldowns, [])
+    assert.deepEqual(scheduler.releasedAccounts, [])
+  }
 })
 
 test('failover config has no session_queue_timeout_ms default; the scheduler pool column owns it', () => {
@@ -3869,7 +3960,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
     },
   })
 
-  assert.deepEqual(visited, ['vm-a', 'vm-b'])
+  assert.deepEqual(visited, ['vm-b', 'vm-a'])
   assert.equal(toxicRes.status, 422)
   assert.equal(toxicRes.terminalState, 'poison_abort')
   await rt.drainPersistenceNow()
@@ -4085,4 +4176,485 @@ test('FailoverRunner records lifecycleTracker.recordAttemptError on pre-failover
   assert.equal(res.ok, true)
   assert.equal(res.vmId, 'vm-b')
   assert.deepEqual(attemptErrors, [{ slotId: 'vm-a', provider: 'anthropic', statusCode: 429 }])
+})
+
+test('FailoverRunner switchNode daily_session_limit allows same-unit retry on uncapped slot and preserves lastResult when exhausted', async () => {
+  const slotA = {
+    vmId: 'vm-a',
+    accountId: 'acc-a',
+    nodeKey: 'claude_vm:vm-a',
+    vm: { id: 'vm-a', status: 'running', claude: { mode: 'setup-token', account_uuid: 'acc-a' } },
+    exec: { vmId: 'vm-a', vm: { id: 'vm-a', claude: { mode: 'setup-token', account_uuid: 'acc-a' } } },
+  }
+  const makeDsgLimitErr = () =>
+    new SchedulerApiError({
+      status: 429,
+      code: 'daily_session_limit',
+      message: 'All Anthropic accounts in this pool have reached their daily session limit',
+      retryAfterSec: 7200,
+    })
+
+  // Case 1: canSameUnit is true -> falls back to same-unit retry on uncapped vm-a instead of aborting with 429
+  let acquires1 = 0
+  const rtRetry = {
+    acquireNode: async () => {
+      acquires1 += 1
+      return {
+        lease_id: `lease-${acquires1}`,
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
+      }
+    },
+    switchNode: async () => {
+      throw makeDsgLimitErr()
+    },
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const runnerRetry = new RawFailoverRunner({
+    scheduler: { resolveCandidateForNode: () => slotA, markSuccess() {}, markCooldown() {} },
+    schedulerRuntime: rtRetry,
+    config: { max_account_switches: 2, max_same_account_retries: 1, same_account_retry_delay_ms: 1 },
+  })
+  let hops1 = 0
+  const okRes = await runnerRetry.run({
+    requestId: 'req-dsg-same-unit',
+    canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+    model: 'claude-sonnet-4-6',
+    callAttempt: async () => {
+      hops1 += 1
+      if (hops1 === 1) {
+        return badGateway()
+      }
+      return {
+        ok: true,
+        status: 200,
+        committed: true,
+        terminalState: 'verified',
+        body: { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+      }
+    },
+  })
+  assert.equal(okRes.ok, true)
+  assert.equal(hops1, 2)
+
+  // Case 2: same-unit retries disabled -> preserves upstream lastResult (502) instead of clobbering with 429 daily_session_limit
+  const rtNoSame = {
+    acquireNode: async () => ({
+      lease_id: 'lease-only-1',
+      selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
+    }),
+    switchNode: async () => {
+      throw makeDsgLimitErr()
+    },
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const runnerNoSame = new RawFailoverRunner({
+    scheduler: { resolveCandidateForNode: () => slotA, markSuccess() {}, markCooldown() {} },
+    schedulerRuntime: rtNoSame,
+    config: { max_account_switches: 2, max_same_account_retries: 0 },
+  })
+  const errRes = await runnerNoSame.run({
+    requestId: 'req-dsg-prefer-last',
+    canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+    model: 'claude-sonnet-4-6',
+    callAttempt: async () => ({
+      ok: false,
+      status: 502,
+      committed: false,
+      terminalState: 'rejected',
+      body: { type: 'error', error: { type: 'api_error', code: 'bad_gateway', message: 'Upstream 502' } },
+    }),
+  })
+  assert.equal(errRes.ok, false)
+  assert.equal(errRes.status, 502)
+  assert.equal(errRes.body?.error?.code, 'bad_gateway')
+})
+
+test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_limit when uncapped VMs exist and exempt summary_fork continuations', async (t) => {
+  const claudeRes = (why) => ({
+    selected_node: { node_type: 'claude_vm', node_id: 'vm-a' },
+    explain: { affinity: { why } },
+  })
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 'fork-1', session_id_source: 'summary_fork', is_ephemeral_probe: true, parent_session_id: 'p-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    false,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 'fork-1', is_ephemeral_probe: true, parent_session_id: 'p-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    true,
+  )
+
+  const vms = [
+    { id: 'vm-a', status: 'running', claude: { mode: 'setup-token', account_uuid: 'acc-a', subscription_type: 'pro' } },
+    { id: 'vm-b', status: 'running', claude: { mode: 'setup-token', account_uuid: 'acc-b', subscription_type: 'pro' } },
+    { id: 'vm-c', status: 'running', claude: { mode: 'setup-token', account_uuid: 'acc-c', subscription_type: 'pro' } },
+  ]
+  const dailyGate = createDailySessionGate({
+    config: { enabled: true, reset_timezone: 'UTC', tier_limits: { default: 1, pro: 1 } },
+  })
+  t.after(() => dailyGate.close?.())
+
+  const resB = dailyGate.tryReserveNewSession({ vm: vms[1], sessionId: 'sess-b1', leaseToken: 'lease-b1' })
+  assert.equal(resB.ok, true)
+  dailyGate.commitReservation({ vm: vms[1], sessionId: 'sess-b1', leaseToken: 'lease-b1' })
+
+  let nextAcquireImpl = null
+  let nextSwitchImpl = null
+  const rt = createSchedulerRuntime({
+    client: {
+      controllerEpoch: 'ep-1',
+      configVersion: 1,
+      acquire: async (req) => nextAcquireImpl(req),
+      switchLease: async (payload) => nextSwitchImpl(payload),
+      releaseLease: async () => ({ ok: true }),
+      pushTelemetry: async () => ({ ok: true }),
+    },
+    getVms: () => vms,
+    dailySessionGate: dailyGate,
+    telemetryIntervalMs: 0,
+  })
+  t.after(() => rt.stop?.())
+
+  // 1. Uncapped vm-a in explain.order (busy) + vm-b new_session_blocked -> 503 pool_exhausted
+  nextAcquireImpl = async () => {
+    throw new SchedulerApiError({
+      status: 503,
+      code: 'pool_exhausted',
+      message: 'No ready capacity',
+      explain: {
+        order: [{ node: 'claude_vm:vm-a', tier: 0, in_flight: 2, max_conc: 2 }],
+        excluded: [{ node: 'claude_vm:vm-b', reason: 'new_session_blocked' }],
+      },
+    })
+  }
+  await assert.rejects(
+    () => rt.acquireNode({ model: 'claude-sonnet-4-6', sessionId: 'sess-try-1', nodeTypes: ['claude_vm'] }),
+    (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
+  )
+
+  // 2. Failover switchNode excludes uncapped vm-a (`explicit_exclude`) + vm-b new_session_blocked -> 503 pool_exhausted
+  nextSwitchImpl = async () => {
+    throw new SchedulerApiError({
+      status: 503,
+      code: 'pool_exhausted',
+      message: 'No alternate slot',
+      explain: {
+        order: [],
+        excluded: [
+          { node: 'claude_vm:vm-a', reason: 'explicit_exclude' },
+          { node: 'claude_vm:vm-b', reason: 'new_session_blocked' },
+        ],
+      },
+    })
+  }
+  await assert.rejects(
+    () =>
+      rt.switchNode({
+        releaseLeaseId: 'lease-prev',
+        failure: { http_status: 502 },
+        nextAttempt: {
+          model: 'claude-sonnet-4-6',
+          sessionId: 'sess-try-2',
+          nodeTypes: ['claude_vm'],
+          excludeNodes: ['claude_vm:vm-a'],
+        },
+      }),
+    (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
+  )
+
+  // 3. DSG race where vm-a caps out mid-acquire while vm-c is in node_cooldown -> 503 pool_exhausted
+  const resA = dailyGate.tryReserveNewSession({ vm: vms[0], sessionId: 'sess-a1', leaseToken: 'lease-a1' })
+  assert.equal(resA.ok, true)
+  dailyGate.commitReservation({ vm: vms[0], sessionId: 'sess-a1', leaseToken: 'lease-a1' })
+  let raceStep = 0
+  nextAcquireImpl = async () => {
+    raceStep += 1
+    if (raceStep === 1) {
+      return {
+        lease_id: 'lease-race-1',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    }
+    throw new SchedulerApiError({
+      status: 503,
+      code: 'pool_exhausted',
+      message: 'Cooling peer',
+      explain: {
+        order: [],
+        excluded: [
+          { node: 'claude_vm:vm-a', reason: 'explicit_exclude' },
+          { node: 'claude_vm:vm-b', reason: 'new_session_blocked' },
+          { node: 'claude_vm:vm-c', reason: 'node_cooldown' },
+        ],
+      },
+    })
+  }
+  await assert.rejects(
+    () => rt.acquireNode({ model: 'claude-sonnet-4-6', sessionId: 'sess-try-3', nodeTypes: ['claude_vm'] }),
+    (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
+  )
+
+  // 4. Genuine all-slots-capped DSG race -> 429 daily_session_limit
+  const resC = dailyGate.tryReserveNewSession({ vm: vms[2], sessionId: 'sess-c1', leaseToken: 'lease-c1' })
+  assert.equal(resC.ok, true)
+  dailyGate.commitReservation({ vm: vms[2], sessionId: 'sess-c1', leaseToken: 'lease-c1' })
+  raceStep = 0
+  nextAcquireImpl = async () => {
+    raceStep += 1
+    if (raceStep === 1) {
+      return {
+        lease_id: 'lease-race-2',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    }
+    throw new SchedulerApiError({
+      status: 503,
+      code: 'pool_exhausted',
+      message: 'All capped',
+      explain: {
+        order: [],
+        excluded: [
+          { node: 'claude_vm:vm-a', reason: 'explicit_exclude' },
+          { node: 'claude_vm:vm-b', reason: 'new_session_blocked' },
+          { node: 'claude_vm:vm-c', reason: 'new_session_blocked' },
+        ],
+      },
+    })
+  }
+  await assert.rejects(
+    () => rt.acquireNode({ model: 'claude-sonnet-4-6', sessionId: 'sess-try-4', nodeTypes: ['claude_vm'] }),
+    (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
+  )
+})
+
+test('FailoverRunner Phase 1 SSOT: monotonic attemptsRepo attemptNo on zero-execution switch, session_stand_in_hit home pin, and fail-closed scheduler errors', async () => {
+  const { SchedulerUnavailableError } = await import('../../src/lib/transport/scheduler-client.mjs')
+
+  // 1. Monotonic attemptsRepo attemptNo when attempt 1 switches with upstreamExecutions: 0
+  const attempts = new Attempts()
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const runner = new FailoverRunner({ scheduler, attemptsRepo: attempts })
+  const resSwitch = await runner.run({
+    requestId: 'req-monotonic-attempt-no',
+    model: 'claude-sonnet-test',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    callAttempt: ({ candidate: selected }) =>
+      selected.vmId === 'vm-01'
+        ? {
+            ok: false,
+            status: 503,
+            upstreamExecutions: 0,
+            terminalState: 'rejected',
+            body: { type: 'error', error: { type: 'worker_error', code: 'slot_oauth_unavailable' } },
+          }
+        : success('recovered'),
+  })
+  assert.equal(resSwitch.ok, true)
+  assert.deepEqual(
+    attempts.items.map((item) => ({ attemptNo: item.attemptNo, vmId: item.vmId, state: item.state })),
+    [
+      { attemptNo: 1, vmId: 'vm-01', state: 'completed' },
+      { attemptNo: 2, vmId: 'vm-02', state: 'completed' },
+    ],
+  )
+
+  // 2. session_stand_in_hit is treated as a live session pin under keep_session_home
+  let switchCalls = 0
+  const standInScheduler = {
+    resolveCandidateForNode: () => ({
+      vmId: 'vm-02',
+      accountId: 'account-2',
+      nodeKey: 'claude_vm:vm-02',
+      selectionReason: 'session_stand_in_hit',
+      stoodIn: true,
+      waitMs: 0,
+    }),
+    bumpInflight() {},
+    markSuccess() {},
+    markCooldown() {},
+  }
+  const standInRuntime = {
+    async acquireNode() {
+      return {
+        lease_id: 'lease-standin-1',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-02', node_key: 'claude_vm:vm-02' },
+        stood_in: true,
+        keep_session_pin: true,
+        explain: { affinity: { why: 'session_stand_in_hit' } },
+      }
+    },
+    async switchNode() {
+      switchCalls += 1
+      throw new Error('switchNode must not be called when keep_session_home holds session_stand_in_hit')
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+  const homeRunner = new RawFailoverRunner({
+    scheduler: standInScheduler,
+    schedulerRuntime: standInRuntime,
+    config: {
+      keep_session_home: true,
+      home_slot_busy_retry_ms: 5,
+      max_same_account_retries: 0,
+      same_account_retry_delay_ms: 0,
+    },
+  })
+
+  let standInAttempts = 0
+  const busyThenOk = await homeRunner.run({
+    requestId: 'req-standin-busy',
+    model: 'claude-opus-test',
+    canonicalBody: { model: 'claude-opus-test' },
+    stickyKey: 'sess:standin-1',
+    callAttempt: () => {
+      standInAttempts += 1
+      if (standInAttempts === 1) {
+        return {
+          ok: false,
+          status: 503,
+          upstreamExecutions: 0,
+          terminalState: 'rejected',
+          body: { type: 'error', error: { type: 'worker_error', code: 'slot_busy', message: 'slot_busy' } },
+        }
+      }
+      return success('standin-ok')
+    },
+  })
+  assert.equal(busyThenOk.ok, true)
+  assert.equal(standInAttempts, 2)
+  assert.equal(switchCalls, 0)
+
+  const homeKeptOn502 = await homeRunner.run({
+    requestId: 'req-standin-502',
+    model: 'claude-opus-test',
+    canonicalBody: { model: 'claude-opus-test' },
+    stickyKey: 'sess:standin-1',
+    callAttempt: () => ({
+      ok: false,
+      status: 502,
+      terminalState: 'rejected',
+      body: { type: 'error', error: { type: 'api_error', message: 'upstream 502' } },
+    }),
+  })
+  assert.equal(homeKeptOn502.ok, false)
+  assert.equal(homeKeptOn502.session_home_kept, true)
+  assert.equal(switchCalls, 0)
+
+  // 3. Fail-closed on SchedulerApiError & SchedulerUnavailableError (zero local JS fallback)
+  let attemptCalled = false
+  const apiErrRunner = new RawFailoverRunner({
+    scheduler: standInScheduler,
+    schedulerRuntime: {
+      async acquireNode() {
+        throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'No healthy slots' })
+      },
+    },
+  })
+  const apiErrRes = await apiErrRunner.run({
+    requestId: 'req-fail-closed-api',
+    model: 'claude-sonnet-test',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    callAttempt: () => {
+      attemptCalled = true
+      return success()
+    },
+  })
+  assert.equal(apiErrRes.ok, false)
+  assert.equal(apiErrRes.status, 503)
+  assert.equal(attemptCalled, false)
+
+  const unavailRunner = new RawFailoverRunner({
+    scheduler: standInScheduler,
+    schedulerRuntime: {
+      async acquireNode() {
+        throw new SchedulerUnavailableError('scheduler sidecar down', { reason: 'child_exited' })
+      },
+    },
+  })
+  const unavailRes = await unavailRunner.run({
+    requestId: 'req-fail-closed-unavail',
+    model: 'claude-sonnet-test',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    callAttempt: () => {
+      attemptCalled = true
+      return success()
+    },
+  })
+  assert.equal(unavailRes.ok, false)
+  assert.equal(unavailRes.status, 503)
+  assert.equal(attemptCalled, false)
+})
+
+test('FailoverRunner post-commit HTTP 200 stream tail timeout awaits commitLease before releaseLease and sends timeout class without cooling node', async () => {
+  const callOrder = []
+  let releasePayload = null
+  const scheduler = {
+    resolveCandidateForNode: () => ({
+      vmId: 'vm-01',
+      accountId: 'account-1',
+      nodeKey: 'claude_vm:vm-01',
+      selectionReason: 'tier_ranked',
+      waitMs: 0,
+    }),
+    bumpInflight() {},
+    markSuccess() {},
+    markCooldown() {
+      throw new Error('post-commit HTTP 200 stream tail timeout must not trigger local cooldown')
+    },
+  }
+  const runtime = {
+    async acquireNode() {
+      return {
+        lease_id: 'lease-http200-tail',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-01', node_key: 'claude_vm:vm-01' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    },
+    async commitLease(lid) {
+      await new Promise((r) => setTimeout(r, 25))
+      callOrder.push(`commit:${lid}`)
+      return { ok: true, committed: true }
+    },
+    async releaseLease(lid, payload) {
+      callOrder.push(`release:${lid}`)
+      releasePayload = payload
+      return { ok: true, released: true }
+    },
+  }
+  const runner = new RawFailoverRunner({
+    scheduler,
+    schedulerRuntime: runtime,
+  })
+  const res = await runner.run({
+    requestId: 'req-http200-tail-timeout',
+    model: 'claude-sonnet-4-6',
+    canonicalBody: { model: 'claude-sonnet-4-6' },
+    callAttempt: ({ onCommit }) => {
+      onCommit?.()
+      return {
+        ok: false,
+        status: 200,
+        committed: true,
+        terminalState: 'incomplete',
+        body: {
+          type: 'error',
+          error: { type: 'stream_error', code: 'stream_idle_timeout', message: 'stream idle timeout after 180s' },
+        },
+      }
+    },
+  })
+  assert.equal(res.ok, false)
+  assert.deepEqual(callOrder, ['commit:lease-http200-tail', 'release:lease-http200-tail'])
+  assert.equal(releasePayload?.outcome, 'timeout')
+  assert.equal(releasePayload?.error_class, 'timeout')
 })

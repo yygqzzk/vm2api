@@ -49,6 +49,15 @@ test('account-owned continuation and admission authorization cannot move to anot
     gatewayRetryDecision({ ok: false, status: 503, body: { error: { code: 'websocket_connection_limit_reached' } } }),
     'next-channel',
   )
+  assert.equal(
+    gatewayRetryDecision({
+      ok: false,
+      status: 503,
+      terminalState: 'rejected',
+      body: { error: { code: 'server_is_overloaded', message: 'Our servers are currently overloaded.' } },
+    }),
+    'next-channel',
+  )
 })
 
 test('HTTP errors expose only the explicit gateway decision, defaulting to never', () => {

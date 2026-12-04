@@ -204,6 +204,7 @@ import {
   ownerScopeFromApiKey,
   vmOwnerId,
 } from './resource-owner.mjs'
+import { buildUserVmDirectory, parseUserVmPage } from './user-vm-directory.mjs'
 import { servePoolSeatStream } from './pool-seat-stream.mjs'
 import { logsToCsv, logsToJsonl, validateLoggingRoutingPatch } from './request-log.mjs'
 import {
@@ -2409,16 +2410,19 @@ export function createPanelHandler(ctx) {
 
     if (p === '/admin/routing' && req.method === 'GET') {
       if (!requireAuth(req, res)) return
-      const sticky = await panel.readStickyStatsAsync({
-        schedulerRuntime: ctx.schedulerRuntime,
-        poolScheduler: ctx.poolScheduler,
-        routingConfig: ctx.routingConfig,
-        includeSessions: true,
-      })
+      const [sticky, liveSnap] = await Promise.all([
+        panel.readStickyStatsAsync({
+          schedulerRuntime: ctx.schedulerRuntime,
+          poolScheduler: ctx.poolScheduler,
+          routingConfig: ctx.routingConfig,
+          includeSessions: true,
+        }),
+        Promise.resolve(ctx.schedulerRuntime?.fetchLiveSnapshot?.()).catch(() => null),
+      ])
       return json(res, 200, {
         routing: publicRoutingConfig(ctx.routingConfig),
         sticky,
-        pool: ctx.poolScheduler.snapshot(),
+        pool: ctx.poolScheduler.snapshot(liveSnap),
         account_runtime: ctx.runtimeRepo.list(),
       })
     }
@@ -3041,6 +3045,22 @@ export function createPanelHandler(ctx) {
           res,
           200,
           panel.ok({ items: items.map((item) => ({ ...item, two_factor: !!twoFactor.get(item.username) })) }),
+        )
+      }
+      // GET /api/panel/users/vms — admin-only (panel ACL denies other roles): one row per user, paged by user.
+      if (req.method === 'GET' && p === '/api/panel/users/vms') {
+        return json(
+          res,
+          200,
+          panel.ok(
+            buildUserVmDirectory({
+              users: panelUsers.list(),
+              vms: listVms(cfg.paths.project, ctx.routingConfig),
+              geminiOwners: ctx.geminiOwnersRepo?.ownerMap?.() || null,
+              q: url.searchParams.get('q'),
+              ...parseUserVmPage(url.searchParams),
+            }),
+          ),
         )
       }
       if (req.method === 'POST' && p === '/api/panel/users') {
@@ -8215,6 +8235,15 @@ export function createPanelHandler(ctx) {
           // Re-read latest vm.json after await so hot-path cooldown/credential writes during stop are never clobbered.
           const vm = fs.existsSync(vmPath) ? JSON.parse(fs.readFileSync(vmPath, 'utf8')) : initialVm
           vm.status = 'stopped'
+          if ((vm.runtime && typeof vm.runtime === 'object') || (halt.runtime && typeof halt.runtime === 'object')) {
+            vm.runtime = {
+              ...(vm.runtime && typeof vm.runtime === 'object' ? vm.runtime : {}),
+              ...(halt.runtime && typeof halt.runtime === 'object' ? halt.runtime : {}),
+              stopped: true,
+              pid: null,
+              ip: null,
+            }
+          }
           migrateScheduleRecord(vm)
           applyScheduleOff(vm, true, { reason: 'stopped' })
           atomicWriteJson(vmPath, vm, { mode: 0o600 })
@@ -9739,6 +9768,96 @@ export function createPanelHandler(ctx) {
           ),
         )
       }
+      if (req.method === 'GET' && p === '/api/panel/notify/efficiency') {
+        const range = url.searchParams.get('range') || '24h'
+        const data = ctx.notifyMonitor?.getEfficiency?.(range) || {
+          range,
+          kpi: null,
+          series: [],
+          by_decision: [],
+          by_event_type: [],
+          by_platform: [],
+          active_incidents: [],
+        }
+        return json(res, 200, panel.ok(data))
+      }
+      if (req.method === 'GET' && p === '/api/panel/notify/deliveries') {
+        const decision = url.searchParams.get('decision') || ''
+        const category = url.searchParams.get('category') || ''
+        const channel = url.searchParams.get('channel') || ''
+        const limit = Number(url.searchParams.get('limit') || 50)
+        const cursor = url.searchParams.get('cursor') || ''
+        const data = ctx.notifyMonitor?.listDeliveries?.({ decision, category, channel, limit, cursor }) || {
+          items: [],
+          next_cursor: null,
+          has_more: false,
+        }
+        return json(res, 200, panel.ok(data))
+      }
+      if (req.method === 'POST' && p === '/api/panel/notify/preview') {
+        const body = await readBody(req, 64 * 1024).catch(() => ({}))
+        const type = String(body?.type || 'daily').toLowerCase()
+        if (!['daily', 'weekly', 'monthly', 'incident', 'recovery'].includes(type)) {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: 'invalid_preview_type',
+              message: '预览类型仅支持 daily / weekly / monthly / incident / recovery',
+            },
+          })
+        }
+        try {
+          const preview = await ctx.notifyMonitor.preview(type)
+          return json(res, 200, panel.ok(preview))
+        } catch (e) {
+          return json(res, 500, {
+            ok: false,
+            error: {
+              type: 'internal_error',
+              code: 'notify_preview_failed',
+              message: String(e?.message || e).slice(0, 180),
+            },
+          })
+        }
+      }
+      if (req.method === 'POST' && p === '/api/panel/notify/send-report') {
+        const body = await readBody(req, 64 * 1024).catch(() => ({}))
+        const type = String(body?.type || 'daily').toLowerCase()
+        if (!['daily', 'weekly', 'monthly'].includes(type)) {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: 'invalid_report_type',
+              message: '报表类型仅支持 daily / weekly / monthly',
+            },
+          })
+        }
+        try {
+          const result = await ctx.notifyMonitor.sendReport(type, { force: true })
+          if (!result?.ok) {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                type: 'invalid_request_error',
+                code: 'notify_report_failed',
+                message: String(result?.error || '发送报表失败，请先启用并配置至少一个通知渠道'),
+              },
+            })
+          }
+          return json(res, 200, panel.ok(result))
+        } catch (e) {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: 'notify_report_failed',
+              message: String(e?.message || e).slice(0, 180),
+            },
+          })
+        }
+      }
       if (req.method === 'POST' && p === '/api/panel/notify/check') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
         const digest = body?.digest === true
@@ -9778,6 +9897,7 @@ export function createPanelHandler(ctx) {
                 accountQuota,
                 routingConfig: ctx.routingConfig,
                 poolScheduler: ctx.poolScheduler,
+                schedulerRuntime: ctx.schedulerRuntime,
                 proxyPool,
                 requestLog,
                 dailySessionGate: resolveDailySessionGate(),
@@ -10053,6 +10173,27 @@ export function createPanelHandler(ctx) {
             error: { type: 'not_found_error', code: result.error, message: result.error },
           })
         return json(res, 200, panel.ok(result))
+      }
+      // api.anthropic.com reachability through one proxy. Informational: a failed
+      // check is a normal 200 answer (`anthropic.ok === false`), never a proxy fault.
+      if (req.method === 'POST' && /^\/api\/panel\/proxies\/[^/]+\/anthropic-probe$/.test(p)) {
+        const id = p.split('/')[4]
+        const result = await proxyPool.probeAnthropicById(id)
+        if (!result.ok)
+          return json(res, 404, {
+            ok: false,
+            error: { type: 'not_found_error', code: result.error, message: result.error },
+          })
+        if (result.anthropic?.scope === 'policy') {
+          return json(res, 409, {
+            ok: false,
+            error: {
+              code: result.anthropic.error,
+              message: 'IPv6 已关闭，请在设置 → SOCKS5 开启 IPv6 代理出口',
+            },
+          })
+        }
+        return json(res, 200, panel.ok({ proxy: result.proxy, anthropic: result.anthropic }))
       }
       if (req.method === 'POST' && /^\/api\/panel\/proxies\/[^/]+\/geo$/.test(p)) {
         const id = p.split('/')[4]

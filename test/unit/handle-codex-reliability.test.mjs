@@ -969,13 +969,18 @@ test('when all permitted accounts reject quota before output the caller receives
 })
 
 test('when previous_response_id is present exhausted quota returns 429 with retry never', async (t) => {
+  const seen = []
   const fx = fixture(t, {
     body: { previous_response_id: 'resp_prev_1', input: toolsTurn },
-    hop: async () => quotaReceipt,
+    hop: async ({ exec }) => {
+      seen.push(exec.vmId)
+      return quotaReceipt
+    },
   })
   await handleCodexProtocol(fx.args)
   assert.equal(fx.res.statusCode, 429)
   assert.equal(fx.res._kinGatewayRetry, 'never')
+  assert.deepEqual(seen, ['gpt-a'])
 })
 
 test('a verified quota rejection may leave VM channels when the scheduler cannot switch accounts', async (t) => {
@@ -1033,6 +1038,8 @@ test('WS first-event rate_limit_exceeded and server_error normalize and fail ove
   for (const upstreamError of [
     { stage: 'websocket_first_event', type: 'rate_limit_exceeded', status: 429 },
     { stage: 'websocket_first_event', type: 'server_error', status: 500 },
+    { stage: 'websocket_first_event', type: 'service_unavailable_error', code: 'server_is_overloaded' },
+    { stage: 'websocket_first_event', type: 'service_unavailable_error' },
   ]) {
     const seen = []
     const fx = fixture(t, {

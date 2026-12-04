@@ -1,6 +1,13 @@
 import { test } from 'node:test'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { NotifyAuditRepo } from '../../src/lib/db/repos/notify-audit-repo.mjs'
 import {
   normalizeNotifyConfig,
   validateNotifyRoutingPatch,
@@ -18,6 +25,7 @@ import {
   dispatchNotify,
   sendNotifyTest,
   createNotifyMonitor,
+  createSchedulerPoolSnapshot,
   SECRET_KEEP,
 } from '../../src/lib/admin/notify.mjs'
 
@@ -263,6 +271,193 @@ test('Feishu outage cards put incident details ahead of metrics and link to the 
     },
   })
   assert.deepEqual(result, { ok: true, results: [{ ok: true, channel: 'feishu' }] })
+})
+
+const dingtalkWebhook = 'https://oapi.dingtalk.com/robot/send?access_token=0123456789abcdef0123456789abcdef'
+
+test('notification settings accept only official DingTalk robot addresses', () => {
+  for (const webhook of ['', SECRET_KEEP, dingtalkWebhook]) {
+    assert.doesNotThrow(() => validateNotifyRoutingPatch({ notify: { dingtalk: { webhook } } }))
+  }
+  for (const webhook of [
+    'http://oapi.dingtalk.com/robot/send?access_token=0123456789abcdef',
+    'https://oapi.dingtalk.com.example.test/robot/send?access_token=0123456789abcdef',
+    'https://oapi.dingtalk.com/robot/send',
+    dingtalkWebhook + '&extra=1',
+    'https://oapi.dingtalk.com/robot/send/extra?access_token=0123456789abcdef',
+  ]) {
+    assert.throws(() => validateNotifyRoutingPatch({ notify: { dingtalk: { webhook } } }), {
+      code: 'invalid_dingtalk_webhook',
+    })
+  }
+})
+
+test('DingTalk settings keep and redact credentials and allow removing the signing secret', () => {
+  const config = mergeNotifyConfig(
+    {
+      dingtalk: {
+        enabled: true,
+        webhook: dingtalkWebhook,
+        secret: 'SECtestsecret',
+        mention_all: true,
+      },
+    },
+    { dingtalk: { webhook: '', secret: SECRET_KEEP } },
+  )
+  assert.equal(config.dingtalk.webhook, dingtalkWebhook)
+  assert.equal(config.dingtalk.secret, 'SECtestsecret')
+  assert.equal(config.dingtalk.mention_all, true)
+  assert.deepEqual(publicRoutingConfig({ notify: config }).notify.dingtalk, {
+    enabled: true,
+    webhook: '',
+    webhook_set: true,
+    secret: '',
+    secret_set: true,
+    mention_all: true,
+  })
+  assert.equal(mergeNotifyConfig(config, { dingtalk: { clear_secret: true } }).dingtalk.secret, '')
+  assert.equal(notifyChannelsReady(config).dingtalk, true)
+  assert.equal(notifyChannelsReady({ dingtalk: { enabled: true, webhook: dingtalkWebhook + '&extra=1' } }).any, false)
+})
+
+test('DingTalk manual test signs millisecond timestamp in query and sends compact markdown', async () => {
+  const secret = 'SECtest+slash/secret='
+  const fixedNow = 1733212800123
+  const config = normalizeNotifyConfig({
+    dingtalk: { webhook: dingtalkWebhook, secret, mention_all: true },
+  })
+  const result = await sendNotifyTest(config, 'dingtalk', {
+    now: () => fixedNow,
+    fetch: async (url, options) => {
+      const parsed = new URL(url)
+      assert.equal(parsed.origin + parsed.pathname, 'https://oapi.dingtalk.com/robot/send')
+      assert.equal(parsed.searchParams.get('access_token'), '0123456789abcdef0123456789abcdef')
+      assert.equal(parsed.searchParams.get('timestamp'), String(fixedNow))
+      const expectedSign = createHmac('sha256', secret).update(`${fixedNow}\n${secret}`, 'utf8').digest('base64')
+      assert.equal(parsed.searchParams.get('sign'), expectedSign)
+      assert.equal(options.method, 'POST')
+      assert.equal(options.redirect, 'error')
+      const payload = JSON.parse(options.body)
+      assert.equal(payload.msgtype, 'markdown')
+      assert.equal(payload.markdown.title, '钉钉通知测试')
+      assert.match(payload.markdown.text, /钉钉群机器人已收到 VM2API 的测试通知/)
+      assert.doesNotMatch(payload.markdown.text, /凭证 0|429 \/ 529|请求量/)
+      assert.deepEqual(payload.at, { isAtAll: true })
+      return Response.json({ errcode: 0, errmsg: 'ok' })
+    },
+  })
+  assert.deepEqual(result, { ok: true, channel: 'dingtalk' })
+})
+
+test('DingTalk delivery reports safe errors without leaking webhook or secret', async () => {
+  const config = normalizeNotifyConfig({
+    dingtalk: { enabled: true, webhook: dingtalkWebhook, secret: 'SECtopsecret' },
+  })
+  for (const [responseBody, expected] of [
+    [
+      { errcode: 310000, errmsg: `sign not match ${dingtalkWebhook} SECtopsecret` },
+      '钉钉签名校验失败，请检查机器人加签密钥或系统时间',
+    ],
+    [
+      { errcode: 310000, errmsg: `keywords not in content ${dingtalkWebhook}` },
+      '钉钉机器人拒绝请求，请检查自定义关键词设置',
+    ],
+    [{ errcode: 310000, errmsg: 'ip 1.2.3.4 not in whitelist' }, '钉钉机器人拒绝请求，请检查 IP 白名单'],
+    [{ errcode: 300001, errmsg: dingtalkWebhook }, '钉钉机器人不存在或凭证无效，请检查 Webhook 地址'],
+    [{ errcode: 130101, errmsg: 'send too fast' }, '钉钉机器人发送频率超限，请稍后重试'],
+  ]) {
+    const result = await dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        channels: ['dingtalk'],
+        fetch: async () => Response.json(responseBody),
+      },
+    )
+    assert.deepEqual(result, {
+      ok: false,
+      results: [{ ok: false, channel: 'dingtalk', error: expected }],
+    })
+  }
+  await assert.rejects(sendNotifyTest(config, 'dingtalk', { fetch: async () => Response.json({}) }), /无效响应/)
+  await assert.rejects(
+    sendNotifyTest({ dingtalk: { webhook: 'https://example.test/' } }, 'dingtalk'),
+    /钉钉群自定义机器人/,
+  )
+})
+
+test('DingTalk delivery exposes safe DNS, TLS, timeout diagnostics and propagates cancellation', async () => {
+  const config = normalizeNotifyConfig({ dingtalk: { enabled: true, webhook: dingtalkWebhook } })
+  for (const [code, message] of [
+    ['ENOTFOUND', 'DNS 解析失败'],
+    ['CERT_HAS_EXPIRED', 'TLS 校验失败'],
+    ['UND_ERR_CONNECT_TIMEOUT', '请求超时'],
+  ]) {
+    const result = await dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        fetch: async () => {
+          throw new TypeError(dingtalkWebhook, { cause: Object.assign(new Error(dingtalkWebhook), { code }) })
+        },
+      },
+    )
+    assert.deepEqual(result.results, [{ ok: false, channel: 'dingtalk', error: `钉钉 Webhook ${message}` }])
+  }
+
+  const controller = new AbortController()
+  const reason = new DOMException('test aborted', 'AbortError')
+  await assert.rejects(
+    dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        signal: controller.signal,
+        fetch: async (_url, { signal }) => ({
+          ok: true,
+          text: async () => {
+            controller.abort(reason)
+            signal.throwIfAborted()
+          },
+        }),
+      },
+    ),
+    (error) => error === reason,
+  )
+})
+
+test('DingTalk outage markdown includes incident details, metrics, usage, and console link', async () => {
+  const config = normalizeNotifyConfig({
+    console_url: 'https://panel.example/cc/',
+    dingtalk: { enabled: true, webhook: dingtalkWebhook },
+  })
+  const message = formatNotifyMessage(
+    { type: 'vm_down', id: 'vm-01', node_id: 'node-01', reason: 'node_offline' },
+    {
+      available: 2,
+      online: 2,
+      unavailable: 1,
+      with_token: 3,
+      total: 3,
+      today: { requests: 128, tokens: 92000, cost: 2.48, sla: 0.992, errors: 1, status_429: 1 },
+    },
+    config,
+  )
+  const result = await dispatchNotify(config, message, {
+    fetch: async (_url, options) => {
+      const { markdown, at } = JSON.parse(options.body)
+      assert.equal(markdown.title, 'VM / 节点下线')
+      assert.match(markdown.text, /### VM \/ 节点下线/)
+      assert.match(markdown.text, /- vm-01\n- 节点 node-01\n- 原因 node_offline/)
+      assert.match(markdown.text, /可用 \*\*2\*\* · 在线 \*\*2\*\* · 不可用 \*\*1\*\*/)
+      assert.match(markdown.text, /请求量 128 · Token 92\.0k · 费用 \$2\.48/)
+      assert.match(markdown.text, /SLA 99\.2% · 失败请求 1 · 429 \/ 529 1 \/ 0/)
+      assert.match(markdown.text, /\[打开集群控制台\]\(https:\/\/panel\.example\/cc#\/cluster\)/)
+      assert.deepEqual(at, { isAtAll: false })
+      return Response.json({ errcode: 0 })
+    },
+  })
+  assert.deepEqual(result, { ok: true, results: [{ ok: true, channel: 'dingtalk' }] })
 })
 
 test('summarize matches overview usable口径', () => {
@@ -839,4 +1034,1196 @@ test('notify monitor polls jevSnapshot and dispatches jev_paused then jev_resume
   await monitor.runOnce()
   await monitor.runOnce()
   assert.deepEqual(sent, ['jev_paused', 'jev_resumed'])
+})
+
+test('7-stage noise engine: debounce, dedup, cooldown escalation, quiet hours, coalescing, and paired recovery', async () => {
+  const { createNoiseEngine, isWithinQuietHours } = await import('../../src/lib/admin/notify/noise-engine.mjs')
+  const engine = createNoiseEngine()
+  const baseCfg = {
+    timezone: 'Asia/Shanghai',
+    cooldown_sec: 1800,
+    anti_noise: {
+      debounce_sec: 120,
+      aggregate_window_sec: 30,
+      escalation_multiplier: 1.5,
+      quiet_hours: { enabled: false, start: '00:00', end: '08:00', allow_p0: true },
+    },
+  }
+
+  // 1. Debounce: first seen -> suppressed_debounce; clears before debounce_sec -> NO recovery
+  const t0 = Date.parse('2026-12-03T02:00:00Z')
+  const sigA = {
+    fingerprint: 'anthropic_400:2026-12-03T02',
+    event_type: 'anthropic_400_burst',
+    severity: 'p1',
+    platform: 'anthropic',
+    title: 'Anthropic 上游 400 突增',
+    value: 24,
+    debounce_sec: 60,
+  }
+  const r1 = engine.evaluate([sigA], { cfg: baseCfg, now: t0 })
+  assert.equal(r1.sendBatches.length, 0)
+  assert.equal(r1.decisions[0].decision, 'suppressed_debounce')
+
+  const rSelfHeal = engine.evaluate([], { cfg: baseCfg, now: t0 + 30_000 })
+  assert.equal(rSelfHeal.recoveries.length, 0, 'self-healed debounce must NOT emit recovery')
+
+  // 2. Fires after debounce_sec, then dedups, then escalates on >=1.5x
+  engine.evaluate([sigA], { cfg: baseCfg, now: t0 + 60_000 })
+  const rFire = engine.evaluate([sigA], { cfg: baseCfg, now: t0 + 130_000 })
+  assert.equal(rFire.sendBatches.length, 1)
+
+  const rDedup = engine.evaluate([sigA], { cfg: baseCfg, now: t0 + 190_000 })
+  assert.equal(rDedup.sendBatches.length, 0)
+  assert.equal(rDedup.decisions[0].decision, 'suppressed_dedup')
+
+  const rSmallInc = engine.evaluate([{ ...sigA, value: 30 }], { cfg: baseCfg, now: t0 + 250_000 })
+  assert.equal(rSmallInc.sendBatches.length, 0)
+  assert.equal(rSmallInc.decisions[0].decision, 'suppressed_cooldown')
+
+  const rEscalate = engine.evaluate([{ ...sigA, value: 40 }], { cfg: baseCfg, now: t0 + 310_000 })
+  assert.equal(rEscalate.sendBatches.length, 1, '>=1.5x worsening must escalate during cooldown')
+
+  // 3. Paired recovery fires ONLY because sent_count > 0
+  const rRec = engine.evaluate([], { cfg: baseCfg, now: t0 + 400_000 })
+  assert.equal(rRec.recoveries.length, 1)
+  assert.equal(rRec.recoveries[0].fingerprint, sigA.fingerprint)
+
+  // 4. Quiet hours: 02:00 CST (18:00Z prev day) suppresses P1, allows P0
+  const quietNow = Date.parse('2026-12-02T18:30:00Z') // 02:30 Asia/Shanghai
+  assert.equal(isWithinQuietHours(quietNow, { enabled: true, start: '00:00', end: '08:00' }, 'Asia/Shanghai'), true)
+  const quietCfg = {
+    ...baseCfg,
+    anti_noise: {
+      ...baseCfg.anti_noise,
+      quiet_hours: { enabled: true, start: '00:00', end: '08:00', allow_p0: true },
+    },
+  }
+  const rQuiet = engine.evaluate(
+    [
+      { fingerprint: 'p1:test', event_type: 'platform_pool_low', severity: 'p1', platform: 'openai', debounce_sec: 0 },
+      {
+        fingerprint: 'p0:test',
+        event_type: 'platform_pool_empty',
+        severity: 'p0',
+        platform: 'google',
+        debounce_sec: 0,
+      },
+    ],
+    { cfg: quietCfg, now: quietNow },
+  )
+  assert.equal(rQuiet.sendBatches.length, 1)
+  assert.equal(rQuiet.sendBatches[0].events[0].fingerprint, 'p0:test')
+  assert.equal(
+    rQuiet.decisions.some((d) => d.decision === 'suppressed_quiet_hours'),
+    true,
+  )
+
+  // Clearing quiet-suppressed P1 must NOT emit recovery (never sent!)
+  const rQuietRec = engine.evaluate([], { cfg: quietCfg, now: quietNow + 60_000 })
+  assert.equal(rQuietRec.recoveries.length, 1)
+  assert.equal(rQuietRec.recoveries[0].fingerprint, 'p0:test')
+
+  // 5. Batch coalescing merges simultaneous signals into 1 batch and audits secondary as merged
+  const rCoalesce = engine.evaluate(
+    [
+      {
+        fingerprint: 'batch:1',
+        event_type: 'platform_pool_empty',
+        severity: 'p0',
+        platform: 'anthropic',
+        debounce_sec: 0,
+      },
+      { fingerprint: 'batch:2', event_type: 'node_or_vm_down', severity: 'p0', platform: 'system', debounce_sec: 0 },
+    ],
+    { cfg: baseCfg, now: t0 + 900_000 },
+  )
+  assert.equal(rCoalesce.sendBatches.length, 1)
+  assert.equal(rCoalesce.sendBatches[0].mergedCount, 2)
+  assert.equal(
+    rCoalesce.decisions.some((d) => d.decision === 'merged'),
+    true,
+  )
+})
+
+test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropic 400 dual metrics', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { classifyPlatformAccounts, detectOperationalSignals, queryPeriodStats, queryTodayRevokedByPlatform } =
+    await import('../../src/lib/admin/notify/snapshot.mjs')
+  const { renderNotifyPreview } = await import('../../src/lib/admin/notify/templates.mjs')
+
+  const db = new DatabaseSync(':memory:')
+  db.exec(`
+    CREATE TABLE slot_identities (slot_id TEXT PRIMARY KEY, provider TEXT);
+    CREATE TABLE credential_lifecycles (
+      lifecycle_id TEXT PRIMARY KEY, credential_key TEXT, provider TEXT, status TEXT, ended_at TEXT
+    );
+    CREATE TABLE usage_logs (
+      id TEXT PRIMARY KEY, created_at TEXT, vm_id TEXT, model TEXT, status INTEGER,
+      upstream_status INTEGER, error_code TEXT, total_cost REAL
+    );
+    CREATE TABLE request_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, attempt_no INTEGER,
+      vm_id TEXT, model TEXT, started_at TEXT, upstream_status INTEGER
+    );
+  `)
+
+  const now = Date.parse('2026-12-03T04:00:00Z') // 12:00 CST
+  const dayStartIso = '2026-12-02T16:00:00.000Z'
+  // Same credential_key revoked twice today -> deduplicated to 1; yesterday's revoked excluded
+  db.prepare(`INSERT INTO credential_lifecycles VALUES (?, ?, ?, ?, ?)`).run(
+    'lc1',
+    'cred-a',
+    'anthropic',
+    'revoked',
+    '2026-12-03T01:00:00.000Z',
+  )
+  db.prepare(`INSERT INTO credential_lifecycles VALUES (?, ?, ?, ?, ?)`).run(
+    'lc2',
+    'cred-a',
+    'anthropic',
+    'revoked',
+    '2026-12-03T02:00:00.000Z',
+  )
+  db.prepare(`INSERT INTO credential_lifecycles VALUES (?, ?, ?, ?, ?)`).run(
+    'lc3',
+    'cred-old',
+    'anthropic',
+    'revoked',
+    '2026-12-01T10:00:00.000Z',
+  )
+  db.prepare(`INSERT INTO credential_lifecycles VALUES (?, ?, ?, ?, ?)`).run(
+    'lc4',
+    'cred-g',
+    'gemini',
+    'revoked',
+    '2026-12-03T03:00:00.000Z',
+  )
+
+  const todayRevoked = queryTodayRevokedByPlatform({ db, dayStartIso })
+  assert.deepEqual(todayRevoked, { anthropic: 1, openai: 0, google: 1 })
+
+  const platforms = classifyPlatformAccounts({
+    vms: [
+      { id: 'vm-a1', kind: 'anthropic', has_token: true, availability: { key: 'ok', usable: true } },
+      { id: 'vm-a2', kind: 'anthropic', has_token: true, availability: { key: 'quota', usable: false } },
+      {
+        id: 'vm-a3',
+        kind: 'anthropic',
+        has_token: true,
+        availability: { key: 'bad', usable: false, reason: 'oauth_revoked', probed_at: '2026-12-03T03:00:00Z' },
+      },
+      { id: 'vm-c1', kind: 'codex', has_token: true, availability: { key: 'ok', usable: true } },
+    ],
+    geminiEnvs: [
+      { id: 'g-1', auth_state: 'authorized', enabled: true, healthy: true },
+      { id: 'g-2', auth_state: 'authorized', enabled: true, healthy: true, quota_exhausted: true },
+      {
+        id: 'g-3',
+        auth_state: 'authorized',
+        enabled: true,
+        healthy: true,
+        unschedulable_reason: 'reauth_required',
+        schedulable: false,
+      },
+    ],
+    todayRevokedByPlatform: todayRevoked,
+    now,
+  })
+
+  assert.equal(platforms.anthropic.valid, 1)
+  assert.equal(platforms.anthropic.limited, 1)
+  assert.equal(platforms.anthropic.invalid, 1)
+  assert.equal(platforms.anthropic.today_revoked, 1)
+  assert.equal(platforms.openai.valid, 1)
+  assert.equal(platforms.google.valid, 1)
+  assert.equal(platforms.google.limited, 1)
+  assert.equal(platforms.google.invalid, 1)
+  assert.equal(platforms.google.recoverable, 2) // 1 limited + 1 reauth_required
+  assert.equal(platforms.google.today_revoked, 1)
+
+  // Anthropic 400 dual metrics: 25 upstream attempts (request_attempts) vs 4 risk-audit (usage_logs)
+  db.prepare(`INSERT INTO slot_identities VALUES ('vm-a1', 'anthropic')`).run()
+  for (let i = 0; i < 4; i += 1) {
+    db.prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      `u-${i}`,
+      '2026-12-03T03:55:00.000Z',
+      'vm-a1',
+      'claude-sonnet-4-5',
+      400,
+      400,
+      null,
+      0.5,
+    )
+  }
+  for (let i = 0; i < 25; i += 1) {
+    db.prepare(
+      `INSERT INTO request_attempts (request_id, attempt_no, vm_id, model, started_at, upstream_status) VALUES (?, 1, 'vm-a1', 'claude-sonnet-4-5', ?, 400)`,
+    ).run(`req-${i}`, '2026-12-03T03:56:00.000Z')
+  }
+
+  const stats = queryPeriodStats({ db, sinceIso: dayStartIso, label: '今日' })
+  assert.equal(stats.anthropic_400.upstream_total, 25)
+  assert.equal(stats.anthropic_400.risk_audit, 4)
+
+  const snap = {
+    platforms,
+    periods: { daily: stats },
+    anthropic_400_recent: stats.anthropic_400,
+    rpm: { total: 42, by_platform: { anthropic: 25, openai: 10, google: 7 } },
+    servers: {
+      count: 1,
+      offline_count: 0,
+      nodes: [{ id: 'local', name: 'local', online: true, cpu_pct: 32, mem_pct: 55, disk_pct: 41 }],
+    },
+  }
+  const signals = detectOperationalSignals(
+    snap,
+    { thresholds: { anthropic_400_threshold: 20, anthropic_400_window_min: 10 } },
+    now,
+  )
+  const a400Sig = signals.find((s) => s.event_type === 'anthropic_400_burst')
+  assert.ok(a400Sig, 'must trigger anthropic_400_burst on upstream_total >= 20')
+  assert.equal(a400Sig.value, 25)
+
+  const preview = renderNotifyPreview('daily', snap, { timezone: 'Asia/Shanghai' }, { now })
+  assert.match(preview.html, /Anthropic 400/)
+  assert.match(preview.html, /上游全量/)
+  assert.match(preview.html, /风控审计/)
+  assert.equal(preview.parse_mode, 'HTML')
+  db.close()
+})
+
+test('NotifyAuditRepo SQLite read/write, efficiency KPI math, and cursor pagination', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const fs = await import('node:fs')
+  const { NotifyAuditRepo } = await import('../../src/lib/db/repos/notify-audit-repo.mjs')
+
+  const db = new DatabaseSync(':memory:')
+  const sql = fs.readFileSync(new URL('../../src/lib/db/migrations/080_notify_audit.sql', import.meta.url), 'utf8')
+  db.exec(sql)
+
+  const repo = new NotifyAuditRepo(db)
+  const now = Date.parse('2026-12-03T10:00:00Z')
+  repo.recordDelivery({
+    created_at: '2026-12-03T09:10:00.000Z',
+    category: 'incident',
+    event_type: 'anthropic_400_burst',
+    severity: 'p1',
+    platform: 'anthropic',
+    fingerprint: 'fp1',
+    decision: 'sent',
+    channel: 'telegram',
+    title: 'Alert 1',
+    latency_ms: 120,
+  })
+  repo.recordDelivery({
+    created_at: '2026-12-03T09:15:00.000Z',
+    category: 'incident',
+    event_type: 'anthropic_400_burst',
+    severity: 'p1',
+    platform: 'anthropic',
+    fingerprint: 'fp1',
+    decision: 'suppressed_debounce',
+    channel: 'all',
+    reason: 'debounce',
+  })
+  repo.recordDelivery({
+    created_at: '2026-12-03T09:20:00.000Z',
+    category: 'incident',
+    event_type: 'anthropic_400_burst',
+    severity: 'p1',
+    platform: 'anthropic',
+    fingerprint: 'fp1',
+    decision: 'suppressed_dedup',
+    channel: 'all',
+    reason: 'dedup',
+  })
+  repo.recordDelivery({
+    created_at: '2026-12-03T09:25:00.000Z',
+    category: 'incident',
+    event_type: 'server_resource_high',
+    severity: 'p2',
+    platform: 'system',
+    fingerprint: 'fp2',
+    decision: 'merged',
+    channel: 'all',
+    merged_count: 2,
+  })
+  repo.recordDelivery({
+    created_at: '2026-12-03T09:30:00.000Z',
+    category: 'daily',
+    event_type: 'report_daily',
+    severity: 'info',
+    platform: 'all',
+    fingerprint: 'report:daily',
+    decision: 'failed',
+    channel: 'telegram',
+    error_message: 'timeout',
+  })
+
+  repo.upsertIncidentState({
+    fingerprint: 'fp1',
+    event_type: 'anthropic_400_burst',
+    severity: 'p1',
+    platform: 'anthropic',
+    state: 'firing',
+    first_seen_at: '2026-12-03T09:05:00.000Z',
+    last_seen_at: '2026-12-03T09:20:00.000Z',
+    last_sent_at: '2026-12-03T09:10:00.000Z',
+    last_sent_value: 25,
+    sent_count: 1,
+  })
+
+  const eff = repo.getEfficiency({ range: '24h', now })
+  assert.equal(eff.kpi.total_evaluated, 5)
+  assert.equal(eff.kpi.sent, 1)
+  assert.equal(eff.kpi.failed, 1)
+  assert.equal(eff.kpi.noise_reduced, 3)
+  assert.equal(eff.kpi.noise_reduction_rate, 0.6)
+  assert.equal(eff.kpi.delivery_success_rate, 0.5)
+  assert.equal(eff.kpi.active_incidents, 1)
+  assert.equal(eff.series.length, 24)
+
+  const suppressedOnly = repo.listDeliveries({ decision: 'suppressed', limit: 10 })
+  assert.equal(suppressedOnly.items.length, 2)
+
+  const page1 = repo.listDeliveries({ limit: 2 })
+  assert.equal(page1.items.length, 2)
+  assert.equal(page1.has_more, true)
+  const page2 = repo.listDeliveries({ limit: 2, cursor: page1.next_cursor })
+  assert.equal(page2.items.length, 2)
+
+  db.close()
+})
+
+test('Telegram client: HTML escaping, <=4096 chunking, 429 retry_after, and proxy credential redaction', async () => {
+  const { escapeTelegramHtml, redactTelegramError, sendTelegramMessage, splitTelegramMessage } = await import(
+    '../../src/lib/admin/notify/telegram-client.mjs'
+  )
+
+  assert.equal(escapeTelegramHtml('<b>a & b</b>'), '&lt;b&gt;a &amp; b&lt;/b&gt;')
+
+  const longMsg = Array.from({ length: 120 }, (_, i) => `Line ${i}: ${'x'.repeat(50)}`).join('\n')
+  const chunks = splitTelegramMessage(longMsg, 4096)
+  assert.ok(chunks.length >= 2)
+  for (const c of chunks) assert.ok(c.length <= 4096)
+
+  const redacted = redactTelegramError(
+    'Failed connecting via http://admin:supersecret@127.0.0.1:7890 for bot123456:AAsecretTokenXYZ',
+    { bot_token: '123456:AAsecretTokenXYZ', proxy_url: 'http://admin:supersecret@127.0.0.1:7890' },
+  )
+  assert.equal(redacted.includes('supersecret'), false)
+  assert.equal(redacted.includes('AAsecretTokenXYZ'), false)
+
+  let calls = 0
+  const sleeps = []
+  const out = await sendTelegramMessage(
+    {
+      telegram: {
+        enabled: true,
+        bot_token: '123:ABC',
+        chat_id: '-10012345',
+        thread_id: '42',
+        parse_mode: 'HTML',
+        disable_notification_low: true,
+      },
+    },
+    { html: '<b>Hello</b>', severity: 'info' },
+    {
+      skipRateLimit: true,
+      sleep: async (ms) => sleeps.push(ms),
+      fetch: async (_url, init) => {
+        calls += 1
+        const body = JSON.parse(init.body)
+        assert.equal(body.parse_mode, 'HTML')
+        assert.equal(body.message_thread_id, 42)
+        assert.equal(body.disable_notification, true)
+        if (calls === 1) {
+          return {
+            ok: false,
+            status: 429,
+            text: async () => JSON.stringify({ ok: false, parameters: { retry_after: 1 } }),
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ ok: true, result: { message_id: 99 } }),
+        }
+      },
+    },
+  )
+  assert.equal(calls, 2)
+  assert.deepEqual(sleeps, [1000])
+  assert.equal(out.ok, true)
+  assert.deepEqual(out.message_ids, [99])
+})
+
+test('Telegram direct delivery uses IPv4 HTTPS while explicit proxies keep their agent', async (t) => {
+  const https = await import('node:https')
+  const { readFileSync } = await import('node:fs')
+  const { once } = await import('node:events')
+  const { sendTelegramMessage } = await import('../../src/lib/admin/notify/telegram-client.mjs')
+  const received = []
+  const server = https.createServer(
+    {
+      cert: readFileSync(new URL('../fixtures/tls/localhost-cert.pem', import.meta.url)),
+      key: readFileSync(new URL('../fixtures/tls/localhost-key.pem', import.meta.url)),
+    },
+    (req, res) => {
+      let body = ''
+      req.on('data', (chunk) => {
+        body += chunk
+      })
+      req.on('end', () => {
+        received.push(JSON.parse(body))
+        res.setHeader('content-type', 'application/json')
+        res.end('{"ok":true,"result":{"message_id":123}}')
+      })
+    },
+  )
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const request = https.default.request
+  let expectedProxy = false
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('unexpected native fetch')
+  })
+  t.mock.method(https.default, 'request', (options, callback) => {
+    assert.equal(options.hostname, 'api.telegram.org')
+    if (expectedProxy) {
+      assert.equal(options.agent.constructor.name, 'HttpsProxyAgent')
+    } else {
+      assert.equal(options.agent.options.family, 4)
+    }
+    // Exercise real TLS and node-fetch body handling without contacting Telegram
+    // or the configured proxy; only the destination changes in this fixture.
+    return request(
+      {
+        ...options,
+        hostname: '127.0.0.1',
+        port: server.address().port,
+        agent: false,
+        rejectUnauthorized: false,
+      },
+      callback,
+    )
+  })
+  try {
+    for (const proxy_url of ['', 'http://127.0.0.1:12345']) {
+      expectedProxy = Boolean(proxy_url)
+      const out = await sendTelegramMessage(
+        { telegram: { bot_token: '123:test-token', chat_id: '42', proxy_url } },
+        { text: 'network delivery' },
+        { skipRateLimit: true },
+      )
+      assert.deepEqual(out.message_ids, [123])
+    }
+    assert.equal(received.length, 2)
+    assert.ok(received.every((body) => body.chat_id === '42' && body.text === 'network delivery'))
+  } finally {
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('Telegram response body failures are reported without leaking the bot token', async () => {
+  await assert.rejects(
+    sendTelegramNotify(
+      { telegram: { bot_token: '123:secret-token', chat_id: '42' } },
+      { text: 'delivery' },
+      {
+        fetch: async (_url, options) => {
+          assert.equal(options.timeout, 10_000)
+          return {
+            ok: true,
+            status: 200,
+            text: async () => {
+              throw new Error('response timeout bot123:secret-token')
+            },
+          }
+        },
+      },
+    ),
+    (error) => {
+      assert.match(error.message, /response timeout/)
+      assert.doesNotMatch(error.message, /secret-token/)
+      return true
+    },
+  )
+})
+
+test('Telegram network failures preserve safe nested connection causes', async () => {
+  for (const cause of [
+    { code: 'UND_ERR_CONNECT_TIMEOUT' },
+    { code: 'ETIMEDOUT', errors: [{ code: 'ENETUNREACH' }, { code: 'ETIMEDOUT' }] },
+  ]) {
+    await assert.rejects(
+      sendTelegramNotify(
+        { telegram: { bot_token: '123:secret-token', chat_id: '42' } },
+        { text: 'delivery' },
+        {
+          fetch: async () => {
+            throw new TypeError('fetch failed bot123:secret-token', { cause })
+          },
+        },
+      ),
+      (error) => {
+        assert.match(error.message, new RegExp(cause.code))
+        if (cause.errors) assert.match(error.message, /ENETUNREACH/)
+        assert.doesNotMatch(error.message, /secret-token/)
+        return true
+      },
+    )
+  }
+})
+
+// GET /api/panel/notify/efficiency and /api/panel/notify/deliveries read their
+// query string from the panel handler's parsed URL; both used to reference an
+// undeclared `u` and threw ReferenceError on every call.
+function panelWith(notifyMonitor) {
+  let response = null
+  const panel = createPanelHandler({
+    cfg: { paths: {} },
+    routingConfig: { notify: {} },
+    notifyMonitor,
+    requireAuth(req) {
+      req.panelUser = 'operator'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, body) {
+      response = { status, body }
+    },
+  })
+  return async (pathAndQuery) => {
+    response = null
+    await panel({ method: 'GET', headers: {}, url: pathAndQuery }, {}, new URL(pathAndQuery, 'http://localhost'))
+    return response
+  }
+}
+
+test('notify efficiency passes the range query to the monitor', async () => {
+  const ranges = []
+  const get = panelWith({
+    getEfficiency(range) {
+      ranges.push(range)
+      return { range, totals: { sent: 3 } }
+    },
+  })
+  const withRange = await get('/api/panel/notify/efficiency?range=7d')
+  assert.equal(withRange.status, 200)
+  assert.deepEqual(withRange.body, { ok: true, data: { range: '7d', totals: { sent: 3 } } })
+  const defaulted = await get('/api/panel/notify/efficiency')
+  assert.equal(defaulted.status, 200)
+  assert.deepEqual(ranges, ['7d', '24h'])
+})
+
+test('notify deliveries passes every filter and the cursor to the monitor', async () => {
+  const calls = []
+  const get = panelWith({
+    listDeliveries(filter) {
+      calls.push(filter)
+      return { items: [{ id: 1 }], next_cursor: 'c2', has_more: true }
+    },
+  })
+  const res = await get('/api/panel/notify/deliveries?decision=sent&category=slot&channel=telegram&limit=20&cursor=c1')
+  assert.equal(res.status, 200)
+  assert.deepEqual(res.body.data, { items: [{ id: 1 }], next_cursor: 'c2', has_more: true })
+  assert.deepEqual(calls, [{ decision: 'sent', category: 'slot', channel: 'telegram', limit: 20, cursor: 'c1' }])
+  await get('/api/panel/notify/deliveries')
+  assert.deepEqual(calls[1], { decision: '', category: '', channel: '', limit: 50, cursor: '' })
+})
+
+test('quiet-hour suppressed incident fires once after DND ends, snapshot works without slot_identities + upstream_type, and deliveries cursor preserves same-tick rows', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const { createNoiseEngine } = await import('../../src/lib/admin/notify/noise-engine.mjs')
+  const { collectOperationalSnapshot, queryPeriodStats, queryTodayRevokedByPlatform } = await import(
+    '../../src/lib/admin/notify/snapshot.mjs'
+  )
+  const { NotifyAuditRepo } = await import('../../src/lib/db/repos/notify-audit-repo.mjs')
+
+  // 1. Quiet hours: steady-state P1 suppressed during 00:00-08:00 CST must still fire at 08:05 CST, then dedup
+  const engine = createNoiseEngine()
+  const quietCfg = {
+    timezone: 'Asia/Shanghai',
+    cooldown_sec: 1800,
+    anti_noise: {
+      debounce_sec: 60,
+      aggregate_window_sec: 0,
+      escalation_multiplier: 1.5,
+      quiet_hours: { enabled: true, start: '00:00', end: '08:00', allow_p0: true },
+    },
+  }
+  const diskSig = {
+    fingerprint: 'host_disk:local',
+    event_type: 'server_resource_high',
+    severity: 'p1',
+    platform: 'system',
+    title: '主机磁盘高水位 · local',
+    value: 88,
+    debounce_sec: 60,
+    cooldown_sec: 3600,
+  }
+  const tQuiet0 = Date.parse('2026-12-02T18:00:00Z') // 02:00 CST
+  const qDebounce = engine.evaluate([diskSig], { cfg: quietCfg, now: tQuiet0 })
+  assert.equal(qDebounce.sendBatches.length, 0)
+  assert.equal(qDebounce.decisions[0].decision, 'suppressed_debounce')
+
+  const qSuppressed1 = engine.evaluate([diskSig], { cfg: quietCfg, now: tQuiet0 + 70_000 })
+  assert.equal(qSuppressed1.sendBatches.length, 0)
+  assert.equal(qSuppressed1.decisions[0].decision, 'suppressed_quiet_hours')
+
+  // Still inside quiet hours -> remains suppressed_quiet_hours (not mislabeled suppressed_dedup)
+  const qSuppressed2 = engine.evaluate([diskSig], { cfg: quietCfg, now: tQuiet0 + 130_000 })
+  assert.equal(qSuppressed2.sendBatches.length, 0)
+  assert.equal(qSuppressed2.decisions[0].decision, 'suppressed_quiet_hours')
+
+  // 08:05 CST (00:05Z) -> quiet hours ended, steady-state alert must fire once!
+  const tAfterQuiet = Date.parse('2026-12-03T00:05:00Z')
+  const qWakeFire = engine.evaluate([diskSig], { cfg: quietCfg, now: tAfterQuiet })
+  assert.equal(qWakeFire.sendBatches.length, 1, 'steady-state incident held back by quiet hours must fire after DND')
+  assert.equal(qWakeFire.sendBatches[0].events[0].fingerprint, 'host_disk:local')
+
+  // Subsequent post-quiet tick deduplicates normally
+  const qPostDedup = engine.evaluate([diskSig], { cfg: quietCfg, now: tAfterQuiet + 60_000 })
+  assert.equal(qPostDedup.sendBatches.length, 0)
+  assert.equal(qPostDedup.decisions[0].decision, 'suppressed_dedup')
+
+  // 2. Snapshot without slot_identities / credential_lifecycles + upstream_type attribution
+  const dbNoSlotIdent = new DatabaseSync(':memory:')
+  dbNoSlotIdent.exec(`
+    CREATE TABLE usage_logs (
+      id TEXT PRIMARY KEY, created_at TEXT, vm_id TEXT, model TEXT, upstream_type TEXT,
+      status INTEGER, upstream_status INTEGER, error_code TEXT, total_cost REAL
+    );
+    CREATE TABLE request_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, attempt_no INTEGER,
+      vm_id TEXT, model TEXT, started_at TEXT, upstream_status INTEGER
+    );
+  `)
+  const nowSnap = Date.parse('2026-12-03T04:00:00Z')
+  const sinceIso = '2026-12-02T16:00:00.000Z'
+  // Custom model names routed via API channels attributed via upstream_type
+  dbNoSlotIdent
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run('u1', '2026-12-03T03:59:30.000Z', 'channel:oai-1', 'deepseek-r1', 'openai', 200, 200, null, 1.25)
+  dbNoSlotIdent
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run('u2', '2026-12-03T03:59:40.000Z', 'channel:gem-1', 'custom-flash', 'gemini', 200, 200, null, 0.75)
+  dbNoSlotIdent
+    .prepare(`INSERT INTO usage_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run('u3', '2026-12-03T03:59:50.000Z', 'vm-01', 'claude-sonnet-4-6', 'anthropic', 400, 400, null, 0.5)
+  dbNoSlotIdent
+    .prepare(
+      `INSERT INTO request_attempts (request_id, attempt_no, vm_id, model, started_at, upstream_status) VALUES ('r1', 1, 'vm-01', 'claude-sonnet-4-6', '2026-12-03T03:59:50.000Z', 400)`,
+    )
+    .run()
+  dbNoSlotIdent
+    .prepare(
+      `INSERT INTO request_attempts (request_id, attempt_no, vm_id, model, started_at, upstream_status) VALUES ('r2', 2, 'vm-02', 'claude-sonnet-4-6', '2026-12-03T03:59:51.000Z', 400)`,
+    )
+    .run()
+
+  assert.equal(queryTodayRevokedByPlatform({ db: dbNoSlotIdent, dayStartIso: sinceIso }), null)
+  const syncStats = queryPeriodStats({ db: dbNoSlotIdent, sinceIso, label: '今日' })
+  assert.equal(syncStats.requests_total, 3)
+  assert.deepEqual(syncStats.requests_by_platform, { anthropic: 1, openai: 1, google: 1 })
+  assert.deepEqual(syncStats.cost_by_platform, { anthropic: 0.5, openai: 1.25, google: 0.75 })
+  assert.equal(syncStats.anthropic_400.risk_audit, 1)
+  assert.equal(syncStats.anthropic_400.upstream_total, 2)
+
+  const asyncSnap = await collectOperationalSnapshot({
+    db: dbNoSlotIdent,
+    now: nowSnap,
+    includeLongPeriods: true,
+    cfg: { timezone: 'Asia/Shanghai', thresholds: { anthropic_400_window_min: 5 } },
+  })
+  assert.equal(asyncSnap.periods.daily.requests_total, 3)
+  assert.equal(asyncSnap.periods.weekly.requests_total, 3)
+  assert.equal(asyncSnap.periods.monthly.requests_total, 3)
+  assert.deepEqual(asyncSnap.rpm.by_platform, { anthropic: 1, openai: 1, google: 1 })
+  assert.equal(asyncSnap.anthropic_400_recent.upstream_total, 2)
+  dbNoSlotIdent.close()
+
+  // 3. NotifyAuditRepo.listDeliveries composite cursor preserves all rows sharing identical created_at
+  const auditDb = new DatabaseSync(':memory:')
+  const migSql = fs.readFileSync(path.resolve('src/lib/db/migrations/080_notify_audit.sql'), 'utf8')
+  auditDb.exec(migSql)
+  const repo = new NotifyAuditRepo(auditDb)
+  const sameTs = '2026-12-03T10:00:00.000Z'
+  for (const id of ['deliv-1', 'deliv-2', 'deliv-3', 'deliv-4', 'deliv-5']) {
+    repo.recordDelivery({
+      id,
+      created_at: sameTs,
+      category: 'incident',
+      event_type: 'platform_pool_low',
+      severity: 'p1',
+      platform: 'anthropic',
+      fingerprint: `fp:${id}`,
+      decision: 'suppressed_debounce',
+      channel: 'all',
+    })
+  }
+  const collectedIds = []
+  let cursor = ''
+  while (true) {
+    const page = repo.listDeliveries({ limit: 2, cursor })
+    collectedIds.push(...page.items.map((x) => x.id))
+    if (!page.has_more) break
+    cursor = page.next_cursor
+  }
+  assert.deepEqual(collectedIds, ['deliv-5', 'deliv-4', 'deliv-3', 'deliv-2', 'deliv-1'])
+  auditDb.close()
+})
+
+test('period stats read the real migrated usage_logs schema (created_at, not ts)', async () => {
+  // Earlier cases build usage_logs by hand; this one runs every migration so a
+  // column rename in the real schema cannot hide behind a hand-made table.
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { queryPeriodStats, queryPeriodStatsAsync } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-real-schema-'))
+  const db = createDatabase({ dataDir: tmp })
+  try {
+    const at = (minutesAgo) => new Date(Date.parse('2026-12-03T04:00:00Z') - minutesAgo * 60_000).toISOString()
+    const insert = db.prepare(
+      'INSERT INTO usage_logs (id, request_id, model, vm_id, status, created_at, total_cost, upstream_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    insert.run('r1', 'q1', 'claude-opus-5-5', 'vm-01', 200, at(5), 1, null)
+    insert.run('r2', 'q2', 'gemini-4-neon', 'gemini:acc1', 200, at(10), 2, null)
+    insert.run('r3', 'q3', 'custom-model-x', '', 502, at(20), 0, 'openai')
+    insert.run('r4', 'q4', 'claude-opus-5-5', 'vm-02', 200, at(180), 3, null) // before the window
+    const sinceIso = at(60)
+    for (const stats of [queryPeriodStats({ db, sinceIso }), await queryPeriodStatsAsync({ db, sinceIso })]) {
+      assert.equal(stats.requests_total, 3)
+      assert.deepEqual(stats.requests_by_platform, { anthropic: 1, openai: 1, google: 1 })
+      assert.equal(stats.cost_total, 3)
+    }
+  } finally {
+    db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('quota notify config normalizes scope, pool mode, thresholds, and independent event switches', () => {
+  const n = normalizeNotifyConfig({
+    quota_scope: 'invalid',
+    pool_quota_mode: 'unknown',
+    pool_quota_ratio_pct: 500,
+    pool_quota_min_available: 0,
+  })
+  assert.equal(n.quota_scope, 'all')
+  assert.equal(n.pool_quota_mode, 'exhausted')
+  assert.equal(n.pool_quota_ratio_pct, 100)
+  assert.equal(n.pool_quota_min_available, 1)
+  assert.equal(n.events.account_quota_5h, false)
+  assert.equal(n.events.account_quota_7d, false)
+  assert.equal(n.events.account_quota_5h_recovered, false)
+  assert.equal(n.events.account_quota_7d_recovered, false)
+  assert.equal(n.events.pool_quota_5h, true)
+  assert.equal(n.events.pool_quota_7d, true)
+  assert.equal(n.events.pool_quota_5h_recovered, true)
+  assert.equal(n.events.pool_quota_7d_recovered, true)
+
+  const custom = normalizeNotifyConfig({
+    quota_scope: 'hard_only',
+    pool_quota_mode: 'ratio',
+    pool_quota_ratio_pct: 60,
+    pool_quota_min_available: 3,
+    events: { account_quota_5h: true, pool_quota_7d: false },
+  })
+  assert.equal(custom.quota_scope, 'hard_only')
+  assert.equal(custom.pool_quota_mode, 'ratio')
+  assert.equal(custom.pool_quota_ratio_pct, 60)
+  assert.equal(custom.pool_quota_min_available, 3)
+  assert.equal(custom.events.account_quota_5h, true)
+  assert.equal(custom.events.pool_quota_7d, false)
+})
+
+test('single account 5h/7d quota limit and recovery respect quota_scope and independent switches', () => {
+  const okVm = {
+    id: 'vm-1',
+    email: 'a@example.com',
+    has_token: true,
+    availability: { key: 'ok', usable: true, accept: true, text: '可用' },
+  }
+  const safety5hVm = {
+    id: 'vm-1',
+    email: 'a@example.com',
+    has_token: true,
+    utilization_5h: 0.92,
+    availability: {
+      key: 'quota',
+      usable: true,
+      accept: false,
+      text: '5h 限制',
+      reason: 'quota_5h_safety',
+      window: '5h',
+      until: Date.parse('2026-12-03T12:00:00Z'),
+    },
+  }
+  const hard7dVm = {
+    id: 'vm-1',
+    email: 'a@example.com',
+    has_token: true,
+    utilization_7d: 1,
+    availability: {
+      key: 'quota',
+      usable: true,
+      accept: false,
+      text: '7d 限制',
+      reason: 'quota_7d_header',
+      window: '7d',
+      until: Date.parse('2026-12-08T00:00:00Z'),
+    },
+  }
+  const prev = summarizePoolAvailability([okVm])
+  const nextSafety5h = summarizePoolAvailability([safety5hVm])
+  const nextHard7d = summarizePoolAvailability([hard7dVm])
+
+  const allCfg = normalizeNotifyConfig({
+    quota_scope: 'all',
+    events: {
+      account_quota_5h: true,
+      account_quota_7d: true,
+      account_quota_5h_recovered: true,
+      account_quota_7d_recovered: true,
+    },
+  })
+  const ev5h = detectPoolNotifyEvents(prev, nextSafety5h, allCfg)
+  assert.deepEqual(
+    ev5h.map((e) => e.type),
+    ['account_quota_5h'],
+  )
+  assert.equal(ev5h[0].quota_mode, 'safety')
+  assert.equal(ev5h[0].utilization_pct, 92)
+  const msg = formatNotifyMessage(ev5h[0], nextSafety5h, allCfg)
+  assert.match(msg.text, /账号触达 5h 额度上限/)
+  assert.match(msg.text, /安全线限制/)
+
+  const hardOnlyCfg = normalizeNotifyConfig({
+    quota_scope: 'hard_only',
+    events: { account_quota_5h: true, account_quota_7d: true },
+  })
+  assert.deepEqual(detectPoolNotifyEvents(prev, nextSafety5h, hardOnlyCfg), [])
+  assert.deepEqual(
+    detectPoolNotifyEvents(prev, nextHard7d, hardOnlyCfg).map((e) => e.type),
+    ['account_quota_7d'],
+  )
+
+  const rec5h = detectPoolNotifyEvents(nextSafety5h, prev, allCfg)
+  assert.deepEqual(
+    rec5h.map((e) => e.type),
+    ['account_quota_5h_recovered'],
+  )
+})
+
+test('group pool 5h/7d quota limit and recovery support exhausted, ratio, and min_available modes', () => {
+  const mkVm = (id, limitedWin = null) => ({
+    id,
+    has_token: true,
+    availability: limitedWin
+      ? {
+          key: 'quota',
+          usable: true,
+          accept: false,
+          text: `${limitedWin} 限制`,
+          reason: `quota_${limitedWin}_header`,
+          window: limitedWin,
+          until: Date.parse('2026-12-03T15:00:00Z'),
+        }
+      : { key: 'ok', usable: true, accept: true, text: '可用' },
+  })
+  const pools = [{ id: 'pool-1', name: '主力池', slug: 'main', member_ids: ['vm-1', 'vm-2'] }]
+  const healthy = { ...summarizePoolAvailability([mkVm('vm-1'), mkVm('vm-2')]), pools }
+  const halfLimited = { ...summarizePoolAvailability([mkVm('vm-1', '5h'), mkVm('vm-2')]), pools }
+  const allLimited = { ...summarizePoolAvailability([mkVm('vm-1', '5h'), mkVm('vm-2', '5h')]), pools }
+
+  const exhaustedCfg = normalizeNotifyConfig({ pool_quota_mode: 'exhausted' })
+  assert.deepEqual(detectPoolNotifyEvents(healthy, halfLimited, exhaustedCfg), [])
+  const exhaustedEv = detectPoolNotifyEvents(halfLimited, allLimited, exhaustedCfg)
+  assert.deepEqual(
+    exhaustedEv.map((e) => e.type),
+    ['pool_quota_5h'],
+  )
+  assert.equal(exhaustedEv[0].pool_name, '主力池')
+  assert.match(formatNotifyMessage(exhaustedEv[0], allLimited, exhaustedCfg).text, /分组池 主力池/)
+
+  const recoveredEv = detectPoolNotifyEvents(allLimited, halfLimited, exhaustedCfg)
+  assert.deepEqual(
+    recoveredEv.map((e) => e.type),
+    ['pool_quota_5h_recovered'],
+  )
+
+  const ratioCfg = normalizeNotifyConfig({ pool_quota_mode: 'ratio', pool_quota_ratio_pct: 50 })
+  assert.deepEqual(
+    detectPoolNotifyEvents(healthy, halfLimited, ratioCfg).map((e) => e.type),
+    ['pool_quota_5h'],
+  )
+
+  const minCfg = normalizeNotifyConfig({ pool_quota_mode: 'min_available', pool_quota_min_available: 2 })
+  assert.deepEqual(
+    detectPoolNotifyEvents(healthy, halfLimited, minCfg).map((e) => e.type),
+    ['pool_quota_5h'],
+  )
+})
+
+test('quota notify cooldown is scoped per account and per group pool', async () => {
+  const sent = []
+  let now = 1_700_000_000_000
+  let step = 0
+  const mkVm = (id, limited) => ({
+    id,
+    has_token: true,
+    availability: limited
+      ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+      : { key: 'ok', usable: true, accept: true, text: '可用' },
+  })
+  const monitor = createNotifyMonitor({
+    now: () => now,
+    config: {
+      enabled: true,
+      cooldown_sec: 300,
+      events: {
+        digest: false,
+        account_quota_5h: true,
+        pool_quota_5h: false,
+      },
+    },
+    snapshot: () => {
+      step += 1
+      if (step === 1) return summarizePoolAvailability([mkVm('vm-a', false), mkVm('vm-b', false)])
+      if (step === 2) return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', false)])
+      return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', true)])
+    },
+    send: async (_msg, event) => {
+      sent.push(`${event.type}:${event.id}`)
+      return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+    },
+  })
+
+  await monitor.runOnce()
+  now += 10_000
+  await monitor.runOnce()
+  now += 10_000
+  await monitor.runOnce()
+  assert.deepEqual(sent, ['account_quota_5h:vm-a', 'account_quota_5h:vm-b'])
+})
+
+test('createSchedulerPoolSnapshot uses real migrated SQLite SchedulerPoolsRepo.list(), logs errors, and fires pool_quota_5h through monitor', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-pool-snap-'))
+  try {
+    openDatabase({ dataDir: tmpDir })
+    const poolsRepo = new SchedulerPoolsRepo()
+    const auditRepo = new NotifyAuditRepo()
+
+    const enabledPool = poolsRepo.insert({ id: 'pool-prod', name: '生产主力池', slug: 'prod-main', enabled: true })
+    poolsRepo.setMembers(enabledPool.id, [
+      { node_type: 'codex_vm', node_id: 'vm-1', enabled: true },
+      { node_type: 'claude_vm', node_id: 'vm-2', enabled: true },
+      { node_type: 'codex_vm', node_id: 'vm-disabled', enabled: false },
+      { node_type: 'gemini_env', node_id: 'gem-1', enabled: true },
+    ])
+    const disabledPool = poolsRepo.insert({ id: 'pool-off', name: '停用池', slug: 'disabled', enabled: false })
+    poolsRepo.setMembers(disabledPool.id, [{ node_type: 'codex_vm', node_id: 'vm-1', enabled: true }])
+
+    const poolSnapshot = createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo())
+    const snap = poolSnapshot()
+    assert.deepEqual(snap, [
+      {
+        id: 'pool-prod',
+        name: '生产主力池',
+        slug: 'prod-main',
+        member_ids: ['vm-1', 'vm-2'],
+      },
+    ])
+
+    // Verify server.mjs wires createSchedulerPoolSnapshot into createNotifyMonitor
+    const serverSrc = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+    assert.match(serverSrc, /poolSnapshot:\s*createSchedulerPoolSnapshot\(\(\)\s*=>\s*new SchedulerPoolsRepo\(\)\)/)
+
+    // Verify catch logs error instead of silently swallowing it
+    const logged = []
+    const brokenSnap = createSchedulerPoolSnapshot(
+      () => ({
+        list() {
+          throw new Error('db_pool_list_boom')
+        },
+      }),
+      {
+        log: (...args) => logged.push(args.join(' ')),
+      },
+    )
+    assert.deepEqual(brokenSnap(), [])
+    assert.equal(logged.length, 1)
+    assert.match(logged[0], /poolSnapshot failed.*db_pool_list_boom/)
+
+    // Drive createNotifyMonitor over 2 ticks with real SchedulerPoolsRepo + real NotifyAuditRepo
+    const sent = []
+    let step = 0
+    let now = 1_700_000_000_000
+    const mkVm = (id, limited) => ({
+      id,
+      has_token: true,
+      availability: limited
+        ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+        : { key: 'ok', usable: true, accept: true, text: '可用' },
+    })
+    const monitor = createNotifyMonitor({
+      now: () => now,
+      auditRepo,
+      poolSnapshot,
+      config: {
+        enabled: true,
+        cooldown_sec: 300,
+        pool_quota_mode: 'exhausted',
+        events: {
+          digest: false,
+          pool_empty: false,
+          pool_low: false,
+          account_quota_5h: false,
+          pool_quota_5h: true,
+        },
+      },
+      snapshot: () => {
+        step += 1
+        return summarizePoolAvailability([mkVm('vm-1', step >= 2), mkVm('vm-2', step >= 2)])
+      },
+      send: async (_msg, event) => {
+        sent.push(`${event.type}:${event.pool_id}`)
+        return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+      },
+    })
+
+    await monitor.runOnce()
+    now += 60_000
+    await monitor.runOnce()
+    assert.deepEqual(sent, ['pool_quota_5h:pool-prod'])
+
+    const audits = auditRepo.listDeliveries({ limit: 10 }).items || []
+    assert.ok(
+      audits.some((row) => row.fingerprint === 'pool_quota_5h:pool-prod'),
+      `expected pool-scoped audit fingerprint, got: ${JSON.stringify(audits.map((r) => r.fingerprint))}`,
+    )
+  } finally {
+    closeDatabase()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('quota limit notifications are edge-triggered even after cooldown expires while staying limited', async () => {
+  const sent = []
+  let now = 1_700_000_000_000
+  let step = 0
+  const mkVm = (id, limited) => ({
+    id,
+    has_token: true,
+    availability: limited
+      ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+      : { key: 'ok', usable: true, accept: true, text: '可用' },
+  })
+  const pools = [{ id: 'pool-edge', name: '边沿测试池', slug: 'edge', member_ids: ['vm-1'] }]
+  const monitor = createNotifyMonitor({
+    now: () => now,
+    poolSnapshot: () => pools,
+    config: {
+      enabled: true,
+      cooldown_sec: 30,
+      pool_quota_mode: 'exhausted',
+      events: {
+        digest: false,
+        pool_empty: false,
+        pool_low: false,
+        account_quota_5h: true,
+        pool_quota_5h: true,
+      },
+    },
+    snapshot: () => {
+      step += 1
+      // Tick 1: healthy; Tick 2 & Tick 3: stays limited past cooldown
+      return summarizePoolAvailability([mkVm('vm-1', step >= 2)])
+    },
+    send: async (_msg, event) => {
+      sent.push(`${event.type}:${event.id || event.pool_id}`)
+      return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+    },
+  })
+
+  await monitor.runOnce()
+  now += 60_000
+  await monitor.runOnce()
+  // Advance well past cooldown_sec (30s) while state stays limited -> must NOT resend
+  now += 600_000
+  await monitor.runOnce()
+  assert.deepEqual(sent, ['account_quota_5h:vm-1', 'pool_quota_5h:pool-edge'])
+})
+
+test('group pool quota cooldown and audit fingerprints are isolated per pool_id', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-dual-pool-'))
+  try {
+    openDatabase({ dataDir: tmpDir })
+    const auditRepo = new NotifyAuditRepo()
+    const sent = []
+    let now = 1_700_000_000_000
+    let step = 0
+    const mkVm = (id, limited) => ({
+      id,
+      has_token: true,
+      availability: limited
+        ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+        : { key: 'ok', usable: true, accept: true, text: '可用' },
+    })
+    const pools = [
+      { id: 'pool-a', name: 'A池', slug: 'pool-a', member_ids: ['vm-a'] },
+      { id: 'pool-b', name: 'B池', slug: 'pool-b', member_ids: ['vm-b'] },
+    ]
+    const monitor = createNotifyMonitor({
+      now: () => now,
+      auditRepo,
+      poolSnapshot: () => pools,
+      config: {
+        enabled: true,
+        cooldown_sec: 300,
+        pool_quota_mode: 'exhausted',
+        events: {
+          digest: false,
+          pool_empty: false,
+          pool_low: false,
+          account_quota_5h: false,
+          pool_quota_5h: true,
+        },
+      },
+      snapshot: () => {
+        step += 1
+        if (step === 1) return summarizePoolAvailability([mkVm('vm-a', false), mkVm('vm-b', false)])
+        if (step === 2) return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', false)])
+        return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', true)])
+      },
+      send: async (_msg, event) => {
+        sent.push(`${event.type}:${event.pool_id}`)
+        return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+      },
+    })
+
+    await monitor.runOnce()
+    now += 10_000
+    await monitor.runOnce()
+    // Still inside 300s cooldown of pool-a; pool-b must fire independently
+    now += 10_000
+    await monitor.runOnce()
+    assert.deepEqual(sent, ['pool_quota_5h:pool-a', 'pool_quota_5h:pool-b'])
+
+    const fingerprints = new Set((auditRepo.listDeliveries({ limit: 10 }).items || []).map((row) => row.fingerprint))
+    assert.ok(fingerprints.has('pool_quota_5h:pool-a'))
+    assert.ok(fingerprints.has('pool_quota_5h:pool-b'))
+  } finally {
+    closeDatabase()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 })

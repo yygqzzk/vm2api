@@ -57,7 +57,7 @@ export function gatewayRetryDecision(result, { stateBound = false } = {}) {
   if (
     error &&
     [500, 502, 503, 529].includes(status) &&
-    /^(server_error|provider_error|upstream_error|overloaded_error|internal_error|no_capacity|overloaded|codex_kernel_unavailable|account_pool_exhausted|pool_overloaded|pool_unavailable|pool_rate_limited|quota_exhausted|websocket_connection_limit_reached)$/.test(
+    /^(server_error|provider_error|upstream_error|overloaded_error|server_is_overloaded|internal_error|no_capacity|overloaded|codex_kernel_unavailable|account_pool_exhausted|pool_overloaded|pool_unavailable|pool_rate_limited|quota_exhausted|websocket_connection_limit_reached)$/.test(
       code,
     )
   )

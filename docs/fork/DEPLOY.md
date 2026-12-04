@@ -4,21 +4,13 @@
 
 ## 行为边界
 
-仅原生 **Responses + stream=true** 提前下发上游真实的 `response.created` / `response.in_progress`，要求带有效 response id、没有错误且状态为 `in_progress`（或未提供状态）。不合成心跳冒充首包。
+Codex HTTP 流式 Responses 收到输出事件或完成、未完成终态时释放缓冲的生命周期事件。输出前收到明确过载拒绝可按预算重试。上游已创建响应后断线时，网关返回 `outcome-unknown`。显式 `previous_response_id` 的请求只可在原账号重试。
 
-- `first_byte_ms`：第一个上游协议事件；`first_token_ms`：首段实际生成内容（文字/推理/工具）；new-api 的 `frt` 包含自身排队、网络与反代耗时，首包提前不代表模型更快出字。
-- Claude、非流式 JSON、Chat/Anthropic 转换、闭源内核、模型选择、推理强度、凭证与指纹均保持上游原行为。
-- **代价：** 真实 lifecycle 首包一旦下发即算已提交，之后失败不能静默换号或重放；未发首包的 HTTP 错误按原逻辑处理，下游须处理流内错误和无 `completed` 的中断。
+原生 WebSocket 收到有效的 `response.created` 或 `response.in_progress` 时立即转发 response ID，供 `response.interrupt` 和后续轮次使用。
 
-## 上游接入点与策略模块
+`first_byte_ms` 计到首个上游协议事件，`first_token_ms` 计到实际生成内容。HTTP Responses 用 `X-Vm2api-Lifecycle-Hold-Ms` 将本次成功交付尝试的缓冲时长传给 new-api 校准首包日志。
 
-策略集中在 `src/lib/transport/codex-stream-policy.mjs`，回归测试在 `test/unit/fork-codex-stream.test.mjs`，部署文件在 `deploy/fork/`。上游仅保留 3 个接入点：
-
-1. `src/lib/protocol/handle-codex.mjs`：仅原生流式 Responses 启用提前下发。
-2. `src/lib/transport/codex-kernel-client.mjs`：选择 Codex 专用提交条件。
-3. `src/lib/transport/go-worker-client.mjs`：允许传入提交条件，默认条件不变。
-
-不同步覆盖 `src/config/routing.json`，不修改作者 tag，不 fork 整套调度器或运行时热补丁源码。
+提交条件见 `src/lib/transport/codex-kernel-client.mjs`，回归入口是 `test/unit/fork-codex-stream.test.mjs`。
 
 ## 构建与本机隔离验证
 
@@ -28,7 +20,7 @@
   docker build --platform linux/amd64 -f Dockerfile \
     --label org.opencontainers.image.source=https://github.com/yygqzzk/vm2api \
     --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
-    --label io.vm2api.fork.feature=codex-early-sse \
+    --label io.vm2api.fork.feature=codex-overload-failover \
     -t "local/vm2api:fork-$REV" .
   ```
 - **本机隔离运行（不挂载本机 Docker socket，不导入线上账号，只能验控制面与模拟内核 HTTP/SSE 链路）：**

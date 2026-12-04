@@ -6,13 +6,14 @@
 2. **`websocket_connection_limit_reached`（400）**：上游 WebSocket 连接达 60 分钟上限时返回 HTTP 400，原逻辑直接报 400 给客户端，既不在池内换号，也会触发 `new-api` 遇到 400 停止外层重试。
 3. **同会话 FIFO 排队超时（`session_queue_timeout`）与池准入拒绝**：未触发上游执行即返回 429，原 `POOL_ADMISSION_ERRORS` 未包含 `session_queue_timeout` / `session_queue_full` / `session_node_busy`，导致 `new-api` 收到 `never`。
 
-## 当前处理策略（v1.5.014 合并后）
+## 当前处理策略（v1.5.089）
 
-- **保持上游调度核心与默认配置零改动**：`scheduler/`、`scheduler-runtime.mjs` 与 `src/config/routing.json` 完整对齐上游 `v1.5.014`，已移除 `memoryLane`（`VM2API_CODEX_MEMORY_LANE`）、`CodexHistory` 自动增量 WS 续接以及 `quotaReplayBlocked` 拦截；出站仅针对原生流式 `/v1/responses` 保留 `codex-early-sse`（`forwardLifecycle`，不加固定缓冲延时），并可通过上游已有的 `client_first_write_ms` 与 `first_release_type` 观测实际首包释放；入站保留 `stripIncompatibleCodexMessageIds`、WS 首帧结构化错误归一、切槽剥离 `x-codex-turn-state`、`websocket_connection_limit_reached` 传输层跨号转移与外层 `new-api` 网关重试头。
+- **HTTP Responses 提交与重试**：延迟释放 `response.created`，到首个 `response.output_*` 或正常终态才交付。输出前收到 `server_is_overloaded` 可在预算内重试同号或改选账号。普通调用方在号池耗尽时收到 HTTP 429，允许外层切换时带 `X-Vm2api-Retry: next-channel`。已受理后断线或发生传输超时的请求返回 `outcome-unknown`，显式续接 ID 只发往原账号。
+- **计时与原生 WS**：HTTP SSE 成功提交时通过 `X-Vm2api-Lifecycle-Hold-Ms` 传递本次尝试从首个协议事件到提交的毫秒数。原生 WS 提前交付有效 response ID 以支持软中断和续接。
 - **WS 首帧结构化错误归一**：`normalizeCodexWsFirstEventError` 在 `classifyCodexFailure` 与 `ingestCodexHop` 之前运行，仅依据结构化错误码和 `upstreamError.stage === 'websocket_first_event'` 识别（不匹配普通 400 文案）：
   - `usage_limit_reached` / `insufficient_quota` → 归一为 `429`（标记 `accountQuotaRejected: true`），记录账号冷却并传递 `retry_after_sec`，随后由 `classifyCodexFailure` + `switchCodexNode` 在当前请求内自动换号。
   - `rate_limit_exceeded` / `too_many_requests`（或 WS `status === 429`）→ 归一为 `429` 并自动冷却换号。
-  - WS 首帧 `server_error` / `internal_error` / `overloaded` / `service_unavailable` 或 `status >= 500` → 归一为 `500–599`（默认 `503`），触发同账号重试与跨号故障转移。
+  - WS 首帧 `server_error` / `internal_error` / `overloaded` / `service_unavailable` / `service_unavailable_error` / `server_is_overloaded` 或 `status >= 500` → 归一为 `500–599`（默认 `503`），触发同账号重试与跨号故障转移。
   - `websocket_connection_limit_reached` → 在 `classifyCodexFailure` 中视为可跨号转移的 `transport` 错误（不冷却原账号）；若所有可用槽位均失败且未向客户端输出，对外按 `503`（非诊断用户按 `rewriteClient503To429` 重写为 `429`）并携带 `X-Vm2api-Retry: next-channel`。
 - **跨槽切换剥离 `x-codex-turn-state`**：在 `switches > 0 || activeStoodIn` 时从出站请求头删除 `x-codex-turn-state`，避免新槽位继承旧槽位状态令牌；`stateBound` 仅包含 `previous_response_id` 与管理员 pin，不再因 `x-codex-turn-state` 或 `reasoning.encrypted_content` 阻塞池内换号或外层重试。
 - **准入阶段外层重试**：`POOL_ADMISSION_ERRORS` 新增 `session_queue_timeout`、`session_queue_full`、`session_node_busy`、`pool_overloaded`、`no_capacity`，在未锁定 `previous_response_id` / `pin` 时向 `new-api` 发出 `X-Vm2api-Retry: next-channel`。若希望 Codex Desktop 同会话无状态子代理并发请求不排队，可在面板路由配置开启上游 v1.5.013 新增的 `routing.codex.skip_session_gate: true`（默认 `false`）。

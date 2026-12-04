@@ -2,14 +2,14 @@
 services:
   vm2api:
     platform: linux/amd64
-    image: local/vm2api:fork-early-sse
+    image: local/vm2api:fork-overload-failover
     build:
       context: ../..
       dockerfile: Dockerfile
       labels:
         org.opencontainers.image.source: https://github.com/yygqzzk/vm2api
         org.opencontainers.image.revision: ${FORK_REVISION:-dev}
-        io.vm2api.fork.feature: codex-early-sse
+        io.vm2api.fork.feature: codex-overload-failover
     init: true
     restart: unless-stopped
     ports:

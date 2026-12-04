@@ -263,7 +263,7 @@ export function isRetryableSameCodexAccount(
   { headersSent = false, conversionError = null, signal = null } = {},
 ) {
   if (!result || result.ok === true || result.committed === true || headersSent || conversionError) return false
-  if (upstreamSentOf(result) === 'unknown') return false
+  if (result.gatewayOutcomeUnknown || upstreamSentOf(result) === 'unknown') return false
   if (signal?.aborted) return false
   const status = Number(result.status) || 0
   const code = String(result.body?.error?.code || result.error_code || '')
@@ -319,7 +319,14 @@ function stripIncompatibleCodexMessageIds(input) {
 
 const WS_FIRST_EVENT_QUOTA_CODES = new Set(['usage_limit_reached', 'insufficient_quota'])
 const WS_FIRST_EVENT_RATE_LIMIT_CODES = new Set(['rate_limit_exceeded', 'too_many_requests'])
-const WS_FIRST_EVENT_5XX_CODES = new Set(['server_error', 'internal_error', 'overloaded', 'service_unavailable'])
+const WS_FIRST_EVENT_5XX_CODES = new Set([
+  'server_error',
+  'internal_error',
+  'overloaded',
+  'service_unavailable',
+  'service_unavailable_error',
+  'server_is_overloaded',
+])
 
 /**
  * Normalize structured Codex WS first-event rejections (often wrapped as HTTP 400
@@ -359,11 +366,12 @@ function normalizeCodexWsFirstEventError(result) {
 
   if (status === 400 && wsStage && (WS_FIRST_EVENT_5XX_CODES.has(wsCode) || wsStatus >= 500)) {
     const normalizedStatus = wsStatus >= 500 && wsStatus <= 599 ? wsStatus : 503
+    const code = wsCode === 'service_unavailable_error' ? 'server_error' : wsCode || 'server_error'
     return {
       ...result,
       status: normalizedStatus,
       upstreamStatus: normalizedStatus,
-      body: { ...result.body, error: { ...error, code: wsCode || 'server_error' } },
+      body: { ...result.body, error: { ...error, code } },
     }
   }
 
@@ -429,7 +437,7 @@ function execFor(projectRoot, vm) {
 
 export function isRetryableCodexTransport(result) {
   if (!result || result.ok === true) return false
-  if (result.committed === true) return false
+  if (result.committed === true || result.gatewayOutcomeUnknown) return false
   const sent = upstreamSentOf(result)
   if (sent === 'unknown' || sent === '1') return false
   const code = String(result.body?.error?.code || result.error_code || '')
@@ -1367,7 +1375,7 @@ export async function handleCodexProtocol({
       }
       excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
       switches += 1
-      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
+      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || stateBound) {
         await releaseActiveLeaseNow({
           outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
           http_status: failureReport.http_status || undefined,
@@ -1648,6 +1656,7 @@ export async function handleCodexProtocol({
         return true
       }
       const runHop = () => {
+        delete res._kinLifecycleHoldMs
         const hopBody = httpReplay && attempts === 1 && receipt?.replayBody ? receipt.replayBody : outboundBody
         return runCodexKernelHop({
           hop,
@@ -1665,7 +1674,18 @@ export async function handleCodexProtocol({
             redactionSession: String(req.headers?.['x-session-id'] || inboundSession.session_id || ''),
             gatewayRequestId: res?._kinRequestId || null,
             onInterruptReady: req?._onCodexInterruptReady,
-            forwardLifecycle: stream && protocol === 'openai.responses',
+            forwardLifecycle: isResponsesWs,
+            onCommit: (_commitHeaders, timingMeta) => {
+              if (
+                stream &&
+                protocol === 'openai.responses' &&
+                !isResponsesWs &&
+                Number.isFinite(timingMeta?.lifecycleHoldMs) &&
+                timingMeta.lifecycleHoldMs > 0
+              ) {
+                res._kinLifecycleHoldMs = Math.round(timingMeta.lifecycleHoldMs)
+              }
+            },
             body: hopBody,
             envelope: {
               body: hopBody,
@@ -1675,7 +1695,7 @@ export async function handleCodexProtocol({
               options: {
                 ...kernelOptions,
                 installation_id: written?.installationId,
-                ...(isResponsesWs ? { ws_replay: req._responsesWsReplay } : {}),
+                ...(isResponsesWs ? { ws_replay: activeSlotSwitched ? {} : req._responsesWsReplay } : {}),
                 ...(httpReplay ? { ws_replay: attempts === 1 && receipt ? receipt.wsReplay : {} } : {}),
               },
             },

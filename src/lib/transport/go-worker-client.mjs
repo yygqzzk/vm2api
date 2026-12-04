@@ -932,7 +932,7 @@ function dumpSessionEnvelope(envelope) {
 
 function gateCragBody(body, print, health, isolated = false, dropSampling = false, strictPassthrough = false) {
   if (!body || typeof body !== 'object') return body
-  if (print && !strictPassthrough) alignSamplingWithThinking(body, { drop: dropSampling })
+  if (!strictPassthrough) alignSamplingWithThinking(body, { drop: dropSampling })
   const caps = print && Array.isArray(health?.capabilities) ? health.capabilities : []
   const headlessBridge = print && isHeadlessBridgeCaps(caps)
   const promptSpecV1 = print && isPromptSpecV1Caps(caps, health)
@@ -1390,7 +1390,7 @@ async function redactionContext({ routing, exec, redactionPrincipal, redactionSe
   return { principal: redactionPrincipal, session: redactionSession || '', maxBodyBytes: state.maxBodyBytes }
 }
 
-async function preparePrebuiltEnvelope(envelope, redaction, messages, exec, cragPrint) {
+async function preparePrebuiltEnvelope(envelope, redaction, messages, exec, cragPrint, dropSampling = false) {
   // A prebuilt (e.g. Codex) envelope has no trusted Messages-side cwd source.
   const { caller_cwd: _callerCwd, ...out } = envelope
   if (messages) {
@@ -1403,6 +1403,7 @@ async function preparePrebuiltEnvelope(envelope, redaction, messages, exec, crag
       print,
       exec?.workerStatus,
       out.request_context?.purpose === 'auto_mode_classifier',
+      dropSampling,
     )
     if (out.headers && typeof out.headers === 'object') {
       out.headers = Object.fromEntries(
@@ -1434,8 +1435,16 @@ function invalidKernelResult(error) {
   }
 }
 
+// helper 的 409 回的是纯文本码。签名历史命中脱敏规则、或 continuation 与当前脱敏状态不符，
+// 同一份请求原样重发结果不会变；不带终态标记，调用方和中继只看到一个 409，会一直重发。
+const REDACTION_SIGNED_HISTORY_MESSAGE =
+  'Content redaction matched text inside signed thinking history, which cannot be rewritten. ' +
+  'Resending the same request will not help: start a new conversation, ' +
+  'or ask the administrator to adjust the redaction rules or allow list.'
+
 function redactionResult(error) {
   if (!String(error?.code || '').startsWith('redaction_')) return null
+  const terminal = error.status === 413 || error.status === 409
   return {
     ok: false,
     status: error.status || 503,
@@ -1445,8 +1454,11 @@ function redactionResult(error) {
       error: {
         type: error.status === 413 ? 'invalid_request_error' : 'api_error',
         code: error.code,
-        message: String(error.message || error).slice(0, 300),
-        ...(error.status === 413 ? { details: { retryable: false } } : {}),
+        message:
+          error.code === 'redaction_signed_history_requires_reset'
+            ? REDACTION_SIGNED_HISTORY_MESSAGE
+            : String(error.message || error).slice(0, 300),
+        ...(terminal ? { details: { retryable: false } } : {}),
       },
     },
     headers: {},
@@ -1553,6 +1565,7 @@ async function callGoWorkerRaw({
   promptSpec = null,
   callerCwd = null,
   repaired = false,
+  dropSampling = false,
   strictPassthrough = false,
   officialPassthrough = null,
   officialTraffic = null,
@@ -1586,6 +1599,7 @@ async function callGoWorkerRaw({
       cragPrint,
       requestContext,
       repaired,
+      dropSampling,
       strictPassthrough,
       officialPassthrough,
       officialTraffic,
@@ -1648,6 +1662,7 @@ async function callGoWorkerRaw({
             requestPath === '/internal/v1/messages',
             exec,
             cragPrint,
+            dropSampling,
           ),
           thread: null,
           redaction,
@@ -1668,6 +1683,7 @@ async function callGoWorkerRaw({
           callerCwd,
           requestContext,
           repaired,
+          dropSampling,
           strictPassthrough,
           officialPassthrough,
           officialTraffic,
@@ -2029,6 +2045,7 @@ async function streamGoWorkerRaw({
             requestPath === '/internal/v1/messages',
             exec,
             cragPrint,
+            dropSampling,
           ),
           thread: null,
           redaction,
@@ -2263,8 +2280,16 @@ async function streamGoWorkerRaw({
         clientFirstWriteSourceType =
           firstSeenEventType || (typeof triggerEvent?.type === 'string' && triggerEvent.type ? triggerEvent.type : null)
       }
-      if (typeof onCommit === 'function')
-        onCommit(mergeRateLimitHeaders(publicHeaders({ ...sseRateHeaders, ...headers })))
+      const commitAt = Date.now()
+      const firstByteAt = timing.snapshot().firstByteAt
+      const lifecycleHoldMs = Number.isFinite(firstByteAt) ? Math.max(0, commitAt - firstByteAt) : 0
+      if (typeof onCommit === 'function') {
+        onCommit(mergeRateLimitHeaders(publicHeaders({ ...sseRateHeaders, ...headers })), {
+          firstByteAt,
+          commitAt,
+          lifecycleHoldMs,
+        })
+      }
       if (onEvent) {
         for (const queued of pendingLines) await onEvent(queued)
       }
@@ -2301,9 +2326,9 @@ async function streamGoWorkerRaw({
               ...event,
               error: {
                 type: 'upstream_error',
-                message: 'Upstream returned a Responses error',
+                message: event.message || 'Upstream returned a Responses error',
                 ...error,
-                code: error?.code || 'upstream_error',
+                code: error?.code || event.code || 'upstream_error',
               },
             }
           : event

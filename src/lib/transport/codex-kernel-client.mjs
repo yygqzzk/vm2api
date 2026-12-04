@@ -6,9 +6,17 @@ import crypto from 'node:crypto'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { promisify } from 'node:util'
+import { gatewayRetryDecision } from '../fork/gateway-retry.mjs'
 import { maxRequestBytes } from '../core/config.mjs'
-import { callGoWorker, interruptWorker, streamGoWorker, workerHealth, workerPaths } from './go-worker-client.mjs'
-import { isCodexStreamCommitEvent } from './codex-stream-policy.mjs'
+import {
+  callGoWorker,
+  interruptWorker,
+  isDownstreamCommitEvent,
+  streamGoWorker,
+  workerHealth,
+  workerPaths,
+} from './go-worker-client.mjs'
+import { isCodexLifecycleStart } from './codex-stream-policy.mjs'
 import http from 'node:http'
 import fs from 'node:fs'
 
@@ -505,11 +513,18 @@ export async function streamCodexKernel({ forwardLifecycle = false, ...opts } = 
   const usePacked = canUseUdsPacked(exec, opts)
   const vmId = String(opts?.exec?.vmId || opts?.exec?.vm?.id || '').trim()
   const release = opts?.exec?._codexInFlightTracked === true ? null : acquireCodexKernelInFlight(vmId)
+  let accepted = false
   try {
     const out = remapVia(
       await streamGoWorker({
         ...opts,
-        commitEvent: forwardLifecycle ? isCodexStreamCommitEvent : undefined,
+        commitEvent(event) {
+          if (isCodexLifecycleStart(event)) {
+            accepted = true
+            return forwardLifecycle
+          }
+          return isDownstreamCommitEvent(event)
+        },
         maxRequestBytes: maxRequestBytes(opts.routing),
         exec,
         requestPath: usePacked
@@ -520,6 +535,10 @@ export async function streamCodexKernel({ forwardLifecycle = false, ...opts } = 
     )
     if (vmId && (out?.transportError === true || Number(out?.status) === 0)) {
       invalidateCodexKernelHealthCache(vmId)
+    }
+    // A disconnect after creation leaves upstream execution unresolved even while HTTP is buffered.
+    if (accepted && !out.ok && !out.committed && gatewayRetryDecision(out) === 'outcome-unknown') {
+      out.gatewayOutcomeUnknown = true
     }
     return out
   } finally {
