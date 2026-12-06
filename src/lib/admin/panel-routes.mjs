@@ -6823,6 +6823,12 @@ export function createPanelHandler(ctx) {
         return json(res, 200, panel.ok(payload))
       }
 
+      const syncMaintenanceSchedulerState = async () => {
+        const rt = resolveSchedulerRuntime()
+        if (!rt) return
+        await rt.pushTelemetryNow?.().catch(() => {})
+        await rt.fetchLiveSnapshot?.({ force: true }).catch(() => {})
+      }
       if (req.method === 'POST' && p === '/api/panel/vms/schedule/hold') {
         const body = await readBody(req, 8192).catch(() => ({}))
         const reason = String(body?.reason || KERNEL_UPDATE_HOLD).slice(0, 64)
@@ -6845,9 +6851,11 @@ export function createPanelHandler(ctx) {
           }
         }
         const ids = holdSchedulableSlots(cfg.paths.project, reason, selected ?? null)
+        await syncMaintenanceSchedulerState()
         const drain = await waitForSlotDrain(ctx.poolScheduler, ids)
         if (!drain.ok) {
           const restored = resumeSchedulableSlots(cfg.paths.project, ids, reason)
+          await syncMaintenanceSchedulerState()
           return json(res, 409, {
             ok: false,
             error: { code: 'slots_busy', message: '在途请求未结束，已恢复调度' },
@@ -6861,6 +6869,7 @@ export function createPanelHandler(ctx) {
         const reason = String(body?.reason || KERNEL_UPDATE_HOLD).slice(0, 64)
         const ids = (listVms(cfg.paths.project) || []).filter((vm) => isMaintenanceHold(vm, reason)).map((vm) => vm.id)
         const restored = resumeSchedulableSlots(cfg.paths.project, ids, reason)
+        await syncMaintenanceSchedulerState()
         return json(res, 200, panel.ok({ restored: restored.length }))
       }
 
