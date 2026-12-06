@@ -80,15 +80,17 @@ def slot_schedule_config_hash(record):
     return digest(state)
 
 
+QUOTA_RESTRICTIONS = ("quota_5h_header", "quota_7d_header", "node_cooldown:quota_exhausted")
+
+
 def can_vary_with_quota(slot, observed_at_ms):
     if slot["status"] != "running" or slot["schedulable"] is not True:
         return False
-    if slot["schedule_state"] == "on":
-        return slot["restriction_reason"] is None
     until = slot["restriction_until"]
-    return (slot["schedule_state"] == "restricted"
-            and slot["restriction_reason"] in ("quota_5h_header", "quota_7d_header", "node_cooldown:quota_exhausted")
-            and isinstance(until, (int, float)) and until > observed_at_ms)
+    active_quota = slot["restriction_reason"] in QUOTA_RESTRICTIONS and isinstance(until, (int, float)) and until > observed_at_ms
+    if slot["schedule_state"] == "on":
+        return slot["restriction_reason"] is None or active_quota
+    return slot["schedule_state"] == "restricted" and active_quota
 
 
 def file_hash(file):

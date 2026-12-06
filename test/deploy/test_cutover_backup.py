@@ -357,6 +357,25 @@ class CutoverVerification(unittest.TestCase):
         candidate = self.cutover.write_candidate(self.root)
         self.assertIn("ghcr.io/yygqzzk/vm2api-slot-browser@sha256:active", candidate.read_text())
 
+    def test_verify_allows_two_state_quota_restricted_slot_projecting_schedule_state_on(self):
+        before_slot = {
+            **self.running_slot,
+            "schedule_state": "restricted",
+            "restriction_reason": "node_cooldown:quota_exhausted",
+            "restriction_until": 9_999_999,
+        }
+        after_slot = {
+            **before_slot,
+            "schedule_state": "on",
+        }
+        self.before["slots"] = {"vm-q": before_slot}
+        report = self.verify(self.live, slots={"vm-q": after_slot})
+        self.assertEqual(report["quota_state_changes"], 1)
+
+        bad_slot = {**before_slot, "schedule_state": "unschedulable"}
+        with self.assertRaisesRegex(RuntimeError, "schedule_state"):
+            self.verify(self.live, slots={"vm-q": bad_slot})
+
 
 if __name__ == "__main__":
     unittest.main()

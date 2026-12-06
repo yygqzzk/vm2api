@@ -549,4 +549,25 @@ test('projectTwoStateStatus projects canonical 2-state availability + restricted
   assert.equal(mapRestrictReasonCode('quota_5h_header'), 'quota_gate_reached')
   assert.equal(mapUnavailableReasonCode('organization_disabled'), 'permanent_ban')
   assert.equal(mapUnavailableReasonCode('proxy_required'), 'proxy_not_ready')
+
+  // 4. Local test_auto_pause / maintenance holds stay 'restricted' when Rust only sees 'disabled',
+  // but yield to 'unschedulable' on hard faults or permanent unschedulable verdicts.
+  const autoPaused = projectTwoStateStatus({
+    triad: { schedule_state: 'restricted', restriction_reason: 'test_auto_pause' },
+    liveNode: { availability_state: 'unavailable', unavailable_reasons: ['disabled'], permanent_unschedulable: false },
+  })
+  assert.equal(autoPaused.availability_state, 'unavailable')
+  assert.equal(autoPaused.schedule_state, 'restricted')
+
+  const hardFaulted = projectTwoStateStatus({
+    triad: { schedule_state: 'restricted', restriction_reason: 'test_auto_pause' },
+    liveNode: { availability_state: 'unavailable', unavailable_reasons: ['disabled', 'auth_dead'] },
+  })
+  assert.equal(hardFaulted.schedule_state, 'unschedulable')
+
+  const permanentBanned = projectTwoStateStatus({
+    triad: { schedule_state: 'restricted', restriction_reason: 'test_auto_pause' },
+    liveNode: { availability_state: 'unavailable', unavailable_reasons: ['disabled'], permanent_unschedulable: true },
+  })
+  assert.equal(permanentBanned.schedule_state, 'unschedulable')
 })
