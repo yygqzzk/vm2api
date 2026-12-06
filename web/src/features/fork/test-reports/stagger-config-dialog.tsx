@@ -100,7 +100,7 @@ export function StaggerConfigDialog({
     setSelectedIds(Array.isArray(cfg.vm_ids) ? cfg.vm_ids : [])
     setModel(cfg.model || DEFAULTS[targetPlatform].model)
     setPrompt(cfg.prompt || DEFAULTS[targetPlatform].prompt)
-    setMaxTokens(cfg.max_tokens == null ? '64' : String(cfg.max_tokens))
+    setMaxTokens(String(cfg.max_tokens ?? ''))
     setReasoningEffort(cfg.reasoning_effort || 'medium')
     setSkipCooldown(cfg.skip_cooldown !== false)
     setRetestOnRecovery(cfg.retest_on_recovery !== false)
