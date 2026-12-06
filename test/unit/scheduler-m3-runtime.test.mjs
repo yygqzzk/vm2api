@@ -23,6 +23,9 @@ import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
 import { GroupsRepo } from '../../src/lib/db/repos/groups-repo.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
+import { reconcileGeminiAccountCheck } from '../../src/lib/gemini/routes.mjs'
+import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import {
@@ -352,6 +355,9 @@ test('M3 runtime: snapshot compilation, virtual legacy pools, tenant isolation, 
   assert.equal(h1.ok, true)
   assert.equal(h1.bootstrapped, true)
   assert.equal(h1.role, 'leader')
+  // The bootstrap version is committed only after the sidecar accepts it (onCommitted), so the runtime must already
+  // be at the version the sidecar acknowledged.
+  assert.equal(runtime.configVersion, 1)
 
   // Snapshot invariants: all 4 providers, virtual pools, trusted downgrade pools, platform owner sentinel
   const snap = runtime.lastSnapshot
@@ -602,8 +608,7 @@ test('M3 runtime: telemetry updates do NOT bump config_version and respect quota
   })
   assert.equal(exp.selected_node.node_key, 'claude_vm:vm-c2')
   const excludedC1 = exp.explain.excluded.find((e) => e.node === 'claude_vm:vm-c1')
-  assert.equal(excludedC1?.reason, 'not_schedulable')
-  assert.equal(excludedC1?.detail, 'quota_5h_safety')
+  assert.equal(excludedC1?.reason, 'quota_exhausted')
 })
 
 test('M3 runtime: Leader 1s drain & shutdown flush vs Standby zero-write + promoteToLeader', async (t) => {
@@ -786,9 +791,10 @@ test('M3 runtime + Panel routes: Explain (non-blocking SessionGate), Unrest, Res
   const expFreshBody = expFreshRes.jsonBody()
   assert.equal(expFreshBody.ok, true)
   assert.equal(expFreshBody.data.session_gate.busy_at_peek, false)
-  assert.equal(expFreshBody.data.affinity.why, 'unbound_idle_first')
+  assert.equal(expFreshBody.data.affinity.why, 'tier_ranked')
   assert.ok(Array.isArray(expFreshBody.data.order) && expFreshBody.data.order.length >= 2)
-  assert.equal(expFreshBody.data.order[0].node_key, 'claude_vm:vm-c2')
+  // Strict priority tier: vm-c1 (priority 9, 1/2 seats free) MUST rank ahead of vm-c2 (priority 5).
+  assert.equal(expFreshBody.data.order[0].node_key, 'claude_vm:vm-c1')
 
   // Release held lease and drain to DB so both Rust & DB hold sticky
   await runtime.releaseLease(held.lease_id, 'ok')
@@ -1636,18 +1642,21 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
     protocol: 'anthropic',
   }
 
-  // 1. Pre-commit release frees reservation without counting and unblocks telemetry
+  // 1. Pre-commit release rolls back Rust atomic DailySessionLedger reservation without incrementing committed count
   const sess1 = '550e8400-e29b-41d4-a716-446655440101'
   const preFail = await runtime.acquireNode({ ...baseReq, sessionId: sess1 })
   assert.equal(preFail.selected_node.node_key, 'claude_vm:vm-c1')
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, true)
+  // While preFail holds vm-c1's 1/1 daily slot in Rust, another new session immediately routes to vm-c2.
+  const expDuringPending = await runtime.explainDispatch({
+    ...baseReq,
+    sessionId: '550e8400-e29b-41d4-a716-446655440190',
+  })
+  assert.equal(expDuringPending.selected_node.node_key, 'claude_vm:vm-c2')
   await runtime.releaseLease(preFail.lease_id, 'aborted')
   assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 0)
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 0)
   assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, false)
 
-  // 2. Commit records once and marks vm-c1 new_sessions_blocked=true (Codex stays false)
+  // 2. Commit records once in DB and pushes daily_sessions_used=1 (Codex stays unblocked)
   const acq1 = await runtime.acquireNode({ ...baseReq, sessionId: sess1 })
   assert.equal(acq1.selected_node.node_key, 'claude_vm:vm-c1')
   await runtime.commitLease(acq1.lease_id)
@@ -1659,8 +1668,8 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
   const c1Tel = telemetry.find((u) => u.node_key === 'claude_vm:vm-c1')
   const c2Tel = telemetry.find((u) => u.node_key === 'claude_vm:vm-c2')
   const x1Tel = telemetry.find((u) => u.node_key === 'codex_vm:vm-x1')
-  assert.equal(c1Tel.new_sessions_blocked, true)
-  assert.equal(c2Tel.new_sessions_blocked, false)
+  assert.equal(c1Tel.daily_sessions_used, 1)
+  assert.equal(c2Tel.daily_sessions_used, 0)
   assert.equal(x1Tel.new_sessions_blocked, false)
   await runtime.pushTelemetryNow(telemetry)
 
@@ -1957,6 +1966,9 @@ test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit rel
         explain: { affinity: { why: 'load_balanced' } },
       }
     },
+    async commit() {
+      return { ok: true, committed: true }
+    },
     async release() {
       return { ok: true, released: true }
     },
@@ -1990,38 +2002,29 @@ test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit rel
     sessionId: '550e8400-e29b-41d4-a716-446655440201',
   }
 
-  // 1. First acquire reserves slot -> newlyCapped pushes telemetry for BOTH vm-c1 and shared-account sibling vm-c2
+  // 1. Pre-commit acquire + abort never increments committed count or leaks Node daily gate reservations
+  const acqAbort = await runtime.acquireNode(baseReq)
+  await runtime.releaseLease(acqAbort.lease_id, 'aborted')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 0)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, false)
+
+  // 2. Committing lease on vm-c1 persists daily session once and immediately pushes daily_sessions_used=1
+  //    to BOTH vm-c1 and shared-account sibling vm-c2
   const acq1 = await runtime.acquireNode(baseReq)
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
+  await runtime.commitLease(acq1.lease_id)
+  await runtime.releaseLease(acq1.lease_id, 'ok')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1)
   assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, true)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[1]).used, 1)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[1]).blocked, true)
   const capBatch = enqueuedTelemetry.at(-1) || []
   assert.deepEqual(
-    capBatch.map((u) => [u.node_key, u.new_sessions_blocked]).sort(),
+    capBatch.map((u) => [u.node_key, u.daily_sessions_used]).sort(),
     [
-      ['claude_vm:vm-c1', true],
-      ['claude_vm:vm-c2', true],
+      ['claude_vm:vm-c1', 1],
+      ['claude_vm:vm-c2', 1],
     ],
-    'shared-account sibling VM must immediately receive new_sessions_blocked=true',
-  )
-
-  // 2. Concurrent duplicate-session acquire registers lease-dup-2 (duplicate: true, tracked: true)
-  const acq2 = await runtime.acquireNode(baseReq)
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
-
-  // 3. Releasing BOTH pre-commit leases must NOT leak lease-dup-2; pending returns to 0 and unblocks both siblings
-  await runtime.releaseLease(acq1.lease_id, 'aborted')
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
-  await runtime.releaseLease(acq2.lease_id, 'aborted')
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 0)
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, false)
-  const uncapBatch = enqueuedTelemetry.at(-1) || []
-  assert.deepEqual(
-    uncapBatch.map((u) => [u.node_key, u.new_sessions_blocked]).sort(),
-    [
-      ['claude_vm:vm-c1', false],
-      ['claude_vm:vm-c2', false],
-    ],
-    'unblocking must push new_sessions_blocked=false to shared-account sibling VM too',
+    'shared-account sibling VM must immediately receive updated daily_sessions_used=1 telemetry',
   )
 })
 
@@ -2359,16 +2362,9 @@ test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window ex
   assert.equal(nodeA?.quota_util_5h_pct, 40)
   assert.equal(nodeB?.quota_util_5h_pct, 80)
 
-  const origAcquire = runtime.client.acquire.bind(runtime.client)
-  runtime.client.acquire = async (...args) => {
-    const res = await origAcquire(...args)
-    if (phaseAfterAcquire) phase = phaseAfterAcquire
-    return res
-  }
-
-  // Race 1: gem-a exhausts while acquire is in-flight -> automatically switches to gem-b instead of throwing 429.
-  phase = 'healthy'
-  phaseAfterAcquire = 'a_exhausted'
+  // 1. gem-a exhausts via telemetry -> Rust routes single-shot to gem-b without any JS post-acquire switch loop.
+  phase = 'a_exhausted'
+  await runtime.pushTelemetryNow()
   const switched = await runtime.acquireNode({
     requestId: 'gem-race-1',
     model: 'gemini-2.5-pro',
@@ -2379,14 +2375,9 @@ test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window ex
   assert.equal(switched.selected_node.node_id, 'gem-b')
   await runtime.releaseLease(switched.lease_id, 'ok')
 
-  // Unrest gem-a & restore healthy state so second test starts with both candidates admissible in scope,
-  // then exhaust both during the race/switch window -> surfaces 429 gemini_quota_exhausted.
-  phase = 'healthy'
-  phaseAfterAcquire = null
-  await runtime.unrestNode('gemini_env:gem-a')
+  // 2. Both gem-a and gem-b exhaust via telemetry -> Rust rejects with quota_exhausted -> Node surfaces 429 gemini_quota_exhausted.
+  phase = 'both_exhausted_race'
   await runtime.pushTelemetryNow()
-
-  phaseAfterAcquire = 'both_exhausted_race'
   await assert.rejects(
     () =>
       runtime.acquireNode({
@@ -2398,6 +2389,242 @@ test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window ex
       }),
     (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'gemini_quota_exhausted',
   )
+})
+
+test('M3 runtime: a Gemini permanent ban survives healthy account checks and a restart until an operator lifts it', async (t) => {
+  const tmpDir = makeTempDir('vm2api-m3-gem-ban-')
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+  const environment = {
+    id: 'gem-ban',
+    enabled: true,
+    healthy: true,
+    schedulable: true,
+    proxy_ready: true,
+    license_ok: true,
+    max_concurrency: 4,
+    models: ['gemini-2.5-pro'],
+  }
+  const runtimes = []
+  t.after(async () => {
+    for (const rt of runtimes) await rt.shutdown({ drain: false, stopProcess: true })
+    db.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+  const boot = async (name) => {
+    const runtime = createSchedulerRuntime({
+      getDb: () => db,
+      getVms: () => [],
+      geminiScheduler: { listEnvironments: () => [environment] },
+      telemetryIntervalMs: 0,
+      auxCacheTtlMs: 0,
+      clientOptions: {
+        binPath: BIN_PATH,
+        dataDir: tmpDir,
+        socketPath: path.join(tmpDir, `${name}.sock`),
+        tokenPath: path.join(tmpDir, `${name}.token`),
+        capFile: path.join(tmpDir, `${name}.cap.json`),
+      },
+    })
+    runtimes.push(runtime)
+    await runtime.start({ waitMs: 5_000, startLoops: false })
+    await runtime.pushTelemetryNow()
+    const slotPrefs = createGeminiSlotPrefs()
+    const geminiScheduler = createGeminiScheduler({ schedulerRuntime: runtime, slotPrefs })
+    const unrested = []
+    const unrestNode = runtime.unrestNode.bind(runtime)
+    runtime.unrestNode = (...args) => {
+      const done = unrestNode(...args)
+      unrested.push(done)
+      return done
+    }
+    return { runtime, slotPrefs, geminiScheduler, unrested }
+  }
+  const nodeOf = async ({ runtime }) =>
+    (await runtime.fetchLiveSnapshot({ force: true })).nodes.find((n) => n.node_key === 'gemini_env:gem-ban')
+  const penalties = () => db.prepare("SELECT * FROM scheduler_node_penalties WHERE node_id = 'gem-ban'").all()
+  const acquire = ({ runtime }, requestId) =>
+    runtime.acquireNode({
+      requestId,
+      model: 'gemini-2.5-pro',
+      modelFamily: 'gemini',
+      protocol: 'google.gemini',
+      maxWaitMs: 0,
+    })
+  const fail = async (ctx, requestId, error_class, http_status) => {
+    const lease = await acquire(ctx, requestId)
+    await ctx.runtime.releaseLease(lease.lease_id, {
+      outcome: 'error',
+      error_class,
+      http_status,
+      retry_after_sec: 600,
+    })
+    await ctx.runtime.drainPersistenceNow()
+  }
+  // The check clears cooldowns in the background: wait for the live read it starts with and any unrest after it.
+  const healthyCheck = async (ctx, opts = {}) => {
+    const read = ctx.runtime.fetchAuthoritativeLiveSnapshot.bind(ctx.runtime)
+    let reading
+    ctx.runtime.fetchAuthoritativeLiveSnapshot = (...args) => (reading = read(...args))
+    reconcileGeminiAccountCheck(
+      'gem-ban',
+      { auth_state: 'authorized', account: { state: 'ok', eligibility: null, quotas: [] } },
+      { slotPrefs: ctx.slotPrefs, geminiScheduler: ctx.geminiScheduler, ...opts },
+    )
+    await reading
+    await new Promise((resolve) => setImmediate(resolve))
+    await Promise.all(ctx.unrested)
+    await ctx.runtime.drainPersistenceNow()
+    ctx.runtime.fetchAuthoritativeLiveSnapshot = read
+  }
+
+  // An ordinary cooldown (recoverable 403) is still lifted by a healthy check.
+  let ctx = await boot('a')
+  await fail(ctx, 'recoverable-403', 'auth_error', 403)
+  assert.equal(penalties().length, 1)
+  assert.ok((await nodeOf(ctx)).node_cooldown_until_ms > Date.now())
+  await healthyCheck(ctx)
+  assert.equal((await nodeOf(ctx)).node_cooldown_until_ms, 0)
+  assert.equal(penalties().length, 0)
+
+  // A confirmed ban is not, whether the check is periodic or operator-triggered.
+  await fail(ctx, 'tos-403', 'permanent_ban', 403)
+  for (const manual of [false, true]) {
+    await healthyCheck(ctx, { manual })
+    assert.equal((await nodeOf(ctx)).permanent_unschedulable, true)
+    assert.equal(penalties()[0]?.reason, 'permanent_ban')
+  }
+  await assert.rejects(() => acquire(ctx, 'after-checks'))
+
+  // Nor after the control plane restarts on the same database.
+  await ctx.runtime.shutdown({ drain: true, stopProcess: true })
+  ctx = await boot('b')
+  await healthyCheck(ctx)
+  await assert.rejects(() => acquire(ctx, 'after-restart'))
+
+  // Turning scheduling on is an explicit decision: the account is schedulable again.
+  assert.equal((await ctx.geminiScheduler.clearPermanentBan('gem-ban')).cleared, true)
+  await Promise.all(ctx.unrested)
+  assert.equal(penalties().length, 0)
+  const lease = await acquire(ctx, 'after-operator')
+  assert.equal(lease.selected_node.node_id, 'gem-ban')
+
+  // With no ban in place the same switch leaves an ordinary cooldown running.
+  const l1 = await acquire(ctx, 'concurrent-1')
+  const l2 = await acquire(ctx, 'concurrent-2')
+  await ctx.runtime.releaseLease(l1.lease_id, { outcome: 'error', error_class: 'auth_error', http_status: 403 })
+  assert.equal((await ctx.geminiScheduler.clearPermanentBan('gem-ban')).cleared, false)
+  assert.ok((await nodeOf(ctx)).node_cooldown_until_ms > Date.now())
+
+  // Lifting a permanent ban when an ordinary cooldown is also active clears only the ban.
+  await ctx.runtime.releaseLease(l2.lease_id, { outcome: 'error', error_class: 'permanent_ban', http_status: 403 })
+  assert.equal((await nodeOf(ctx)).permanent_unschedulable, true)
+  assert.equal((await ctx.geminiScheduler.clearPermanentBan('gem-ban')).cleared, true)
+  await Promise.all(ctx.unrested)
+  const afterBanLift = await nodeOf(ctx)
+  assert.equal(afterBanLift.permanent_unschedulable, false)
+  assert.ok(afterBanLift.node_cooldown_until_ms > Date.now())
+
+  // An absent node in live_snapshot means unknown ban state (null): healthyCheck skips unrest, clearPermanentBan proceeds.
+  const origLive = ctx.runtime.fetchAuthoritativeLiveSnapshot.bind(ctx.runtime)
+  ctx.runtime.fetchAuthoritativeLiveSnapshot = async () => ({ ok: true, snapshot: { nodes: [] } })
+  const unrestCountBefore = ctx.unrested.length
+  await healthyCheck(ctx)
+  assert.equal(ctx.unrested.length, unrestCountBefore)
+  assert.equal((await ctx.geminiScheduler.clearPermanentBan('gem-ban')).cleared, true)
+  await Promise.all(ctx.unrested)
+  ctx.runtime.fetchAuthoritativeLiveSnapshot = origLive
+})
+
+test('M3 runtime: affinity notes say why a conversation left its bound account', async (t) => {
+  const tmpDir = makeTempDir('vm2api-m3-move-')
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+  const envs = new Map()
+  const reset = () => {
+    for (const [id, schedule_level] of [
+      ['gem-a', 9],
+      ['gem-b', 5],
+    ]) {
+      envs.set(id, {
+        id,
+        enabled: true,
+        healthy: true,
+        schedulable: true,
+        proxy_ready: true,
+        license_ok: true,
+        schedule_level,
+        max_concurrency: 4,
+        models: ['gemini-2.5-pro'],
+        account: {
+          quotas: [{ model: 'gemini-2.5-pro', remaining_fraction: 0.6, reset_at: '2099-01-01T00:00:00.000Z' }],
+        },
+      })
+    }
+  }
+  reset()
+  const runtime = createSchedulerRuntime({
+    getDb: () => db,
+    getVms: () => [],
+    getRoutingConfig: () => ({ gemini: { pool: { strategy: 'balanced', circuit_failure_threshold: 0 } } }),
+    geminiScheduler: { listEnvironments: () => [...envs.values()] },
+    telemetryIntervalMs: 0,
+    auxCacheTtlMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmpDir,
+      socketPath: path.join(tmpDir, 'sched.sock'),
+      tokenPath: path.join(tmpDir, 'sched.token'),
+      capFile: path.join(tmpDir, 'sched.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    db.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  let seq = 0
+  const send = async (sessionId) => {
+    const res = await runtime.acquireNode({
+      requestId: `move-${++seq}`,
+      model: 'gemini-2.5-pro',
+      modelFamily: 'gemini',
+      protocol: 'google.gemini',
+      sessionId,
+    })
+    await runtime.commitLease(res.lease_id)
+    await runtime.releaseLease(res.lease_id, 'ok')
+    return { node: res.selected_node.node_id, notes: res.explain.affinity.notes || [] }
+  }
+
+  for (const [name, breakIt, reason] of [
+    [
+      'quota',
+      (env) => (env.account.quotas[0].remaining_fraction = 0),
+      'quota_exhausted/model_group_quota_exhausted:gemini-2.5-pro',
+    ],
+    ['disabled', (env) => (env.enabled = false), 'not_schedulable/disabled'],
+    [
+      'cooling',
+      (env) => Object.assign(env, { schedulable: false, unschedulable_reason: 'cooldown' }),
+      'not_schedulable/cooldown',
+    ],
+  ]) {
+    reset()
+    await runtime.pushTelemetryNow()
+    const first = await send(`move-${name}`)
+    assert.deepEqual([first.node, first.notes], ['gem-a', []], name)
+    const again = await send(`move-${name}`)
+    assert.deepEqual([again.node, again.notes], ['gem-a', []], name)
+
+    breakIt(envs.get('gem-a'))
+    await runtime.pushTelemetryNow()
+    const moved = await send(`move-${name}`)
+    assert.equal(moved.node, 'gem-b', name)
+    const note = moved.notes.find((n) => n.node === 'gemini_env:gem-a')
+    assert.equal([note?.reason, note?.detail].filter(Boolean).join('/'), reason, JSON.stringify(moved.notes))
+  }
 })
 
 test('M3 runtime L2-17: /internal/v1/live feeds PoolScheduler.seatSnapshot with active sessions, schedule_rank, and zero seats_grace/conc_waiting', async (t) => {
@@ -2514,4 +2741,79 @@ test('M3 runtime: global persona_preset=custom propagates through Rust snapshot 
   assert.equal(acq.prompt_policy.preset, 'custom')
   assert.equal(acq.prompt_policy.source, 'global')
   await runtime.releaseLease(acq.lease_id, 'ok')
+})
+
+test('M3 runtime: __virtual_gemini__ disables machine stickiness and honors routing.gemini.sticky across 3 equal-tier accounts', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-gem-virtual-')
+  const fx = makeFixtureState(tmp)
+  new SettingsRepo(fx.db).set('gemini_slot_prefs', {
+    'gem-01': { slot_code: 'g-01', slot_seq: 1, schedule_level: 10 },
+    'gem-05': { slot_code: 'g-05', slot_seq: 5, schedule_level: 10 },
+    'gem-06': { slot_code: 'g-06', slot_seq: 6, schedule_level: 10 },
+  })
+  const threeGeminiEnvs = ['gem-01', 'gem-05', 'gem-06'].map((id) => ({
+    id,
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    proxy_id: 'px-1',
+    schedulable: true,
+    models_discovered: true,
+    max_concurrency: 8,
+    models: ['gemini-4-carbon'],
+  }))
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => [],
+    getRoutingConfig: () => ({
+      pool: { strategy: 'balanced', unbound_idle_first_window_seconds: 0 },
+      gemini: {
+        pool: { strategy: 'balanced', queue_timeout_ms: 25_000, max_queue: 32 },
+        sticky: { enabled: true, ttl_seconds: 1800 },
+      },
+    }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => [] },
+    geminiScheduler: { listEnvironments: () => threeGeminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'gem-virt.sock'),
+      tokenPath: path.join(tmp, 'gem-virt.token'),
+      capFile: path.join(tmp, 'gem-virt.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  const virtGem = runtime.lastSnapshot.pools.find((p) => p.id === VIRTUAL_POOL_IDS.gemini)
+  assert.ok(virtGem)
+  assert.equal(virtGem.machine_sticky_enabled, false)
+  assert.equal(virtGem.session_sticky_enabled, true)
+  assert.equal(virtGem.session_ttl_seconds, 1800)
+  assert.equal(virtGem.queue_wait_ms, 25_000)
+  assert.equal(virtGem.queue_max, 32)
+
+  // Three distinct sessions sharing the SAME machineId must distribute across all 3 accounts
+  // instead of pinning to 1 account via machine stickiness.
+  const picked = new Set()
+  for (let i = 0; i < 3; i += 1) {
+    const acq = await runtime.acquireNode({
+      originPoolId: VIRTUAL_POOL_IDS.gemini,
+      apiKeyKind: 'master',
+      nodeTypes: ['gemini_env'],
+      model: 'gemini-4-carbon',
+      protocol: 'google.gemini',
+      machineId: 'mach-shared-omp-workstation',
+      sessionId: `550e8400-e29b-41d4-a716-44665544090${i}`,
+    })
+    picked.add(acq.selected_node.node_id)
+    await runtime.releaseLease(acq.lease_id, 'ok')
+  }
+  assert.deepEqual([...picked].sort(), ['gem-01', 'gem-05', 'gem-06'])
 })

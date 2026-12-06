@@ -31,6 +31,11 @@ import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { useGeminiBusy } from '@/features/import/gemini-operations'
 import { GeminiTestPanel } from '@/features/import/gemini-test-panel'
 import {
+  ArtifactDownload,
+  useArtifactAccess,
+} from '@/features/wrap/artifact-download'
+import {
+  buildGeminiHostUpgradeCommand,
   classifyMaintenanceSubmitError,
   GEMINI_INSTALL_COMMAND,
   GEMINI_LOCAL_PREPARE_COMMAND,
@@ -38,6 +43,7 @@ import {
   geminiMaintenanceCodeLabel,
   geminiPayloadLabels,
   geminiPhaseLabels,
+  isGeminiHostBundleOutdated,
   type MaintenanceRelease,
   type MaintenanceRequest,
   type MaintenanceSnapshot,
@@ -164,8 +170,78 @@ function BootstrapNotice({ endpointMissing }: { endpointMissing: boolean }) {
   )
 }
 
+function HostBundleDriftNotice({
+  snapshot,
+}: {
+  snapshot: MaintenanceSnapshot
+}) {
+  const [copied, setCopied] = useState<'ok' | 'failed' | null>(null)
+  const upgradeCmd = buildGeminiHostUpgradeCommand(
+    snapshot.control_plane_version,
+    snapshot.install_dir
+  )
+  const hostVerLabel = snapshot.host_bundle_version
+    ? `v${snapshot.host_bundle_version}`
+    : '旧版（未上报版本号）'
+  const controlVerLabel = snapshot.control_plane_version
+    ? `v${snapshot.control_plane_version}`
+    : '当前版本'
+
+  async function copyCmd() {
+    try {
+      await navigator.clipboard.writeText(upgradeCmd)
+      setCopied('ok')
+    } catch {
+      setCopied('failed')
+    }
+  }
+
+  return (
+    <div className='space-y-2'>
+      <Alert>
+        <AlertTitle>宿主机 Gemini 维护组件版本落后</AlertTitle>
+        <AlertDescription className='space-y-1'>
+          <p>
+            当前宿主机维护组件为 <code>{hostVerLabel}</code>，控制面为{' '}
+            <code>{controlVerLabel}</code>
+            。面板一键升级仅更新控制面容器，点击「修复安装 /
+            恢复推理环境」只会重放宿主机现有旧组件。
+          </p>
+          <p>
+            请在宿主机单独执行以下命令同步宿主组件（仅更新 Gemini
+            宿主服务与脚本，不会重启控制面或其他 Claude/Codex 槽位）：
+          </p>
+        </AlertDescription>
+      </Alert>
+      <pre className='rounded-md border bg-muted/40 p-3 text-xs [overflow-wrap:anywhere] whitespace-pre-wrap'>
+        {upgradeCmd}
+      </pre>
+      <div className='flex flex-wrap items-center gap-2'>
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          onClick={() => void copyCmd()}
+        >
+          {copied === 'ok' ? <Check /> : <Copy />}
+          复制宿主单升命令
+        </Button>
+        <span role='status' className='text-sm text-muted-foreground'>
+          {copied === 'ok' ? '已复制。' : null}
+          {copied === 'failed' ? '无法访问剪贴板，请手动复制命令。' : null}
+        </span>
+      </div>
+    </div>
+  )
+}
+
 function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
   const { service, payload } = snapshot
+  const bundleOutdated = isGeminiHostBundleOutdated(snapshot)
+  const showBundleRow =
+    snapshot.host_bundle_version !== undefined ||
+    snapshot.control_plane_version !== undefined ||
+    bundleOutdated
   return (
     <>
       <dl className='grid grid-cols-1 gap-x-4 gap-y-3 text-sm sm:grid-cols-2'>
@@ -203,7 +279,28 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
             {payload.cli_version ?? '未报告'}
           </dd>
         </div>
+        {showBundleRow ? (
+          <div className='sm:col-span-2'>
+            <dt className='text-muted-foreground'>当前宿主维护组件版本</dt>
+            <dd className='mt-0.5 flex flex-wrap items-center gap-2 font-mono break-all'>
+              <span>
+                {snapshot.host_bundle_version
+                  ? `v${snapshot.host_bundle_version}`
+                  : '旧版（未上报）'}
+              </span>
+              {snapshot.control_plane_version ? (
+                <span className='text-xs text-muted-foreground'>
+                  （控制面 v{snapshot.control_plane_version}）
+                </span>
+              ) : null}
+              {bundleOutdated ? (
+                <Badge variant='outline'>需同步宿主组件</Badge>
+              ) : null}
+            </dd>
+          </div>
+        ) : null}
       </dl>
+      {bundleOutdated ? <HostBundleDriftNotice snapshot={snapshot} /> : null}
       {payload.activation_required ? (
         <Alert>
           <AlertTitle>当前版本需要兑换</AlertTitle>
@@ -365,7 +462,7 @@ function InferenceValidation({
               {inventory.isError
                 ? '请刷新环境后再测试。'
                 : inventory.data?.host_message ||
-                  '请先恢复 Gemini 服务，然后刷新环境。'}
+                '请先恢复 Gemini 服务，然后刷新环境。'}
             </AlertDescription>
           </Alert>
           <Button
@@ -443,6 +540,9 @@ export function GeminiInstallPane() {
   const heading = useRef<HTMLHeadingElement>(null)
   const status = useQuery(maintenanceQueryOptions)
   const geminiBusy = useGeminiBusy()
+  const access = useArtifactAccess()
+  const downloadAllowed =
+    access.data?.products?.craggemini?.download_available === true
   const [releaseId, setReleaseId] = useState('')
   const [confirm, setConfirm] = useState<Confirmation | null>(null)
   const snapshot = status.data?.available ? status.data : undefined
@@ -492,6 +592,13 @@ export function GeminiInstallPane() {
 
   function start(request: MaintenanceRequest) {
     if (blocked || client.isMutating({ mutationKey })) return
+    if (
+      ['install', 'repair', 'update_cli', 'update_native'].includes(
+        request.action
+      ) &&
+      !downloadAllowed
+    )
+      return
     setConfirm(null)
     submit.mutate(request)
   }
@@ -502,6 +609,13 @@ export function GeminiInstallPane() {
   ) {
     return (event: MouseEvent<HTMLButtonElement>) => {
       returnFocus.current = event.currentTarget
+      if (
+        ['install', 'repair', 'update_cli', 'update_native'].includes(
+          request.action
+        ) &&
+        !downloadAllowed
+      )
+        return
       setConfirm({ request, target })
     }
   }
@@ -551,6 +665,12 @@ export function GeminiInstallPane() {
           <RefreshCw aria-hidden='true' /> 刷新状态
         </Button>
       </div>
+      <ArtifactDownload
+        product='craggemini'
+        variant='card'
+        showVersionPicker
+        tag={release?.id}
+      />
 
       {status.isPending ? (
         <div role='status' className='space-y-2 rounded-md border p-4'>
@@ -633,7 +753,7 @@ export function GeminiInstallPane() {
                 type='button'
                 size='sm'
                 variant='outline'
-                disabled={blocked}
+                disabled={blocked || !downloadAllowed}
                 onClick={confirmAction({ action: 'install' })}
               >
                 {maintenanceActionLabels.install}
@@ -642,7 +762,7 @@ export function GeminiInstallPane() {
                 type='button'
                 size='sm'
                 variant='outline'
-                disabled={blocked}
+                disabled={blocked || !downloadAllowed}
                 onClick={confirmAction({ action: 'repair' })}
               >
                 {maintenanceActionLabels.repair}
@@ -713,7 +833,7 @@ export function GeminiInstallPane() {
                   type='button'
                   size='sm'
                   variant='outline'
-                  disabled={blocked || !canUpdateCli}
+                  disabled={blocked || !canUpdateCli || !downloadAllowed}
                   onClick={
                     release &&
                     confirmAction(
@@ -729,7 +849,10 @@ export function GeminiInstallPane() {
                   size='sm'
                   variant='outline'
                   disabled={
-                    blocked || !release?.compatible || !hasInstalledPayload
+                    blocked ||
+                    !release?.compatible ||
+                    !hasInstalledPayload ||
+                    !downloadAllowed
                   }
                   onClick={
                     release &&

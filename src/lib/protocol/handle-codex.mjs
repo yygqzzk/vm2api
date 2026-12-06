@@ -6,7 +6,7 @@ import { codexImageStats, codexReplayReceipts, hasSelfContainedInput } from './c
 import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
-import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
+import { maxAccountsPerRequest, resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { gatewayRetryDecision, poolAdmissionRetry } from '../fork/gateway-retry.mjs'
 import { classifyUpstream400 } from '../core/refusal-guard.mjs'
 import { upstreamRiskClientError } from './intercept-gate.mjs'
@@ -37,6 +37,7 @@ import {
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import {
   acquireCodexKernelInFlight,
+  callCodexAccountOp,
   invalidateCodexKernelHealthCache,
   streamCodexKernel,
 } from '../transport/codex-kernel-client.mjs'
@@ -44,8 +45,11 @@ import { ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtim
 import {
   codexKernelRequestOptions,
   ensureCodexKernel,
+  getCodexKernelMode,
+  upsertSharedCodexAccount,
   writeCodexKernelConfig,
 } from '../transport/codex-kernel-supervisor.mjs'
+import { deriveCodexIdentityFromComputerProfile, readComputerProfile } from '../identity/unified-identity.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { vmNodeId } from '../cluster/placement.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
@@ -239,15 +243,18 @@ function firstUserIdentityFromCodex(body = {}) {
   return extractFirstUserIdentity(body?.messages) || String(body?.prompt || '')
 }
 
-/** Codex failover shares the Claude pool's attempt budget. */
+/** Codex failover shares the Claude pool's attempt budget and Web SSOT account cap. */
 export function codexFailoverBudget(routing = {}) {
   const failover = routing?.failover || {}
   const attempts = Number(failover.max_total_attempts)
   const switches = Number(failover.max_account_switches)
   const sameRetries = Number(failover.max_same_account_retries)
+  const maxAccounts = maxAccountsPerRequest(failover)
+  const rawSwitches = Number.isFinite(switches) && switches >= 0 ? Math.min(63, Math.floor(switches)) : 3
   return {
+    maxAccounts,
     maxAttempts: Number.isFinite(attempts) && attempts > 0 ? Math.min(64, Math.floor(attempts)) : 12,
-    maxSwitches: Number.isFinite(switches) && switches >= 0 ? Math.min(63, Math.floor(switches)) : 3,
+    maxSwitches: Math.min(rawSwitches, Math.max(0, maxAccounts - 1)),
     maxSameAccountRetries: Number.isFinite(sameRetries) && sameRetries >= 0 ? Math.min(16, Math.floor(sameRetries)) : 3,
   }
 }
@@ -435,6 +442,50 @@ function execFor(projectRoot, vm) {
   }
 }
 
+function resolveCodexSlotIdentity(projectRoot, vm, fallbackInstallationId = null) {
+  const vmId = String(vm?.id || '').trim()
+  const fallbackId = String(fallbackInstallationId || vm?.codex?.installation_id || vm?.device_id || '').trim() || null
+  if (projectRoot && vmId) {
+    try {
+      const profile = readComputerProfile(path.join(projectRoot, 'data', 'computers', vmId))
+      if (profile) {
+        const derived = deriveCodexIdentityFromComputerProfile(profile, { installationId: fallbackId })
+        if (derived) {
+          return {
+            deviceId: derived.deviceId || fallbackId,
+            clientEnvironment: derived.clientEnvironment || null,
+            telemetryRuntime: derived.telemetryRuntime || null,
+          }
+        }
+      }
+    } catch {}
+  }
+  const guest = vm?.runtime
+  const telemetryRuntime =
+    guest?.identity_collected_at && guest.guest_platform && guest.guest_os_version && guest.guest_arch
+      ? {
+          runtime_os: guest.guest_platform,
+          runtime_os_version: guest.guest_os_version,
+          runtime_arch: guest.guest_arch,
+        }
+      : null
+  return {
+    deviceId: fallbackId,
+    clientEnvironment: null,
+    telemetryRuntime,
+  }
+}
+
+function isKernelReauthRequired(result) {
+  if (!result || result.ok === true) return false
+  if (Number(result.status) !== 401) return false
+  if (result.reauthRequired === true) return true
+  const code = String(result.body?.error?.code || result.code || '')
+    .trim()
+    .toLowerCase()
+  return code === 'reauth_required'
+}
+
 export function isRetryableCodexTransport(result) {
   if (!result || result.ok === true) return false
   if (result.committed === true || result.gatewayOutcomeUnknown) return false
@@ -544,14 +595,21 @@ function parseRetryAfterSec(headers) {
   return Number.isFinite(retryHdr) && retryHdr > 0 ? Math.max(1, Math.ceil(retryHdr)) : undefined
 }
 
-function persistCodexSlotFailure(projectRoot, vmId, result, cls, rt = null) {
+function persistCodexSlotFailure(
+  projectRoot,
+  vmId,
+  result,
+  cls,
+  rt = null,
+  { lifecycleTracker = null, deadSlotReapConfig = null } = {},
+) {
   if (!projectRoot || !vmId || !cls) return
   const status = Number(result?.status) || 0
   const desc = result?.body?.error?.message || result?.body?.error?.code || result?.error || null
   if (cls.grantDead) {
     try {
       persistCodexCredentialState(projectRoot, vmId, { error: 'oauth_revoked' })
-      markCodexGrantDead(projectRoot, vmId, { description: desc, status })
+      markCodexGrantDead(projectRoot, vmId, { description: desc, status }, { lifecycleTracker, deadSlotReapConfig })
       rt?.enqueueTelemetry?.([
         {
           node_key: formatNodeKey('codex_vm', vmId),
@@ -564,10 +622,16 @@ function persistCodexSlotFailure(projectRoot, vmId, result, cls, rt = null) {
   }
   if (cls.organizationDisabled) {
     try {
-      markUnschedulable(projectRoot, vmId, 'organization_disabled', {
-        message: desc ? String(desc).slice(0, 300) : null,
-        upstream: status || null,
-      })
+      markUnschedulable(
+        projectRoot,
+        vmId,
+        'organization_disabled',
+        {
+          message: desc ? String(desc).slice(0, 300) : null,
+          upstream: status || null,
+        },
+        { lifecycleTracker, deadSlotReapConfig, actor: 'system' },
+      )
       rt?.enqueueTelemetry?.([
         {
           node_key: formatNodeKey('codex_vm', vmId),
@@ -1288,6 +1352,8 @@ export async function handleCodexProtocol({
     pinNodeKey: preCheck.pin ? formatNodeKey('codex_vm', preCheck.pin) : null,
   }
 
+  logBag.scheduler_session_id = baseAcquireParams.sessionId
+
   const excludedNodeKeys = new Set()
   const gone = clientGoneSignal(req, res)
   const codexTimingAttempts = []
@@ -1462,12 +1528,27 @@ export async function handleCodexProtocol({
 
       releaseLocalInFlight = beginCodexHopObservability(vm.id, { trackKernelInFlight: true })
       const localExit = isLocalEgressProxy(vm.proxy)
+      const slotProxyUrl = localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm)
+      const baseSlotIdentity = resolveCodexSlotIdentity(projectRoot, vm)
       const written = writeCfg(projectRoot, vm, {
-        proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
+        proxyUrl: slotProxyUrl,
         proxyRequired: true,
         routing,
+        codexIdentity: baseSlotIdentity,
       })
-      const ready = await ensure(execFor(projectRoot, vm), { requestLease: releaseLocalInFlight.kernelLease })
+      const slotIdentity = resolveCodexSlotIdentity(
+        projectRoot,
+        vm,
+        written?.installationId || baseSlotIdentity.deviceId,
+      )
+      const ready = await ensure(execFor(projectRoot, vm), {
+        requestLease: releaseLocalInFlight.kernelLease,
+        projectRoot,
+        routing,
+        proxyUrl: slotProxyUrl,
+        proxyRequired: true,
+        codexIdentity: slotIdentity,
+      })
       if (!ready?.ok) {
         last = {
           ok: false,
@@ -1575,10 +1656,56 @@ export async function handleCodexProtocol({
       let hopEmitted = false
       let streamingPhaseEmitted = false
       let clientFirstWriteMs = null
-      const hopExec = ready?.health
-        ? { ...execFor(projectRoot, vm), workerStatus: ready.health, _codexInFlightTracked: true }
-        : { ...execFor(projectRoot, vm), _codexInFlightTracked: true }
-      const kernelOptions = codexKernelRequestOptions(routing, vm)
+      const isSharedMode = ready?.mode === 'shared' && Boolean(ready?.socketPath) && Number(ready?.envGeneration) >= 1
+      const effectiveSlotIdentity = {
+        deviceId: ready?.deviceId || slotIdentity.deviceId || written?.installationId || null,
+        clientEnvironment: ready?.clientEnvironment ?? slotIdentity.clientEnvironment ?? null,
+        telemetryRuntime: ready?.telemetryRuntime ?? slotIdentity.telemetryRuntime ?? null,
+      }
+      const hopExec = {
+        ...execFor(projectRoot, vm),
+        ...(ready?.health ? { workerStatus: ready.health } : {}),
+        _codexInFlightTracked: true,
+        ...(isSharedMode
+          ? {
+              mode: 'shared',
+              codexShared: {
+                socketPath: ready.socketPath,
+                tokenPath: ready.tokenPath,
+                token: ready.token,
+                accountRef: ready.accountRef || vm.id,
+                envGeneration: Number(ready.envGeneration),
+                codexIdentity: effectiveSlotIdentity,
+              },
+            }
+          : {}),
+      }
+      const upsertShared = ops.upsertSharedCodexAccount || upsertSharedCodexAccount
+      const onGenerationMismatch = isSharedMode
+        ? async () => {
+            const synced = await upsertShared(vm, {
+              projectRoot,
+              routing,
+              proxyUrl: slotProxyUrl,
+              proxyRequired: true,
+              codexIdentity: effectiveSlotIdentity,
+              force: true,
+            })
+            if (!synced?.ok || !(Number(synced.envGeneration) >= 1)) return null
+            if (hopExec.codexShared) {
+              hopExec.codexShared.envGeneration = Number(synced.envGeneration)
+            }
+            return {
+              ref: synced.ref || vm.id,
+              envGeneration: Number(synced.envGeneration),
+              ...(synced.deviceId ? { installationId: synced.deviceId } : {}),
+              ...(synced.telemetryRuntime !== undefined ? { telemetryRuntime: synced.telemetryRuntime } : {}),
+            }
+          }
+        : undefined
+      const wsReplay =
+        req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
+      const kernelOptions = codexKernelRequestOptions(routing, vm, { codexIdentity: effectiveSlotIdentity })
       const httpReplay =
         process.env.VM2API_CODEX_HTTP_WS_REPLAY !== '0' &&
         req.method === 'POST' &&
@@ -1607,7 +1734,7 @@ export async function handleCodexProtocol({
               resolvedAcquireSessionId,
               sessionOptions.epoch,
               kernelOptions,
-              written?.installationId,
+              effectiveSlotIdentity.deviceId || written?.installationId,
             ])
           : null
       const history = httpReplay
@@ -1615,7 +1742,7 @@ export async function handleCodexProtocol({
         : null
       if (history) logBag.hop_meta = { ...logBag.hop_meta, codex_history: history }
       const recordTimingAttempt = (attemptResult, sentBody) => {
-        if (captureOutbound) logBag.outbound_body = sentBody
+        if (captureOutbound && sentBody) logBag.outbound_body = sentBody
         gatewayOutcomeUnknown ||=
           upstreamSentOf(attemptResult) === 'unknown' || gatewayRetryDecision(attemptResult) === 'outcome-unknown'
         const firstTextMs = Number.isFinite(attemptResult?.firstTokenAt)
@@ -1665,6 +1792,7 @@ export async function handleCodexProtocol({
           reserveRetry: reserveSameAccountRetry,
           args: {
             exec: hopExec,
+            ...(isSharedMode ? { mode: 'shared', codexIdentity: effectiveSlotIdentity, onGenerationMismatch } : {}),
             signal: gone.signal,
             timeoutMs: cfg?.limits?.upstream_timeout_ms ?? 600_000,
             idleTimeoutMs: resolveStreamIdleTimeoutMs(routing, cfg),
@@ -1682,9 +1810,14 @@ export async function handleCodexProtocol({
               session,
               options: {
                 ...kernelOptions,
-                installation_id: written?.installationId,
-                ...(isResponsesWs ? { ws_replay: activeSlotSwitched ? {} : req._responsesWsReplay } : {}),
-                ...(httpReplay ? { ws_replay: attempts === 1 && receipt ? receipt.wsReplay : {} } : {}),
+                ...(effectiveSlotIdentity.deviceId ? { installation_id: effectiveSlotIdentity.deviceId } : {}),
+                ...(isResponsesWs
+                  ? { ws_replay: activeSlotSwitched ? {} : wsReplay }
+                  : httpReplay
+                    ? { ws_replay: attempts === 1 && receipt ? receipt.wsReplay : {} }
+                    : wsReplay
+                      ? { ws_replay: wsReplay }
+                      : {}),
               },
             },
           },
@@ -1798,12 +1931,16 @@ export async function handleCodexProtocol({
       }
 
       let { result, policyRefusal } = await runAttempt()
-      // Self-heal an expired access token before any failover decision: rotate
-      // the RT once and retry the same hop. The kernel re-reads the credential
-      // file on every hop, so the retry picks up the fresh token — the same
-      // recovery the quota/search paths already do on 401, and what the
-      // official Codex CLI does client-side (401 expired -> refresh -> retry).
+      // ABI 2 shared kernel is the sole credential writer and already performed
+      // 3-step 401 recovery internally. Surface `401 reauth_required` as grantDead
+      // so persistCodexSlotFailure unschedules the slot & fails over cleanly.
+      if (isKernelReauthRequired(result)) {
+        result = { ...result, grantDead: true, reauthRequired: true }
+      }
+      // Self-heal an expired access token before any failover decision (ABI 1
+      // per-slot only — NEVER race with ABI 2 shared kernel's single writer!).
       if (
+        !isSharedMode &&
         !policyRefusal &&
         isCodexTokenExpired(result) &&
         !gatewayOutcomeUnknown &&
@@ -1993,7 +2130,10 @@ export async function handleCodexProtocol({
 
       const failureCls = policyRefusal ? null : classifyCodexFailure(result)
       if (failureCls?.grantDead || failureCls?.organizationDisabled) {
-        persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt)
+        persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt, {
+          lifecycleTracker: effectiveLifecycleTracker,
+          deadSlotReapConfig: routing?.dead_slot_reap,
+        })
       }
 
       if (policyRefusal) {
@@ -2054,7 +2194,7 @@ export async function handleCodexProtocol({
         return json(res, result?.status >= 400 ? result.status : 502, result?.body)
       }
 
-      if (!policyRefusal && failureCls?.failoverable) {
+      if (!policyRefusal && failureCls?.failoverable && upstreamSentOf(result) !== 'unknown') {
         const sw = await switchCodexNode(failureReport)
         if (sw.ok) {
           if (quotaPark?.limitedUntil && codexTimingAttempts.length > 0 && codexTimingAttempts.at(-1).account_quota) {
@@ -2284,6 +2424,96 @@ function postCodexSearch(args) {
   return postCodexJson({ ...args, url: CODEX_SEARCH_URL, timeoutMs: CODEX_SEARCH_TIMEOUT_MS })
 }
 
+async function trySharedCodexAccountOp({
+  projectRoot,
+  vm,
+  op,
+  body,
+  headers = {},
+  timeoutMs,
+  routing = {},
+  ops = {},
+  signal,
+}) {
+  const hasExplicitDirectSeam = Boolean(ops.fetchImpl || ops.postCodexSearch || ops.postCodexJson || ops.refresh)
+  const hasExplicitSharedSeam = Boolean(ops.callCodexAccountOp || ops.ensureCodexKernel || ops.upsertSharedCodexAccount)
+  if (hasExplicitDirectSeam && !hasExplicitSharedSeam) return null
+  if (!hasExplicitSharedSeam && getCodexKernelMode() !== 'shared') return null
+  const localExit = isLocalEgressProxy(vm?.proxy)
+  const slotProxyUrl = localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm)
+  if (!hasExplicitSharedSeam && !slotProxyUrl && !localExit) return null
+  const codexIdentity = resolveCodexSlotIdentity(projectRoot, vm)
+  const ensureFn = ops.ensureCodexKernel || ensureCodexKernel
+  const ready = await ensureFn(execFor(projectRoot, vm), {
+    projectRoot,
+    routing,
+    proxyUrl: slotProxyUrl,
+    proxyRequired: !localExit || !!slotProxyUrl,
+    codexIdentity,
+  })
+  if (!ready?.ok || ready.mode !== 'shared' || !(Number(ready.envGeneration) >= 1) || !ready.socketPath) {
+    return null
+  }
+  const opFn = ops.callCodexAccountOp || callCodexAccountOp
+  const target = {
+    mode: 'shared',
+    socketPath: ready.socketPath,
+    tokenPath: ready.tokenPath,
+    token: ready.token,
+  }
+  const ref = ready.accountRef || vm.id
+  let envGeneration = Number(ready.envGeneration)
+  const callOnce = (gen) =>
+    opFn(target, ref, op, body, {
+      env_generation: gen,
+      headers,
+      timeoutMs,
+      signal,
+    })
+  let opRes = await callOnce(envGeneration)
+  if (
+    !opRes.ok &&
+    Number(opRes.status) === 409 &&
+    String(opRes.code || opRes.body?.error?.code || '') === 'account_generation_mismatch' &&
+    String(opRes.upstreamSent || '') === '0' &&
+    !signal?.aborted
+  ) {
+    const upsertFn = ops.upsertSharedCodexAccount || upsertSharedCodexAccount
+    const synced = await upsertFn(vm, {
+      projectRoot,
+      routing,
+      proxyUrl: slotProxyUrl,
+      proxyRequired: !localExit || !!slotProxyUrl,
+      codexIdentity,
+      force: true,
+    })
+    if (synced?.ok && Number(synced.envGeneration) >= 1) {
+      envGeneration = Number(synced.envGeneration)
+      opRes = await callOnce(envGeneration)
+    }
+  }
+  const creds = searchCredentials(projectRoot, vm)
+  const text = Buffer.isBuffer(opRes.rawBody)
+    ? opRes.rawBody.toString('utf8')
+    : typeof opRes.body === 'string'
+      ? opRes.body
+      : opRes.body != null
+        ? JSON.stringify(opRes.body)
+        : ''
+  const reauth =
+    opRes.reauthRequired === true ||
+    (Number(opRes.status) === 401 && String(opRes.code || opRes.body?.error?.code || '') === 'reauth_required')
+  return {
+    status: Number(opRes.status) || 0,
+    text,
+    headers: plainHeaders(opRes.headers),
+    accountId: creds.accountId,
+    ...(opRes.upstreamSent ? { upstreamSent: opRes.upstreamSent } : {}),
+    ...(reauth ? { grantDead: true, error: 'oauth_revoked' } : {}),
+    ...(!opRes.ok && !opRes.status ? { error: opRes.code || 'upstream_transport' } : {}),
+  }
+}
+
 function isSearchFailover(out) {
   return Boolean(
     classifyCodexFailure(
@@ -2508,6 +2738,8 @@ export async function handleCodexSearch({
     noQueue: !queueAllowedByHeaders(req.headers),
   }
 
+  logBag.scheduler_session_id = baseAcquireParams.sessionId
+
   const excludedNodeKeys = new Set()
   const gone = clientGoneSignal(req, res)
   let activeLeaseId = null
@@ -2598,14 +2830,27 @@ export async function handleCodexSearch({
       })
       const releaseSearchObs = beginCodexHopObservability(vm.id)
       try {
-        last = await post({
+        const sharedSearch = await trySharedCodexAccountOp({
           projectRoot,
           vm,
+          op: 'search',
           body: outbound,
-          turnMetadata,
-          fetchImpl: ops.fetchImpl,
-          refresh: ops.refresh,
+          headers: turnMetadata ? { 'x-codex-turn-metadata': turnMetadata } : {},
+          timeoutMs: CODEX_SEARCH_TIMEOUT_MS,
+          routing,
+          ops,
+          signal: gone.signal,
         })
+        last =
+          sharedSearch ||
+          (await post({
+            projectRoot,
+            vm,
+            body: outbound,
+            turnMetadata,
+            fetchImpl: ops.fetchImpl,
+            refresh: ops.refresh,
+          }))
       } finally {
         releaseSearchObs()
       }
@@ -2619,9 +2864,25 @@ export async function handleCodexSearch({
         body: parsedBody,
         error: last.error,
         grantDead: last.grantDead,
+        ...(last.upstreamSent ? { upstreamSent: last.upstreamSent } : {}),
       }
       ingestCodexHop(projectRoot, vm.id, attemptResult, Date.now(), normalizeCodexRouting(routing.codex).quota, rt)
       const searchCls = parkCodexGrantDeadIfHit(projectRoot, vm.id, attemptResult, rt)
+
+      if (upstreamSentOf(attemptResult) === 'unknown') {
+        const unknownReport = buildCodexFailureReport(attemptResult, {
+          allow402Failover: true,
+          failoverAny5xx: true,
+        })
+        await releaseActiveLeaseNow({
+          outcome: unknownReport.error_class === 'timeout' ? 'timeout' : 'error',
+          http_status: unknownReport.http_status || undefined,
+          error_class: unknownReport.error_class,
+          error_signature: unknownReport.error_signature,
+          error_message: unknownReport.error_message,
+        })
+        break
+      }
 
       if (!searchCls?.failoverable) {
         await rt.commitLease(activeLeaseId).catch(() => {})
@@ -2862,6 +3123,7 @@ export async function handleCodexImages({
     noQueue: !queueAllowedByHeaders(req.headers),
   }
 
+  logBag.scheduler_session_id = baseAcquireParams.sessionId
   const gone = clientGoneSignal(req, res)
   let activeLeaseId = null
   let activeVmId = null
@@ -2951,17 +3213,35 @@ export async function handleCodexImages({
       })
       const releaseImagesObs = beginCodexHopObservability(vm.id)
       try {
-        last = await post({
-          url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
-          timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
+        const imageOp = kind === 'edits' ? 'images_edit' : 'images_generate'
+        const imageOpHeaders = {
+          ...(turnMetadata ? { 'x-codex-turn-metadata': turnMetadata } : {}),
+          ...extraHeaders,
+        }
+        const sharedImages = await trySharedCodexAccountOp({
           projectRoot,
           vm,
+          op: imageOp,
           body: outboundBody,
-          turnMetadata,
-          extraHeaders,
-          fetchImpl: ops.fetchImpl,
-          refresh: ops.refresh,
+          headers: imageOpHeaders,
+          timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
+          routing,
+          ops,
+          signal: gone.signal,
         })
+        last =
+          sharedImages ||
+          (await post({
+            url: CODEX_IMAGES_URLS[kind] || CODEX_IMAGE_GENERATIONS_URL,
+            timeoutMs: CODEX_IMAGES_TIMEOUT_MS,
+            projectRoot,
+            vm,
+            body: outboundBody,
+            turnMetadata,
+            extraHeaders,
+            fetchImpl: ops.fetchImpl,
+            refresh: ops.refresh,
+          }))
       } finally {
         releaseImagesObs()
       }
@@ -2975,9 +3255,25 @@ export async function handleCodexImages({
         body: parsedBody,
         error: last.error,
         grantDead: last.grantDead,
+        ...(last.upstreamSent ? { upstreamSent: last.upstreamSent } : {}),
       }
       ingestCodexHop(projectRoot, vm.id, attemptResult, Date.now(), normalizeCodexRouting(routing.codex).quota, rt)
       const imageCls = parkCodexGrantDeadIfHit(projectRoot, vm.id, attemptResult, rt)
+
+      if (upstreamSentOf(attemptResult) === 'unknown') {
+        const unknownReport = buildCodexFailureReport(attemptResult, {
+          allow402Failover: true,
+          failoverAny5xx: true,
+        })
+        await releaseActiveLeaseNow({
+          outcome: unknownReport.error_class === 'timeout' ? 'timeout' : 'error',
+          http_status: unknownReport.http_status || undefined,
+          error_class: unknownReport.error_class,
+          error_signature: unknownReport.error_signature,
+          error_message: unknownReport.error_message,
+        })
+        break
+      }
 
       if (!imageCls?.failoverable) {
         await rt.commitLease(activeLeaseId).catch(() => {})

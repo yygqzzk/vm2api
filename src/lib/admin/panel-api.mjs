@@ -12,7 +12,12 @@ import { THINKING_DISPLAY_MODES } from '../protocol/thinking.mjs'
 import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
-import { CRAGGEMINI_PERSONA_PRESETS, CRAGGEMINI_SYSTEM_PROMPT_MAX } from '../gemini/system-prompt.mjs'
+import { getGeminiWafCatalog } from '../gemini/waf-prompt-sanitizer.mjs'
+import {
+  CRAGGEMINI_PERSONA_PRESETS,
+  CRAGGEMINI_SYSTEM_PROMPT_MAX,
+  validateCragGeminiInboundSystemConfig,
+} from '../gemini/system-prompt.mjs'
 import { readSlotProcessStatus } from '../vm/slot-process-status.mjs'
 import { openaiUsageAccountId } from '../vm/codex-slot.mjs'
 import os from 'node:os'
@@ -38,6 +43,8 @@ import {
   resolveInferenceEngine,
   resolveCragKernelVersion,
   resolveKernelDataplane,
+  normalizeModeBBuilderProfile,
+  normalizeModeBMaxBuilders,
   normalizeSessionSlots,
   normalizeSessionIdleTtlSeconds,
   resolveSessionSlots,
@@ -55,7 +62,7 @@ import { attachSupplierFields } from '../afo/supplier-tags.mjs'
 import { nodePlatform } from '../cluster/placement.mjs'
 import { computeWeeklySplit, publicWeeklySplit, weeklySplitConfig } from '../pool/weekly-split.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
-import { pickScheduleFields } from '../pool/schedule-state.mjs'
+import { pickScheduleFields, projectTwoStateStatus } from '../pool/schedule-state.mjs'
 import { warmupSummary } from '../pool/account-warmup.mjs'
 import { socksProxyFamily, normalizeSocksHost } from '../vm/socks-address.mjs'
 import { accountTierKey, isNearLimit, normalizeTiers, resolveTierPolicy } from '../pool/quota-tiers.mjs'
@@ -135,11 +142,13 @@ import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/opena
 import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
+import { readComputerProfile, sanitizeComputerProfileForApi } from '../identity/unified-identity.mjs'
 import {
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
   telemetryUploadInterval,
 } from '../vm/native-telemetry.mjs'
+import { normalizeDeadSlotReapConfig } from '../vm/dead-slot-reaper.mjs'
 
 export function ok(data, meta) {
   const out = { ok: true, data }
@@ -272,6 +281,16 @@ function publicDmi(hardware, smbios) {
     uuid: pick('uuid', 'dmi_uuid'),
   }
   return Object.values(out).some(Boolean) ? out : null
+}
+
+function readSanitizedCodexComputerProfile(projectRoot, vm) {
+  if (!projectRoot || !vm?.id || !isCodexVm(vm)) return null
+  try {
+    const profile = readComputerProfile(path.join(projectRoot, 'data', 'computers', vm.id))
+    return sanitizeComputerProfileForApi(profile)
+  } catch {
+    return null
+  }
 }
 
 /** Sanitized guest facts for panel VM projections. Never copies tokens, IDs, or host paths. */
@@ -569,6 +588,7 @@ export function validatePersonaRoutingPatch(body = {}) {
       problems.push(`craggemini_prompt_normalization 必须是 auto / strict / off，收到 ${raw}`)
     }
   }
+  problems.push(...validateCragGeminiInboundSystemConfig(compat))
   if (compat.overlay_preset != null && String(compat.overlay_preset).trim() !== '') {
     const raw = String(compat.overlay_preset).trim()
     if (!OVERLAY_PRESETS.includes(raw)) {
@@ -964,10 +984,17 @@ export async function buildDashboard({
   // consumes scheduler L1 snapshot or async pgPool listAllSnapshotsAsync (#1043).
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const supplierById = supplierTagStore?.mapFor?.('vm') || null
+  const liveNodesByKey = new Map()
+  if (Array.isArray(liveSnap?.nodes)) {
+    for (const n of liveSnap.nodes) {
+      if (n?.node_key) liveNodesByKey.set(String(n.node_key), n)
+    }
+  }
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
       routingConfig,
       pool,
+      liveNodesByKey,
       nodePenalties,
       poolSnap,
       liveById,
@@ -1055,6 +1082,7 @@ export async function buildDashboard({
     },
     proxy_pool,
     vms,
+    ...(liveSnap?.main_pools || pool.main_pools ? { main_pools: liveSnap?.main_pools || pool.main_pools } : {}),
     routing: {
       sticky_enabled: !!routingConfig?.sticky?.enabled,
       sticky_sessions: stickyStats?.active_sessions ?? 0,
@@ -1106,10 +1134,17 @@ export async function buildVmList({
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const supplierById = supplierTagStore?.mapFor?.('vm') || null
+  const liveNodesByKey = new Map()
+  if (Array.isArray(liveSnap?.nodes)) {
+    for (const n of liveSnap.nodes) {
+      if (n?.node_key) liveNodesByKey.set(String(n.node_key), n)
+    }
+  }
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
       routingConfig,
       pool,
+      liveNodesByKey,
       nodePenalties,
       poolSnap,
       liveById,
@@ -1147,6 +1182,7 @@ export async function buildVmList({
       global_queue_depth: Number(pool.pool_queue?.global_queue_depth) || 0,
       queue_max: pool.pool_queue?.queue_max ?? normalizePoolRouting(routingConfig?.pool).queue_max,
     },
+    ...(liveSnap?.main_pools || pool.main_pools ? { main_pools: liveSnap?.main_pools || pool.main_pools } : {}),
   })
 }
 
@@ -1196,9 +1232,16 @@ export async function buildVmDetail({
     lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
+  const liveNodesByKey = new Map()
+  if (Array.isArray(liveSnap?.nodes)) {
+    for (const n of liveSnap.nodes) {
+      if (n?.node_key) liveNodesByKey.set(String(n.node_key), n)
+    }
+  }
   const summary = enrichVm(listed[0], accountQuota, active, {
     routingConfig,
     pool,
+    liveNodesByKey,
     nodePenalties,
     poolSnap,
     liveById,
@@ -1648,12 +1691,22 @@ export async function buildProbeOne({
   // recorded as oauth_revoked ("凭证吊销" would be a wrong panel verdict).
   if (organizationDisabledProbe(result)) {
     try {
-      markUnschedulable(cfg.paths.project, id, 'organization_disabled', {
-        status: Number(result.usage_status || result.status) || null,
-        message: String(result.usage_error?.message || result.usage_error || result.error || '').slice(0, 500),
-        account_id: accountId || null,
-        at: new Date().toISOString(),
-      })
+      markUnschedulable(
+        cfg.paths.project,
+        id,
+        'organization_disabled',
+        {
+          status: Number(result.usage_status || result.status) || null,
+          message: String(result.usage_error?.message || result.usage_error || result.error || '').slice(0, 500),
+          account_id: accountId || null,
+          at: new Date().toISOString(),
+        },
+        {
+          lifecycleTracker,
+          deadSlotReapConfig: routingConfig?.dead_slot_reap,
+          actor: 'system',
+        },
+      )
     } catch {}
   } else if (fatalUsageCredentialFailure(result)) {
     try {
@@ -1665,7 +1718,11 @@ export async function buildProbeOne({
             message: result.usage_error || result.error || 'OAuth credential was rejected',
           },
         },
-        { lifecycleTracker },
+        {
+          lifecycleTracker,
+          deadSlotReapConfig: routingConfig?.dead_slot_reap,
+          actor: 'system',
+        },
       )
     } catch {}
   }
@@ -2031,6 +2088,8 @@ function presentCompatibility(compat) {
 function presentInference(inference) {
   const out = inference && typeof inference === 'object' && !Array.isArray(inference) ? { ...inference } : {}
   out.session_idle_ttl_seconds = normalizeSessionIdleTtlSeconds(out.session_idle_ttl_seconds)
+  out.mode_b_builder_profile = normalizeModeBBuilderProfile(out.mode_b_builder_profile)
+  out.mode_b_max_builders = normalizeModeBMaxBuilders(out.mode_b_max_builders)
   return out
 }
 
@@ -2064,11 +2123,13 @@ export async function buildRouting({
     websocket: normalizeInferenceWebsocket(routingConfig?.websocket),
     codex: normalizeCodexRouting(routingConfig?.codex),
     gemini: normalizeGeminiRouting(routingConfig?.gemini),
+    gemini_waf_catalog: getGeminiWafCatalog(),
     official_cc: normalizeOfficialCcConfig(routingConfig?.official_cc),
     oauth: { captcha_solver: publicCaptchaSolverConfig(routingConfig?.oauth?.captcha_solver) },
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),
     usage_probe: normalizeUsageProbeConfig(routingConfig?.usage_probe),
     warmup: normalizeWarmupConfig(routingConfig?.warmup),
+    dead_slot_reap: normalizeDeadSlotReapConfig(routingConfig?.dead_slot_reap),
     notify: publicNotifyConfig(routingConfig?.notify),
     vm: normalizeVmConfig(routingConfig?.vm),
     telemetry: {
@@ -2113,10 +2174,17 @@ export async function snapshotAccountPool({
   const pool = poolScheduler?.snapshot?.(liveSnap) || {}
   const nodePenalties = rt?.activeNodePenalties?.() || poolScheduler?.nodePenalties?.() || null
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
+  const liveNodesByKey = new Map()
+  if (Array.isArray(liveSnap?.nodes)) {
+    for (const n of liveSnap.nodes) {
+      if (n?.node_key) liveNodesByKey.set(String(n.node_key), n)
+    }
+  }
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
       routingConfig,
       pool,
+      liveNodesByKey,
       nodePenalties,
       poolSnap,
       liveById,
@@ -2436,9 +2504,14 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     rawNodePenalty && (!rawNodePenalty.node_type || rawNodePenalty.node_type === (isCodex ? 'codex_vm' : 'claude_vm'))
       ? rawNodePenalty
       : null
+  const resetPriority = extras.routingConfig?.pool?.reset_priority !== false
   const scheduleLevel = isCodex
-    ? codexScheduleLevel(v)
-    : resolveCredentialScheduleLevel({ manualLevel: v.schedule_level_manual, unified: acc?.unified || {} })
+    ? codexScheduleLevel(v, { resetPriority })
+    : resolveCredentialScheduleLevel({
+        manualLevel: v.schedule_level_manual,
+        unified: acc?.unified || {},
+        resetPriority,
+      })
   // OpenAI quota mirrors are observations; admission uses the current raw windows and policy.
   if (isCodex && isQuotaWindowReason(v.temp_unschedulable_reason)) {
     v = { ...v, temp_unschedulable_until: null, temp_unschedulable_reason: null }
@@ -2641,6 +2714,13 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     dailySessions,
     now,
   })
+  const nodeKey = formatNodeKey(isCodex ? 'codex_vm' : 'claude_vm', v.id)
+  const liveNode = extras.liveNodesByKey?.get?.(nodeKey) || (isCodex ? codexSeatRow : seatRow) || null
+  const twoState = projectTwoStateStatus({ triad, liveNode })
+  const mainPool = isCodex ? 'openai' : 'anthropic'
+  const effectiveRestrictionUntil =
+    triad.restriction_until ??
+    (Number(liveNode?.restriction_until_ms) > now ? Number(liveNode.restriction_until_ms) : null)
   const slotIdent = extras.slotIdentity || null
   const credLifecycle = extras.credentialLifecycle
   return {
@@ -2676,6 +2756,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     timezone_source: v.timezone_source || 'auto',
     locale: v.locale || null,
     platform: isCodex ? 'openai' : v.platform || 'anthropic',
+    main_pool: mainPool,
     family: isCodex ? 'codex' : v.family || 'claude',
     codex_kernel: !!isCodex,
     email: v.email || acc?.email || workerCred?.email || slotIdent?.email || null,
@@ -2753,7 +2834,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         )
       : (acc?.rpm ?? 0),
     allowed_models: Array.isArray(v.allowed_models) ? v.allowed_models : null,
-    weight: v.weight ?? 1,
+    weight: v.weight ?? 10,
     schedule_level: scheduleLevel.level,
     schedule_level_mode: scheduleLevel.mode,
     active_hours: activeHours,
@@ -2840,10 +2921,15 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     node_cooldown: nodePenalty
       ? { until: nodePenalty.until, reason: nodePenalty.reason, left_ms: Math.max(0, nodePenalty.until - Date.now()) }
       : null,
-    schedule_state: triad.schedule_state,
-    restriction_reason: triad.restriction_reason,
-    restriction_until: triad.restriction_until,
+    availability_state: twoState.availability_state,
+    restricted: twoState.restricted,
+    restrict_reasons: twoState.restrict_reasons,
+    unavailable_reasons: twoState.unavailable_reasons,
+    schedule_state: twoState.schedule_state,
+    restriction_reason: triad.restriction_reason || twoState.restrict_reasons[0] || null,
+    restriction_until: effectiveRestrictionUntil,
     restriction_text: triad.restriction_text,
+    restriction_label: triad.restriction_text,
     restriction_scope: triad.restriction_scope,
     restriction_soft: triad.restriction_soft,
     unschedulable_reason: triad.unschedulable_reason,
@@ -2865,9 +2951,11 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     seats_used: isCodex ? null : Number(seatRow?.seats_used) || 0,
     seats_max: seatsMax,
     seat_sessions: isCodex ? null : Array.isArray(seatRow?.sessions) ? seatRow.sessions : [],
-    queue_depth: isCodex ? null : Number(seatRow?.queue_depth) || 0,
-    schedule_rank: isCodex ? null : (seatRow?.schedule_rank ?? null),
-    schedule_rank_reason: isCodex ? null : (seatRow?.schedule_rank_reason ?? null),
+    queue_depth: isCodex ? Number(codexSeatRow?.queue_depth) || 0 : Number(seatRow?.queue_depth) || 0,
+    schedule_rank: isCodex ? (codexSeatRow?.schedule_rank ?? null) : (seatRow?.schedule_rank ?? null),
+    schedule_rank_reason: isCodex
+      ? (codexSeatRow?.schedule_rank_reason ?? null)
+      : (seatRow?.schedule_rank_reason ?? null),
     inflight: isCodex
       ? Math.max(
           getCodexKernelInFlight(v.id),
@@ -2887,6 +2975,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         (u7 != null && gateZone(u7, weeklySafety, quotaGate) !== GATE_OPEN),
     fingerprint: v.fingerprint || null,
     physical_features: publicPhysicalFeatures(v),
+    computer_profile: isCodex ? readSanitizedCodexComputerProfile(extras.projectRoot, v) : null,
     runtime: v.runtime || null,
     ip: v.ip || v.runtime?.ip || null,
     pid: v.pid || v.runtime?.pid || null,

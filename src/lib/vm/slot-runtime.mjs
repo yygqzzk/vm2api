@@ -16,7 +16,14 @@ import {
   stopCodexKernelAndWait,
   writeCodexKernelConfig,
 } from '../transport/codex-kernel-supervisor.mjs'
-import { runtimeKind, isKvmRuntime } from './runtime-kind.mjs'
+import {
+  RUNTIME_HOST,
+  runtimeKind,
+  isHostCodexSlot,
+  isHostRuntime,
+  isKvmRuntime,
+  usesHostCodexRuntime,
+} from './runtime-kind.mjs'
 import { getVm, listVms, isCodexVm, persistVmRuntime } from './vm-registry.mjs'
 import { resolveCragKernelVersion, resolveInferenceEngine, resolveKernelDataplane } from './slot-engine.mjs'
 import {
@@ -37,7 +44,7 @@ import { syncSlotSeedFiles } from './slot-seed.mjs'
 import { withCragRuntimeAdmission } from './slot-runtime-admission.mjs'
 import { destroySlotDesktop, followSlotDesktop, stopSlotDesktop } from './slot-desktop.mjs'
 
-export { runtimeKind }
+export { runtimeKind, isHostRuntime, isHostCodexSlot, usesHostCodexRuntime }
 
 function unsupportedOnHost(action) {
   return { ok: false, code: 'remote_unsupported', error: `集群节点上的槽位不支持：${action}` }
@@ -68,6 +75,21 @@ export async function startSlotReady(vm, projectRoot, opts = {}) {
 
 async function startSlotReadyAdmitted(vm, projectRoot, opts) {
   const codex = isCodexVm(vm)
+  if (usesHostCodexRuntime(vm)) {
+    const kernel = await ensureSlotInferenceRuntime(vm, projectRoot, opts)
+    if (!kernel.ok) return kernel
+    const runtime = isHostRuntime(vm)
+      ? { ...(vm.runtime || {}), type: RUNTIME_HOST, stopped: false }
+      : vm.runtime || { type: RUNTIME_HOST, stopped: false }
+    return {
+      ok: true,
+      engine: 'codex',
+      host: true,
+      action: kernel.skipped ? 'host-ready' : 'started',
+      runtime,
+      kernel,
+    }
+  }
   if (codex && !slotHost(vm).supports('codex')) return unsupportedOnHost('codex')
   await (opts.ops?.syncSlotSeedFiles || syncSlotSeedFiles)(projectRoot, vm)
   const boot = await (opts.ops?.startSlot || startSlot)(vm, projectRoot, opts)
@@ -82,14 +104,39 @@ async function startSlotReadyAdmitted(vm, projectRoot, opts) {
   return attachInferenceRuntime(boot, vm, projectRoot, opts)
 }
 
-export async function stopSlot(vm) {
-  if (isCodexVm(vm)) stopCodexKernel(vm.id)
+export async function stopSlot(vm, opts = {}) {
+  if (isCodexVm(vm)) {
+    await (opts?.ops?.stopCodexKernel || stopCodexKernel)(vm.id)
+    if (isHostRuntime(vm)) {
+      return {
+        ok: true,
+        action: 'stopped',
+        host: true,
+        runtime: { ...(vm.runtime || {}), type: RUNTIME_HOST, pid: null, stopped: true },
+      }
+    }
+  }
   if (vm?.desktop?.enabled === true) await quietDesktop(vm, stopSlotDesktop)
   return slotHost(vm).stop(vm)
 }
 
 /** Destroy the slot container. Used only by explicit reset / delete. */
 export async function destroySlot(vm, opts) {
+  if (isCodexVm(vm)) {
+    await (opts?.ops?.stopCodexKernel || stopCodexKernel)(vm.id)
+    if (isHostRuntime(vm)) {
+      const runtime = {
+        ...(vm.runtime || {}),
+        type: RUNTIME_HOST,
+        pid: null,
+        ip: null,
+        stopped: true,
+        removed: true,
+      }
+      vm.runtime = runtime
+      return { ok: true, action: 'absent', host: true, teardownConfirmed: true, runtime }
+    }
+  }
   // Any slot that ever had a desktop may still own its browser-profile volume.
   if (vm?.desktop) await quietDesktop(vm, destroySlotDesktop)
   return slotHost(vm).destroy(vm, opts)
@@ -118,6 +165,44 @@ export async function reloadSlotReady(vm, projectRoot, opts = {}) {
 
 async function reloadSlotReadyAdmitted(vm, projectRoot, opts) {
   await (opts.ops?.syncSlotSeedFiles || syncSlotSeedFiles)(projectRoot, vm)
+  if (usesHostCodexRuntime(vm)) {
+    const stop = opts.ops?.stopCodexKernelAndWait || stopCodexKernelAndWait
+    const stopped = await stop(slotExec(projectRoot, vm))
+    if (!stopped.ok) {
+      return {
+        ok: false,
+        code: 'codex_kernel_reload_failed',
+        error: `Codex kernel reload failed (${stopped.reason || 'stop_failed'})`,
+      }
+    }
+    const kernel = await ensureSlotInferenceRuntime(vm, projectRoot, opts)
+    const runtime = isHostRuntime(vm)
+      ? { ...(vm.runtime || {}), type: RUNTIME_HOST, stopped: false }
+      : vm.runtime || null
+    if (kernel?.ok === false) {
+      return {
+        ok: false,
+        host: true,
+        action: 'reloaded',
+        runtime,
+        code: kernel.code,
+        error: kernel.error,
+        kernel,
+        rust: kernel,
+        rust_ok: false,
+      }
+    }
+    return {
+      ok: true,
+      host: true,
+      action: 'reloaded',
+      engine: 'codex',
+      runtime,
+      kernel,
+      rust: kernel,
+      rust_ok: true,
+    }
+  }
   const boot = await (opts.ops?.reloadSlot || reloadSlot)(vm, projectRoot, opts)
   if (!boot?.ok) return boot
   persistVmRuntime(projectRoot, vm.id, boot.runtime)
@@ -189,7 +274,7 @@ async function ensureSlotInferenceRuntimeAdmitted(vm, projectRoot, opts) {
       proxyRequired: !localExit || !!proxyUrl,
       routing,
     })
-    const kernel = await start(slotExec(projectRoot, vm), { timeoutMs: opts.timeoutMs })
+    const kernel = await start(slotExec(projectRoot, vm), { timeoutMs: opts.timeoutMs, projectRoot, routing })
     if (!kernel?.ok) {
       return {
         ok: false,

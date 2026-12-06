@@ -79,6 +79,9 @@ var (
 	reServerToolType         = regexp.MustCompile(`^(?:(?:web_search|web_fetch|code_execution|text_editor|computer|bash|memory|advisor)_\d+|tool_search_tool_[a-z0-9_]+|str_replace_based_edit_tool)$`)
 	reWebSearchServerType    = regexp.MustCompile(`^web_search_\d+$`)
 	reOfficialMCPTool        = regexp.MustCompile(`^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_.:-]+$`)
+	reLocalCommandRecord     = regexp.MustCompile(`^<command-name>/([A-Za-z][A-Za-z0-9:_-]*)</command-name>[ \t\r\n]*<command-message>([A-Za-z][A-Za-z0-9:_-]*)</command-message>[ \t\r\n]*<command-args>([\s\S]*)</command-args>$`)
+	reLocalCommandArgTag     = regexp.MustCompile(`</?(?:command-name|command-message|command-args|local-command-stdout|system-reminder|local-command-caveat)>`)
+	reLocalCommandStdoutTag  = regexp.MustCompile(`</?local-command-stdout>`)
 
 	// Clone / third-party harness signatures (applied to zero-width-stripped text).
 	reCloneOmpUA         = regexp.MustCompile(`(?i)oh-my-pi|\bomp/`)
@@ -101,7 +104,7 @@ var (
 	reCloneDeepSeekSys   = regexp.MustCompile(`(?i)\bpowered by DeepSeek Harness\b`)
 	reCloneKeliAgentSys  = regexp.MustCompile(`(?i)你是\s*Keli Agent\b|\bYou are Keli Agent\b`)
 	reCloneToonflowSys   = regexp.MustCompile(`(?i)你是\s*Toonflow\b|\bYou are Toonflow\b`)
-	reOfficialChildTitle = regexp.MustCompile(`^You write short session titles\b`)
+	reOfficialChildTitle = regexp.MustCompile(`^(?:You write short session titles\b|You are naming a coding session so the user can pick it out of a long list of sessions\.)`)
 	metaWrapperTags      = [2][2]string{
 		{"<system-reminder>", "</system-reminder>"},
 		{"<local-command-caveat>", "</local-command-caveat>"},
@@ -162,6 +165,7 @@ var officialClaudeCodeToolNames = map[string]struct{}{
 	"Sleep":                   {},
 	"Snip":                    {},
 	"StructuredOutput":        {},
+	"SubagentHandback":        {},
 	"SubscribePR":             {},
 	"Task":                    {},
 	"TaskCreate":              {},
@@ -428,17 +432,39 @@ func IsOfficialClaudeTool(tool map[string]any, allowClassifierTool bool) bool {
 	return false
 }
 
-func hasNonOfficialTools(raw map[string]any, allowClassifierTool bool) bool {
+// officialCCCoreTools is the minimal standard core tool set required for
+// non-auxiliary official Claude Code requests. Extra tools are allowed.
+var officialCCCoreTools = []string{"Bash", "Read", "Edit"}
+
+// HasStandardOfficialCoreTools checks whether raw["tools"] contains all 3 core
+// Claude Code built-in tools (Bash, Read, Edit) with exact case-sensitive names
+// and custom/empty tool type.
+func HasStandardOfficialCoreTools(raw map[string]any) bool {
 	tools, ok := raw["tools"].([]any)
-	if !ok || len(tools) == 0 {
+	if !ok || len(tools) < len(officialCCCoreTools) {
 		return false
 	}
+	var hasBash, hasRead, hasEdit bool
 	for _, item := range tools {
 		tm, ok := item.(map[string]any)
 		if !ok {
-			return true
+			continue
 		}
-		if !IsOfficialClaudeTool(tm, allowClassifierTool) {
+		typ, _ := tm["type"].(string)
+		typ = strings.TrimSpace(typ)
+		if typ != "" && typ != "custom" {
+			continue
+		}
+		name, _ := tm["name"].(string)
+		switch strings.TrimSpace(name) {
+		case "Bash":
+			hasBash = true
+		case "Read":
+			hasRead = true
+		case "Edit":
+			hasEdit = true
+		}
+		if hasBash && hasRead && hasEdit {
 			return true
 		}
 	}
@@ -656,7 +682,84 @@ func stripLeadingMetaWrappers(text string) string {
 	return stripped
 }
 
-func firstUserCandidateTexts(raw map[string]any) []string {
+func isLocalCommandRecord(text string) bool {
+	m := reLocalCommandRecord.FindStringSubmatch(trimASCII(text))
+	return m != nil && m[1] == m[2] && !reLocalCommandArgTag.MatchString(asciiLower(m[3]))
+}
+
+func isLocalCommandStdout(text string) bool {
+	t := trimASCII(text)
+	const open, close = "<local-command-stdout>", "</local-command-stdout>"
+	if !strings.HasPrefix(t, open) || !strings.HasSuffix(t, close) {
+		return false
+	}
+	return !reLocalCommandStdoutTag.MatchString(asciiLower(t[len(open) : len(t)-len(close)]))
+}
+
+// Mirrors Node firstUserTextAfterLocalCommands: traverse only a leading run of
+// complete command/meta blocks, never later turns or text inside tool results.
+func firstUserTextAfterLocalCommands(msgs []any) (string, bool) {
+	sawUser, sawCommand := false, false
+	for _, item := range msgs {
+		m, ok := item.(map[string]any)
+		if !ok || m["role"] != "user" {
+			if sawUser {
+				return "", false
+			}
+			continue
+		}
+		sawUser = true
+		var blocks []any
+		switch c := m["content"].(type) {
+		case string:
+			blocks = []any{c}
+		case []any:
+			blocks = c
+		default:
+			return "", false
+		}
+		for _, block := range blocks {
+			var text string
+			var hasText bool
+			switch b := block.(type) {
+			case string:
+				text, hasText = b, true
+			case map[string]any:
+				if b["type"] == "text" {
+					text, hasText = b["text"].(string)
+				}
+			}
+			if !hasText {
+				return "", false
+			}
+			if text == "" {
+				continue
+			}
+			stripped, count, valid := consumeLeadingMetaWrappers(text)
+			if !valid {
+				return "", false
+			}
+			if count > 0 && stripped == "" {
+				continue
+			}
+			if isLocalCommandRecord(stripped) {
+				sawCommand = true
+				continue
+			}
+			if sawCommand && isLocalCommandStdout(stripped) {
+				continue
+			}
+			lower := asciiLower(trimLeftASCII(stripped))
+			if strings.HasPrefix(lower, "<command-") || strings.HasPrefix(lower, "<local-command-stdout") {
+				return "", false
+			}
+			return text, sawCommand
+		}
+	}
+	return "", false
+}
+
+func firstUserCandidateTexts(raw map[string]any, allowAllFirstUserTextBlocks bool) []string {
 	msgs, ok := raw["messages"].([]any)
 	if !ok || len(msgs) == 0 {
 		return []string{""}
@@ -700,6 +803,7 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 			hasFirst := false
 			var firstNonMeta string
 			hasNonMeta := false
+			var allTexts []string
 			for _, blk := range c {
 				var txt string
 				var hasTxt bool
@@ -718,13 +822,18 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 					hasFirst = true
 					firstText = txt
 				}
+				if allowAllFirstUserTextBlocks && txt != "" {
+					allTexts = append(allTexts, txt)
+				}
 				if txt == "" || isMetaWrapperOnly(txt) {
 					continue
 				}
 				if !hasNonMeta {
 					hasNonMeta = true
 					firstNonMeta = txt
-					break
+					if !allowAllFirstUserTextBlocks {
+						break
+					}
 				}
 			}
 			if !sawFirstUser {
@@ -734,12 +843,26 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 				} else {
 					addCand("")
 				}
-				if hasFirst && firstText != "" && !isMetaWrapperOnly(firstText) {
+				if allowAllFirstUserTextBlocks {
+					for _, txt := range allTexts {
+						addCand(txt)
+					}
+					if hasNonMeta {
+						sawNonMeta = true
+					}
+				} else if hasFirst && firstText != "" && !isMetaWrapperOnly(firstText) {
 					sawNonMeta = true
 				} else if hasNonMeta {
 					addCand(firstNonMeta)
 					sawNonMeta = true
 				}
+			} else if allowAllFirstUserTextBlocks && hasNonMeta {
+				for _, txt := range allTexts {
+					if !isMetaWrapperOnly(txt) {
+						addCand(txt)
+					}
+				}
+				sawNonMeta = true
 			} else if hasFirst && firstText != "" && !isMetaWrapperOnly(firstText) {
 				addCand(firstText)
 				sawNonMeta = true
@@ -748,6 +871,10 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 		if sawFirstUser && sawNonMeta {
 			break
 		}
+	}
+	// Append without changing the ordering of any existing candidate.
+	if text, ok := firstUserTextAfterLocalCommands(msgs); ok {
+		addCand(text)
 	}
 	if len(candidates) == 0 {
 		return []string{""}
@@ -816,7 +943,8 @@ func parseBillingHeader(sysTexts []string, raw map[string]any) parsedBillingHead
 
 	if res.FP3 != "" {
 		matched := false
-		for _, cand := range firstUserCandidateTexts(raw) {
+		allowAll := strings.EqualFold(res.Entrypoint, "claude-desktop-3p")
+		for _, cand := range firstUserCandidateTexts(raw, allowAll) {
 			if ComputeClaudeCodeFingerprintUTF16(cand, res.Version) == res.FP3 {
 				matched = true
 				break
@@ -1139,7 +1267,44 @@ func isDirectAuxiliaryRequest(headers map[string]string, raw map[string]any, sys
 			return true
 		}
 	}
-	if toolCount(raw) == 0 && (hasAnchoredChildPrefix(anchor) || reOfficialChildTitle.MatchString(strings.TrimSpace(anchor))) {
+	if toolCount(raw) == 0 && (hasAnchoredChildPrefix(anchor) || isDirectTitleSystemBlocks(sysTexts, billing.Present)) {
+		return true
+	}
+	return false
+}
+
+func isDirectTitleSystemBlocks(sysTexts []string, billingPresent bool) bool {
+	idx := 0
+	if billingPresent {
+		idx = 1
+	}
+	if idx >= len(sysTexts) {
+		return false
+	}
+	if reOfficialChildTitle.MatchString(strings.TrimSpace(sysTexts[idx])) {
+		return true
+	}
+	return len(sysTexts) == idx+2 &&
+		hasAnchoredIdentityPrefix(sysTexts[idx]) &&
+		reOfficialChildTitle.MatchString(strings.TrimSpace(sysTexts[idx+1]))
+}
+
+func isProxiedAuxiliaryRequest(headers map[string]string, raw map[string]any, sysTexts []string, billing parsedBillingHeader, isSecMon bool) bool {
+	if isSecMon {
+		return true
+	}
+	if isDirectSideQuery(raw, sysTexts, billing) {
+		return true
+	}
+	anchor := anchoredSystemBlock(sysTexts, billing.Present)
+	reqClass := strings.ToLower(headerVal(headers, "x-claude-code-request-class"))
+	switch reqClass {
+	case "compaction", "auxiliary", "side_reply", "subagent":
+		if hasAnchoredOfficialBlock(anchor, true, toolCount(raw) == 0) {
+			return true
+		}
+	}
+	if toolCount(raw) == 0 && (hasAnchoredChildPrefix(anchor) || isDirectTitleSystemBlocks(sysTexts, billing.Present)) {
 		return true
 	}
 	return false
@@ -1175,8 +1340,9 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 	sysTexts := systemTextsFromMap(raw)
 	isSecMon := isOfficialSecurityMonitorPrompt(sysTexts)
 	zeroTools := toolCount(raw) == 0
+	hasCoreTools := HasStandardOfficialCoreTools(raw)
 
-	// Gate 0: Hard disqualifiers (OpenAI tools, clones, invalid billing, non-official tools).
+	// Gate 0: Hard disqualifiers (OpenAI tools, clones, invalid billing).
 	if hasOpenAIToolShape(raw) {
 		return OfficialCCVerdict{Tier: failTier(ua), FailReasons: []string{"openai_tool_shape"}}
 	}
@@ -1192,13 +1358,6 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 		return OfficialCCVerdict{
 			Tier:        failTier(ua),
 			FailReasons: []string{billing.FailReason},
-		}
-	}
-	if hasNonOfficialTools(raw, isSecMon) {
-		return OfficialCCVerdict{
-			Tier:                failTier(ua),
-			HasNonOfficialTools: true,
-			FailReasons:         []string{"non_official_tool"},
 		}
 	}
 
@@ -1248,8 +1407,16 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 
 		// Tier 1: official_direct (claude-code-20250219 beta + official anchored system at block 0 or 1).
 		anchor := anchoredSystemBlock(sysTexts, billing.Present)
+		isDirectAux := isDirectAuxiliaryRequest(headers, raw, sysTexts, billing, isSecMon)
 		if hasBetaToken(headers, officialCCBetaToken) &&
 			(hasAnchoredOfficialBlock(anchor, true, zeroTools) || (isSecMon && hasTranscriptOrClassifyTool(raw))) {
+			if !isDirectAux && !hasCoreTools {
+				return OfficialCCVerdict{
+					Tier:             "spoofed_claude_code",
+					HasForeignSystem: hasForeign,
+					FailReasons:      []string{"missing_standard_tools"},
+				}
+			}
 			return OfficialCCVerdict{
 				Tier:             "official_direct",
 				Official:         true,
@@ -1260,7 +1427,7 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 		}
 
 		// Tier 2: official_auxiliary (strict subtypes with full H1+H2+B1 already verified).
-		if isDirectAuxiliaryRequest(headers, raw, sysTexts, billing, isSecMon) {
+		if isDirectAux {
 			return OfficialCCVerdict{
 				Tier:             "official_auxiliary",
 				Official:         true,
@@ -1286,6 +1453,8 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 			FailReasons:      []string{"proxied_detection_disabled"},
 		}
 	}
+
+	isProxiedAux := isProxiedAuxiliaryRequest(headers, raw, sysTexts, billing, isSecMon)
 
 	// Tier 3a: Anchored verified billing header in system[0] WITH verified fp3.
 	if billing.Present && billing.Valid {
@@ -1328,6 +1497,12 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 					FailReasons: []string{"missing_official_system"},
 				}
 			}
+			if !isProxiedAux && !hasCoreTools {
+				return OfficialCCVerdict{
+					Tier:        "third_party",
+					FailReasons: []string{"missing_standard_tools"},
+				}
+			}
 			return OfficialCCVerdict{
 				Tier:             "official_proxied",
 				Official:         true,
@@ -1348,6 +1523,12 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 			return OfficialCCVerdict{
 				Tier:        "third_party",
 				FailReasons: []string{"missing_official_system"},
+			}
+		}
+		if !isProxiedAux && !hasCoreTools {
+			return OfficialCCVerdict{
+				Tier:        "third_party",
+				FailReasons: []string{"missing_standard_tools"},
 			}
 		}
 		return OfficialCCVerdict{
@@ -1392,7 +1573,21 @@ func VerifyOfficialClaudeCode(headers map[string]string, raw map[string]any, det
 		len(sysTexts) == 1 &&
 		hasAnchoredIdentityPrefix(sysTexts[0]) &&
 		hasBetaToken(headers, officialInterleavedBetaToken)
-	if hasSubstantialMultiBlockOfficialPrompt(sysTexts) || isVerifiedWarmup || isSecMon {
+	if isVerifiedWarmup || isSecMon {
+		return OfficialCCVerdict{
+			Tier:             "official_proxied",
+			Official:         true,
+			Proxied:          true,
+			AllowPassthrough: true,
+		}
+	}
+	if hasSubstantialMultiBlockOfficialPrompt(sysTexts) {
+		if !isProxiedAux && !hasCoreTools {
+			return OfficialCCVerdict{
+				Tier:        "third_party",
+				FailReasons: []string{"missing_standard_tools"},
+			}
+		}
 		return OfficialCCVerdict{
 			Tier:             "official_proxied",
 			Official:         true,
