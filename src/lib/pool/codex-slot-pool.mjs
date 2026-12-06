@@ -359,7 +359,7 @@ export function classifyCodexFailure(
       scope: 'account',
       action: 'continue-and-cooldown',
       reason: isUsageLimit ? 'usage_limit_reached' : 'rate_limited',
-      cooldownUntil: now + 60_000,
+      cooldownUntil: now + (isUsageLimit ? 60_000 : 8_000),
       failoverable: !sentUnknown,
       errorClass: isUsageLimit
         ? 'quota_exhausted'
@@ -370,6 +370,8 @@ export function classifyCodexFailure(
   const isTransport = result.transportError === true || status === 0
   const isTimeout = status === 408 || status === 504 || code === 'upstream_timeout'
   const is502Transport = status === 502 && /upstream_transport|worker_transport|transport/i.test(code)
+  const isOverloaded503 =
+    status === 503 && (/overloaded|server_is_overloaded|overloaded_error/i.test(code) || /overloaded/i.test(message))
   const is503Failover =
     status === 503 &&
     (code === 'no_capacity' ||
@@ -407,13 +409,15 @@ export function classifyCodexFailure(
     retrySameAccount: retrySame,
     retrySame,
     failoverable,
-    errorClass: classifyErrorClass({
-      status,
-      errorCode: code,
-      reason: message,
-      isTransport,
-      isTimeout,
-    }),
+    errorClass: isOverloaded503
+      ? 'overloaded529'
+      : classifyErrorClass({
+          status,
+          errorCode: code,
+          reason: message,
+          isTransport,
+          isTimeout,
+        }),
   })
 }
 

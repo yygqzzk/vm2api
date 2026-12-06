@@ -31,7 +31,14 @@ function summary(record) {
 }
 
 export class TestReports {
-  constructor({ db, projectRoot, vm = (id) => getVm(projectRoot, id), now = () => Date.now(), schedule = null }) {
+  constructor({
+    db,
+    projectRoot,
+    vm = (id) => getVm(projectRoot, id),
+    now = () => Date.now(),
+    schedule = null,
+    stagger = null,
+  }) {
     const migrationsDir = fileURLToPath(
       new URL(db?.engine === 'postgres' ? './pg-migrations/' : './migrations/', import.meta.url),
     )
@@ -41,7 +48,15 @@ export class TestReports {
     this.vm = vm
     this.now = now
     this.schedule = schedule
-    this.auto = new TestAutoSchedule({ settings: this.settings, projectRoot, vm, rule: (id) => this.rule(id), now })
+    this.stagger = stagger
+    this.auto = new TestAutoSchedule({
+      settings: this.settings,
+      projectRoot,
+      vm,
+      rule: (id) => this.rule(id),
+      now,
+      stagger,
+    })
     this.insert = db.prepare(
       'INSERT INTO fork_test_reports (vm_id, source, model, verdict, started_at, record_json) VALUES (?, ?, ?, ?, ?, ?)',
     )
@@ -199,12 +214,23 @@ export class TestReports {
       const records = histories.get(vm.id).slice(0, REPORT_LIMIT_PER_VM)
       const raw = this.vm(vm.id) || vm
       const schedule = this.schedule?.(vm.id)
+      const staggerStatus = this.stagger?.slotStatus?.(vm.id, raw) || null
       const scheduling = vm.schedule_state ? vm : resolveSlotState({ vm: raw })
+      const testScheduleEnabled =
+        staggerStatus?.managed === true || schedule?.enabled === true || this.auto.plan(vm.id)?.enabled === true
       return {
         vm_id: vm.id,
         vm_name: vm.name || vm.id,
         platform: isCodexVm(vm) ? 'openai' : 'anthropic',
         scheduling: {
+          availability_state:
+            scheduling.availability_state ??
+            (scheduling.schedule_state === 'off' || scheduling.schedule_state === 'unschedulable'
+              ? 'unavailable'
+              : 'available'),
+          restricted: scheduling.restricted ?? scheduling.schedule_state === 'restricted',
+          restrict_reasons: scheduling.restrict_reasons || [],
+          unavailable_reasons: scheduling.unavailable_reasons || [],
           schedule_state: scheduling.schedule_state,
           restriction_reason: scheduling.restriction_reason,
           restriction_text: scheduling.restriction_text,
@@ -215,9 +241,17 @@ export class TestReports {
           status: raw.status || null,
         },
         automatic: this.auto.view(vm.id),
-        test_schedule: schedule
-          ? { enabled: schedule.enabled, next_run_at: schedule.next_run_at, parse_error: schedule.parse_error }
-          : { enabled: this.auto.plan(vm.id)?.enabled === true, next_run_at: null },
+        test_schedule: staggerStatus?.managed
+          ? {
+              enabled: true,
+              managed_by: 'stagger',
+              next_run_at: staggerStatus.next_run_at || schedule?.next_run_at || null,
+              parse_error: false,
+            }
+          : schedule
+            ? { enabled: schedule.enabled, next_run_at: schedule.next_run_at, parse_error: schedule.parse_error }
+            : { enabled: testScheduleEnabled, next_run_at: null },
+        stagger: staggerStatus,
         latest: records[0] ? summary(records[0]) : null,
         history: records.map(({ id, started_at, ok, verdict, rule, source, automation }) => ({
           id,

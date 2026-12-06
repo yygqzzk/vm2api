@@ -30,8 +30,10 @@ import {
 } from './codex-convert.mjs'
 import {
   extraFromCodexHeaders,
+  extraFromCodexRateLimitEvent,
   codexCreditsFromHeaders,
   codexQuotaPark,
+  parseCodexBodyResetMs,
   CODEX_DEFAULT_PARK_MS,
 } from './codex-usage.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
@@ -134,6 +136,49 @@ const CODEX_KERNEL_HEADER_ALLOWLIST = Object.freeze([
 
 const CODEX_OBS_MAX_CONCURRENCY = 10_000
 const CODEX_OBS_SLOT_TTL_SEC = 300
+const CODEX_BARE_403_WINDOW_MS = 5 * 60_000
+const CODEX_VM_ACTIVITY_CAP = 2000
+
+const codexVmLastUsedAt = new Map()
+const codexBare403Window = new Map()
+
+export function markCodexVmUsed(vmId, now = Date.now()) {
+  const id = String(vmId || '').trim()
+  if (!id) return
+  if (codexVmLastUsedAt.size >= CODEX_VM_ACTIVITY_CAP && !codexVmLastUsedAt.has(id)) {
+    const oldest = codexVmLastUsedAt.keys().next().value
+    if (oldest) codexVmLastUsedAt.delete(oldest)
+  }
+  codexVmLastUsedAt.delete(id)
+  codexVmLastUsedAt.set(id, Number(now) || Date.now())
+}
+
+export function getCodexVmLastUsed(vmId) {
+  const id = String(vmId || '').trim()
+  return id ? codexVmLastUsedAt.get(id) || 0 : 0
+}
+
+function recordCodexBare403(vmId, now = Date.now()) {
+  const id = String(vmId || '').trim()
+  if (!id) return 1
+  const entry = codexBare403Window.get(id)
+  const fresh = entry && now - entry.firstAt <= CODEX_BARE_403_WINDOW_MS
+  const next = fresh
+    ? { count: entry.count + 1, firstAt: entry.firstAt, lastAt: now }
+    : { count: 1, firstAt: now, lastAt: now }
+  if (codexBare403Window.size >= CODEX_VM_ACTIVITY_CAP && !codexBare403Window.has(id)) {
+    const oldest = codexBare403Window.keys().next().value
+    if (oldest) codexBare403Window.delete(oldest)
+  }
+  codexBare403Window.delete(id)
+  codexBare403Window.set(id, next)
+  return next.count
+}
+
+function resetCodexBare403(vmId) {
+  const id = String(vmId || '').trim()
+  if (id) codexBare403Window.delete(id)
+}
 
 /**
  * Non-blocking, fail-open Codex hop observability:
@@ -398,25 +443,36 @@ function normalizeCodexWsFirstEventError(result) {
 
 function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null, schedulerRuntime = null) {
   const headers = result?.headers || {}
-  const extra = extraFromCodexHeaders(headers, now)
+  const extra = extraFromCodexHeaders(headers, now) || result?.streamedRateLimitExtra || null
+  const extraPark = extra ? codexQuotaPark(extra, now) : { limited: false, until: null }
+  const bodyResetMs = parseCodexBodyResetMs(result?.body, now)
   let limitedUntil = null
   let resetAt = 0
   let quotaExceeded = false
   const failureDecision = classifyCodexFailure(result)
   const isUsageLimitFailure = failureDecision?.reason === 'usage_limit_reached'
+  const retry = retryAfterSeconds(
+    headers['retry-after'] ?? headers['Retry-After'] ?? result.upstreamError?.retry_after,
+    now,
+  )
+  resetAt = Math.max(extraPark.until || 0, retry ? now + retry * 1000 : 0, bodyResetMs || 0)
+  const shouldHardPark429 =
+    Boolean(result?.accountQuotaRejected) ||
+    isUsageLimitFailure ||
+    extraPark.limited ||
+    (retry != null && retry > 8) ||
+    (bodyResetMs != null && bodyResetMs > now + 8_000)
   if (
-    result?.accountQuotaRejected ||
-    (isCodexFailoverError(result) && (Number(result?.status) === 429 || isUsageLimitFailure))
+    shouldHardPark429 &&
+    (result?.accountQuotaRejected ||
+      (isCodexFailoverError(result) && (Number(result?.status) === 429 || isUsageLimitFailure)))
   ) {
-    const retry = retryAfterSeconds(
-      headers['retry-after'] ?? headers['Retry-After'] ?? result.upstreamError?.retry_after,
-      now,
-    )
-    resetAt = Math.max(extra ? codexQuotaPark(extra, now).until || 0 : 0, retry ? now + retry * 1000 : 0)
     limitedUntil = resetAt || now + CODEX_DEFAULT_PARK_MS
     quotaExceeded = isUsageLimitFailure
   }
-  if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
+  if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) {
+    return resetAt > now ? { limitedUntil: null, resetsAtMs: resetAt } : null
+  }
   const updated = persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy })
   if (
     updated &&
@@ -425,12 +481,21 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   ) {
     schedulerRuntime.enqueueCodexVmTelemetry(updated, { now })
   }
-  if (!result?.accountQuotaRejected && Number(result?.status) !== 429 && !isUsageLimitFailure) return null
-  const persisted = Date.parse(updated?.codex?.extra?.codex_limited_until || '') || limitedUntil
+  if (!result?.accountQuotaRejected && Number(result?.status) !== 429 && !isUsageLimitFailure) {
+    return extraPark.until && extraPark.until > now ? { limitedUntil: null, resetsAtMs: extraPark.until } : null
+  }
+  const persisted =
+    Date.parse(updated?.codex?.extra?.codex_limited_until || '') || limitedUntil || (resetAt > now ? resetAt : null)
   if (!persisted) return null
   return {
-    limitedUntil: new Date(persisted).toISOString(),
-    retryAfterSec: resetAt || persisted > limitedUntil ? Math.max(1, Math.ceil((persisted - now) / 1000)) : undefined,
+    ...(limitedUntil || Date.parse(updated?.codex?.extra?.codex_limited_until || '')
+      ? { limitedUntil: new Date(persisted).toISOString() }
+      : {}),
+    resetsAtMs: Math.max(persisted, resetAt || 0),
+    retryAfterSec:
+      resetAt || persisted > (limitedUntil || 0)
+        ? Math.max(1, Math.ceil((Math.max(persisted, resetAt || 0) - now) / 1000))
+        : undefined,
   }
 }
 
@@ -554,6 +619,23 @@ export function imageGenUsageFromSseLine(line) {
   }
 }
 
+export function rateLimitExtraFromSseLine(line, now = Date.now()) {
+  if (
+    typeof line !== 'string' ||
+    !line.startsWith('data:') ||
+    (!line.includes('rate_limits') && !line.includes('rateLimits'))
+  ) {
+    return null
+  }
+  try {
+    const ev = JSON.parse(line.slice(5).trim())
+    if (ev?.type !== 'codex.rate_limits' && !ev?.rate_limits && !ev?.rateLimits) return null
+    return extraFromCodexRateLimitEvent(ev, now)
+  } catch {
+    return null
+  }
+}
+
 function disabledImageTool(body, logBag) {
   for (const tool of imageGenerationTools(body)) {
     const model = typeof tool.model === 'string' ? tool.model.trim() : ''
@@ -644,6 +726,7 @@ function persistCodexSlotFailure(
 }
 
 function buildCodexFailureReport(result, opts = {}) {
+  const now = opts.now || Date.now()
   const httpStatus = Number(result?.status) || 0
   const code = String(result?.body?.error?.code || result?.error_code || result?.error || '').trim()
   const msg = String(result?.body?.error?.message || result?.error || '').trim()
@@ -659,13 +742,27 @@ function buildCodexFailureReport(result, opts = {}) {
           isTransport: Boolean(result?.transportError) || httpStatus === 0,
           isTimeout: httpStatus === 408 || httpStatus === 504 || code === 'upstream_timeout',
         })
-  const retryAfterSec = parseRetryAfterSec(result?.headers)
+  let retryAfterSec = parseRetryAfterSec(result?.headers)
+  if (retryAfterSec == null && opts.bare403Count === 1) {
+    retryAfterSec = 30
+  }
+  let quotaHeaders = null
+  if (errorClass === 'quota_exhausted') {
+    const extra = extraFromCodexHeaders(result?.headers || {}, now) || result?.streamedRateLimitExtra || null
+    const extraReset = extra ? codexQuotaPark(extra, now).until : null
+    const bodyReset = parseCodexBodyResetMs(result?.body, now)
+    const resetsAtMs = [opts.quotaPark?.resetsAtMs, extraReset, bodyReset].filter((v) => Number.isFinite(v) && v > now)
+    if (resetsAtMs.length > 0) {
+      quotaHeaders = { resets_at_ms: Math.trunc(Math.max(...resetsAtMs)) }
+    }
+  }
   return {
     http_status: httpStatus,
     error_class: errorClass,
     ...(code ? { error_signature: code.slice(0, 128) } : {}),
     ...(msg ? { error_message: msg.slice(0, 300) } : {}),
     ...(retryAfterSec != null ? { retry_after_sec: retryAfterSec } : {}),
+    ...(quotaHeaders ? { quota_headers: quotaHeaders } : {}),
   }
 }
 
@@ -1449,6 +1546,7 @@ export async function handleCodexProtocol({
           error_signature: failureReport.error_signature,
           error_message: failureReport.error_message,
           retry_after_sec: failureReport.retry_after_sec,
+          ...(failureReport.quota_headers ? { quota_headers: failureReport.quota_headers } : {}),
         })
         return { ok: false, exhausted: true }
       }
@@ -1783,7 +1881,9 @@ export async function handleCodexProtocol({
         return true
       }
       const runHop = () => {
+        markCodexVmUsed(vm.id)
         const hopBody = httpReplay && attempts === 1 && receipt?.replayBody ? receipt.replayBody : outboundBody
+        let streamedRateLimitExtra = null
         return runCodexKernelHop({
           hop,
           onAttempt: recordTimingAttempt,
@@ -1840,6 +1940,8 @@ export async function handleCodexProtocol({
               })
             }
             if (conversionError) return
+            const evExtra = rateLimitExtraFromSseLine(line)
+            if (evExtra) streamedRateLimitExtra = evExtra
             const tier = serviceTierFromSseLine(line)
             if (tier) responseServiceTier = tier
             const seen = usageFromSseLine(line)
@@ -1879,7 +1981,10 @@ export async function handleCodexProtocol({
               res.write(named)
             }
           },
-        }).then(normalizeCodexWsFirstEventError)
+        }).then((r) => {
+          const normalized = normalizeCodexWsFirstEventError(r)
+          return streamedRateLimitExtra ? { ...normalized, streamedRateLimitExtra } : normalized
+        })
       }
 
       const runAttempt = async () => {
@@ -2035,6 +2140,7 @@ export async function handleCodexProtocol({
       const delivered = !policyRefusal && !conversionError && result?.ok
 
       if (delivered) {
+        resetCodexBare403(vm.id)
         if (
           receipt &&
           attempts === 1 &&
@@ -2129,6 +2235,13 @@ export async function handleCodexProtocol({
       }
 
       const failureCls = policyRefusal ? null : classifyCodexFailure(result)
+      const isBare403 =
+        Boolean(failureCls) &&
+        Number(result?.status) === 403 &&
+        !failureCls.grantDead &&
+        !failureCls.organizationDisabled &&
+        !failureCls.proxyEdgeForbidden
+      const bare403Count = isBare403 ? recordCodexBare403(vm.id) : 0
       if (failureCls?.grantDead || failureCls?.organizationDisabled) {
         persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt, {
           lifecycleTracker: effectiveLifecycleTracker,
@@ -2162,7 +2275,7 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      const failureReport = buildCodexFailureReport(result)
+      const failureReport = buildCodexFailureReport(result, { bare403Count, quotaPark })
       if (quotaPark?.retryAfterSec && failureReport.retry_after_sec == null) {
         failureReport.retry_after_sec = quotaPark.retryAfterSec
       }
@@ -2184,6 +2297,7 @@ export async function handleCodexProtocol({
             error_signature: failureReport.error_signature,
             error_message: failureReport.error_message,
             retry_after_sec: failureReport.retry_after_sec,
+            ...(failureReport.quota_headers ? { quota_headers: failureReport.quota_headers } : {}),
           })
         }
         stats.errors++
@@ -2227,6 +2341,7 @@ export async function handleCodexProtocol({
         error_signature: failureReport.error_signature,
         error_message: failureReport.error_message,
         retry_after_sec: failureReport.retry_after_sec,
+        ...(failureReport.quota_headers ? { quota_headers: failureReport.quota_headers } : {}),
       })
       break
     }
@@ -2902,6 +3017,7 @@ export async function handleCodexSearch({
           error_signature: failureReport.error_signature,
           error_message: failureReport.error_message,
           retry_after_sec: failureReport.retry_after_sec,
+          ...(failureReport.quota_headers ? { quota_headers: failureReport.quota_headers } : {}),
         })
         break
       }
@@ -3293,6 +3409,7 @@ export async function handleCodexImages({
           error_signature: failureReport.error_signature,
           error_message: failureReport.error_message,
           retry_after_sec: failureReport.retry_after_sec,
+          ...(failureReport.quota_headers ? { quota_headers: failureReport.quota_headers } : {}),
         })
         break
       }

@@ -422,6 +422,12 @@ export class VmTestScheduleRunner {
     renewEpisodeKey = null,
     /** Optional debug hook when an auto-renew gate skip is throttled (at most once per sweep interval). */
     onRenewGateSkip = null,
+    /** Optional `(vmId, vm) => boolean` — when true, skip per-slot `test` cron to avoid double-testing. */
+    isStaggerManaged = null,
+    /** Optional `(vm, model, now) => gateResult` pre-test admission gate (cooldown/offline skip). */
+    testAdmissionGate = null,
+    /** Optional `(vmId, gate, schedule, now) => void` hook to schedule deferred retest on recovery. */
+    onTestDeferred = null,
   } = {}) {
     this.projectRoot = projectRoot
     this.settingsFactory = typeof settings === 'function' ? settings : () => settings
@@ -433,6 +439,9 @@ export class VmTestScheduleRunner {
     this.nextWindowEnd = typeof nextWindowEnd === 'function' ? nextWindowEnd : null
     this.renewEpisodeKey = typeof renewEpisodeKey === 'function' ? renewEpisodeKey : null
     this.onRenewGateSkip = typeof onRenewGateSkip === 'function' ? onRenewGateSkip : null
+    this.isStaggerManaged = typeof isStaggerManaged === 'function' ? isStaggerManaged : null
+    this.testAdmissionGate = typeof testAdmissionGate === 'function' ? testAdmissionGate : null
+    this.onTestDeferred = typeof onTestDeferred === 'function' ? onTestDeferred : null
     /** vmId -> { reason, at } — throttle gate-skip diagnostics without touching SettingsRepo. */
     this.renewGateSkipNotified = new Map()
     /** vmId -> last skip reason persisted via _recordRun for auto-renew gate blocks. */
@@ -575,15 +584,25 @@ export class VmTestScheduleRunner {
     return null
   }
 
-  save(vmId, input) {
+  save(vmId, input, { deferJobSync = false } = {}) {
     if (!isValidVmId(vmId)) throw new VmTestScheduleError('invalid vm id', 'invalid_vm_id')
     const vm = this._vm(vmId)
     if (!vm) throw new VmTestScheduleError('vm not found', 'vm_not_found', 404)
     const previous = this._settings().get(keyFor(vmId)) || {}
     const config = normalizeVmTestSchedule(mergeVmTestSchedulePreserve(input, previous), vm)
     this._settings().set(keyFor(vmId), { ...config, ...savedResult(previous), revision: randomUUID() })
-    if (this.started) this._syncJob(vmId, config)
+    if (this.started && !deferJobSync) this._syncJob(vmId, config)
     return this.get(vmId)
+  }
+
+  syncStoredJob(vmId) {
+    if (!this.started) return
+    const schedule = this._stored(vmId)
+    if (schedule?.enabled) this._syncJob(vmId, schedule)
+    else {
+      this.jobs.get(vmId)?.stop()
+      this.jobs.delete(vmId)
+    }
   }
 
   applyScheduleStructure(vmId, structure, { preserveDialog = true, modeSource = null } = {}) {
@@ -848,6 +867,21 @@ export class VmTestScheduleRunner {
       if (!gate.fire) {
         this._recordRun(vmId, schedule, startedAt, { ok: null, skipped: gate.reason })
         return
+      }
+    } else if (schedule.mode !== 'preheat') {
+      const currentVm = this._vm(vmId)
+      if (this.isStaggerManaged?.(vmId, currentVm)) {
+        return
+      }
+      if (this.testAdmissionGate && currentVm) {
+        const gate = await Promise.resolve(this.testAdmissionGate(currentVm, schedule.model, startedAt))
+        if (gate && gate.runnable === false) {
+          this._recordRun(vmId, schedule, startedAt, { ok: null, skipped: gate.reason || 'admission_blocked' })
+          if (gate.deferred && this.onTestDeferred) {
+            this.onTestDeferred(vmId, gate, schedule, startedAt)
+          }
+          return
+        }
       }
     }
     const report = this.testReports?.begin(vmId, 'scheduled', schedule)

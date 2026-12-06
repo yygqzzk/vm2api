@@ -48,15 +48,18 @@ export function normalizeAutoPolicy(input) {
 
 /** Test automation owns only test_schedule_hold; it never clears another scheduling gate. */
 export class TestAutoSchedule {
-  constructor({ settings, projectRoot, vm, rule, now }) {
+  constructor({ settings, projectRoot, vm, rule, now, stagger = null }) {
     this.settings = settings
     this.projectRoot = projectRoot
     this.vm = vm
     this.rule = rule
     this.now = now
+    this.stagger = stagger
   }
 
   plan(id) {
+    const staggerPlan = this.stagger?.activePlanFor?.(id, this.vm(id))
+    if (staggerPlan?.enabled) return staggerPlan
     return this.settings.get(`${VM_TEST_SCHEDULE_PREFIX}${id}`)
   }
 
@@ -116,7 +119,9 @@ export class TestAutoSchedule {
   blocked(id, policy) {
     const plan = this.plan(id)
     if (!plan?.enabled) return '请先启用定时测试；已停调的槽位不会因此自动放行'
-    if (!plan.model || !plan.prompt || !plan.cron || !plan.timezone) return '定时测试计划不完整，请重新保存计划'
+    if (!plan.model || !plan.prompt || (!plan.managed && (!plan.cron || !plan.timezone))) {
+      return '定时测试计划不完整，请重新保存计划'
+    }
     if (!policy.pause_on.includes('error') && !this.rule(id).enabled)
       return '请先启用内容判定规则，才能按待定或内容不通过停调'
     return null
@@ -143,7 +148,7 @@ export class TestAutoSchedule {
     return this.sync(id).state.generation
   }
 
-  save(ids, input, pausedAction = null) {
+  save(ids, input, pausedAction = null, { deferApply = false } = {}) {
     const policy = normalizeAutoPolicy(input)
     if (pausedAction != null && !['manual', 'release'].includes(pausedAction)) {
       throw new TestReportError('停调处理方式须为 manual 或 release')
@@ -180,7 +185,9 @@ export class TestAutoSchedule {
         this.settings.set(keyFor(id), { policy, state })
       }
     })
-    for (const id of ids) this.applyPending(id)
+    if (!deferApply) {
+      for (const id of ids) this.applyPending(id)
+    }
     return policy
   }
 

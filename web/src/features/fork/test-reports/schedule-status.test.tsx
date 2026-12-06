@@ -141,4 +141,34 @@ describe('test scheduling presentation', () => {
     expect(policyFormError(p, 1, false)).toContain('定时测试')
     expect(policyFormError({ ...p, enabled: false }, 1, false)).toBeNull()
   })
+  it('renders stagger schedule badge, deferred retest, and cooldown skip notice', () => {
+    const html = renderToStaticMarkup(
+      <AutoScheduleProgress
+        row={{
+          ...row,
+          test_schedule: {
+            enabled: true,
+            managed_by: 'stagger',
+            next_run_at: '2026-11-02T11:00:00Z',
+          },
+          stagger: {
+            managed: true,
+            platform: 'anthropic',
+            window_minutes: 60,
+            slots_per_minute: 1,
+            next_run_at: '2026-11-02T11:00:00Z',
+            last_tested_at: null,
+            deferred_retest_at: '2026-11-02T10:05:12Z',
+            deferred_reason: 'node_cooldown',
+            last_skipped_at: '2026-11-02T10:04:00Z',
+            last_skipped_reason: 'node_cooldown',
+            last_skipped_text: '节点冷却中',
+            running: false,
+          },
+        }}
+      />
+    )
+    expect(html).toContain('错峰 60m / 1槽')
+    expect(html).toContain('恢复补测：')
+  })
 })

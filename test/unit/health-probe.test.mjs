@@ -1015,3 +1015,45 @@ test('selectHealthProbeTargets uses unified readVmTempPark and merged Codex runt
     ['codex-live-ok'],
   )
 })
+
+test('selectHealthProbeTargets skips active cooldown_until, _live_cooldown_until, non-auth temp park, and parked Codex quota slots', () => {
+  const now = Date.parse('2026-12-06T00:00:00.000Z')
+  const vms = [
+    {
+      id: 'vm-cool',
+      platform: 'anthropic',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+      cooldown_until: now + 30_000,
+      cooldown_reason: 'rate_limited',
+    },
+    {
+      id: 'vm-live-cool',
+      platform: 'openai',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+      _live_cooldown_until: now + 15_000,
+    },
+    {
+      id: 'vm-codex-parked',
+      platform: 'openai',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+      codex_limited_until: new Date(now + 120_000).toISOString(),
+    },
+    {
+      id: 'vm-ready',
+      platform: 'openai',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+    },
+  ]
+  assert.deepEqual(
+    selectHealthProbeTargets(vms, cfg, now).map((v) => v.id),
+    ['vm-ready'],
+  )
+})

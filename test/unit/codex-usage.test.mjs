@@ -5,6 +5,9 @@ import {
   normalizeCodexLimits,
   buildCodexUsageView,
   extraFromCodexHeaders,
+  extraFromCodexRateLimitEvent,
+  isNonPrimaryCodexActiveLimit,
+  parseCodexBodyResetMs,
   codexQuotaPark,
   CODEX_DEFAULT_PARK_MS,
   codexWindowIdFromMinutes,
@@ -241,4 +244,136 @@ test('codexQuotaPark enforces 100% cap on 24h windows and ignores 0-minute recor
     now,
   )
   assert.equal(bogusZero.limited, false)
+})
+
+test('extraFromCodexHeaders ignores non-primary x-codex-active-limit buckets (e.g. codex_bengalfox)', () => {
+  const now = Date.parse('2026-12-06T00:00:00.000Z')
+  assert.equal(isNonPrimaryCodexActiveLimit('codex'), false)
+  assert.equal(isNonPrimaryCodexActiveLimit('codex_bengalfox'), true)
+  assert.equal(
+    extraFromCodexHeaders(
+      {
+        'x-codex-active-limit': 'codex_spark',
+        'x-codex-primary-used-percent': '100',
+        'x-codex-primary-window-minutes': '300',
+      },
+      now,
+    ),
+    null,
+  )
+  const primary = extraFromCodexHeaders(
+    {
+      'x-codex-active-limit': 'codex',
+      'x-codex-primary-used-percent': '42',
+      'x-codex-primary-window-minutes': '300',
+    },
+    now,
+  )
+  assert.equal(primary.codex_primary_used_percent, 42)
+})
+
+test('parseCodexBodyResetMs and extraFromCodexRateLimitEvent parse body resets and SSE rate_limits events', () => {
+  const now = Date.parse('2026-12-06T00:00:00.000Z')
+  assert.equal(parseCodexBodyResetMs({ error: { resets_in_seconds: 90 } }, now), now + 90_000)
+  assert.equal(parseCodexBodyResetMs({ error: { message: 'Please try again in 2 minutes.' } }, now), now + 120_000)
+  assert.equal(
+    extraFromCodexRateLimitEvent(
+      {
+        type: 'codex.rate_limits',
+        rate_limits: {
+          limit_id: 'codex_bengalfox',
+          primary: { used_percent: 100, window_minutes: 300 },
+        },
+      },
+      now,
+    ),
+    null,
+  )
+  const evExtra = extraFromCodexRateLimitEvent(
+    {
+      type: 'codex.rate_limits',
+      rate_limits: {
+        limit_id: 'codex',
+        primary: { used_percent: 95, window_minutes: 300, resets_in_seconds: 120 },
+        secondary: { used_percent: 30, window_minutes: 10080, resets_in_seconds: 3600 },
+      },
+    },
+    now,
+  )
+  assert.equal(evExtra.codex_primary_used_percent, 95)
+  assert.equal(evExtra.codex_secondary_used_percent, 30)
+  assert.equal(evExtra.codex_primary_reset_after_seconds, 120)
+
+  // Non-primary limit filtering across x-codex-limit-name, outer limit_id when inner is empty, camelCase, and keyed maps
+  assert.equal(
+    extraFromCodexHeaders(
+      {
+        'x-codex-limit-name': 'codex_bengalfox',
+        'x-codex-primary-used-percent': '100',
+        'x-codex-primary-window-minutes': '300',
+      },
+      now,
+    ),
+    null,
+  )
+  assert.equal(
+    extraFromCodexRateLimitEvent(
+      {
+        type: 'codex.rate_limits',
+        limit_id: 'codex_spark',
+        rate_limits: {
+          limit_id: '',
+          limit_name: 'Spark',
+          primary: { used_percent: 100, window_minutes: 300 },
+        },
+      },
+      now,
+    ),
+    null,
+  )
+  assert.equal(
+    extraFromCodexRateLimitEvent(
+      {
+        type: 'codex.rate_limits',
+        rate_limits: {
+          limitId: '',
+          activeLimit: 'codex_bengalfox',
+          primary: { used_percent: 100, window_minutes: 300 },
+        },
+      },
+      now,
+    ),
+    null,
+  )
+  assert.equal(
+    extraFromCodexRateLimitEvent(
+      {
+        type: 'codex.rate_limits',
+        rate_limits: {
+          codex_spark: {
+            limit_id: 'codex_spark',
+            primary: { used_percent: 100, window_minutes: 300 },
+          },
+        },
+      },
+      now,
+    ),
+    null,
+  )
+
+  const fromSeconds = extraFromCodexRateLimitEvent(
+    {
+      type: 'codex.rate_limits',
+      rate_limits: {
+        limitId: 'codex',
+        primary: { used_percent: 15, limit_window_seconds: 18000, resets_in_seconds: 60 },
+        secondary: { used_percent: 45, limitWindowSeconds: 604800, resets_in_seconds: 3600 },
+      },
+    },
+    now,
+  )
+  assert.equal(fromSeconds.codex_primary_used_percent, 15)
+  assert.equal(fromSeconds.codex_secondary_used_percent, 45)
+  assert.equal(fromSeconds.codex_primary_window_minutes, 300)
+  assert.equal(fromSeconds.codex_secondary_window_minutes, 10080)
 })

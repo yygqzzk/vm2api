@@ -10,6 +10,8 @@ import {
   buildOpenaiQuotaHeaders,
   queryOpenaiQuota,
   resetOpenaiQuota,
+  refreshCodexSlotAccessToken,
+  resetCodexRefreshNegCache,
   needsStaleCodexCreditsRefresh,
   refreshStaleCodexCreditsForVm,
   resetStaleCodexCreditsRefreshState,
@@ -932,4 +934,164 @@ test('queryOpenaiQuota and resetOpenaiQuota route via ABI 2 shared kernel ops, r
     credBefore,
     'single-writer: credentials file untouched on reauth_required',
   )
+})
+
+test('queryOpenaiQuota skips reset-credits endpoint when includeResetCreditDetails=false', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-q-light-'))
+  writeGptSlot(root, 'vm-light')
+  const urls = []
+  const res = await queryOpenaiQuota({
+    projectRoot: root,
+    vmId: 'vm-light',
+    includeResetCreditDetails: false,
+    fetchImpl: async (url) => {
+      urls.push(String(url))
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          plan_type: 'plus',
+          rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18000 } },
+        }),
+      }
+    },
+  })
+  assert.equal(res.ok, true)
+  assert.deepEqual(urls, [CHATGPT_USAGE_URL])
+  assert.equal(res.warning, undefined)
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('refreshCodexSlotAccessToken singleflight + negative cache avoids duplicate RT burns on failure', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-rt-cache-'))
+  writeGptSlot(root, 'vm-rt')
+  resetCodexRefreshNegCache('vm-rt')
+  let hits = 0
+  const failingFetch = async () => {
+    hits += 1
+    return {
+      ok: false,
+      status: 400,
+      text: async () => JSON.stringify({ error: { code: 'temporarily_unavailable' } }),
+    }
+  }
+  const first = await refreshCodexSlotAccessToken({
+    projectRoot: root,
+    vmId: 'vm-rt',
+    currentAccessToken: 'at',
+    fetchImpl: failingFetch,
+  })
+  assert.equal(first.ok, false)
+  const second = await refreshCodexSlotAccessToken({
+    projectRoot: root,
+    vmId: 'vm-rt',
+    currentAccessToken: 'at',
+    fetchImpl: failingFetch,
+  })
+  assert.equal(second.ok, false)
+  assert.equal(second.negative_cached, true)
+  assert.equal(hits, 1)
+
+  resetCodexRefreshNegCache('vm-rt')
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('refreshCodexSlotAccessToken refreshes matching secondary account without mutating or returning account[0]', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-multi-acct-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const dir = path.join(root, 'vms', 'vm-multi')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-multi.json'),
+    JSON.stringify({
+      id: 'vm-multi',
+      platform: 'openai',
+      family: 'codex',
+      proxy: { url: 'socks5h://127.0.0.1:1080' },
+      codex: { has_access: true, has_refresh: true, chatgpt_account_id: 'acc-0' },
+    }),
+  )
+  fs.writeFileSync(
+    path.join(dir, 'codex-credentials.json'),
+    JSON.stringify({
+      accounts: [
+        {
+          id: 'acct-zero',
+          chatgpt_account_id: 'acc-0',
+          email: 'zero@example.com',
+          access_token: 'at-0',
+          refresh_token: 'rt-0',
+        },
+        {
+          id: 'acct-one',
+          chatgpt_account_id: 'acc-1',
+          email: 'one@example.com',
+          access_token: 'at-1',
+          refresh_token: 'rt-1',
+        },
+      ],
+    }),
+  )
+
+  let sentRefresh = null
+  const refreshed = await refreshCodexSlotAccessToken({
+    projectRoot: root,
+    vmId: 'vm-multi',
+    accountId: 'acc-1',
+    accountEmail: 'one@example.com',
+    currentAccessToken: 'at-1',
+    fetchImpl: async (_url, opts) => {
+      sentRefresh = new URLSearchParams(String(opts.body)).get('refresh_token')
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          access_token: 'at-1-new',
+          refresh_token: 'rt-1-new',
+          expires_in: 3600,
+        }),
+      }
+    },
+  })
+  assert.equal(refreshed.ok, true)
+  assert.equal(sentRefresh, 'rt-1')
+  assert.equal(refreshed.access_token, 'at-1-new')
+  assert.equal(refreshed.refresh_token, 'rt-1-new')
+
+  const savedCreds = JSON.parse(fs.readFileSync(path.join(dir, 'codex-credentials.json'), 'utf8'))
+  assert.equal(savedCreds.accounts[0].access_token, 'at-0')
+  assert.equal(savedCreds.accounts[0].refresh_token, 'rt-0')
+  assert.equal(savedCreds.accounts[1].access_token, 'at-1-new')
+  assert.equal(savedCreds.accounts[1].refresh_token, 'rt-1-new')
+})
+
+test('queryOpenaiQuota preserves cached vm.codex.reset_credits when includeResetCreditDetails=false', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-q-keep-credits-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  writeGptSlot(root, 'vm-keep-credits')
+  const vmPath = path.join(root, 'vms', 'vm-keep-credits.json')
+  const vmObj = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  vmObj.codex.reset_credits = { total_credits: 5, available_credits: 3, fetched_at: '2026-12-06T00:00:00.000Z' }
+  fs.writeFileSync(vmPath, JSON.stringify(vmObj))
+
+  const res = await queryOpenaiQuota({
+    projectRoot: root,
+    vmId: 'vm-keep-credits',
+    includeResetCreditDetails: false,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        plan_type: 'plus',
+        rate_limit: { primary_window: { used_percent: 25, limit_window_seconds: 18000 } },
+      }),
+    }),
+  })
+  assert.equal(res.ok, true)
+  const afterVm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  assert.deepEqual(afterVm.codex.reset_credits, {
+    total_credits: 5,
+    available_credits: 3,
+    fetched_at: '2026-12-06T00:00:00.000Z',
+  })
 })

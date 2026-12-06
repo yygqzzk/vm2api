@@ -16,7 +16,7 @@ import path from 'node:path'
 import { isBindWildcardHost, readRoutingConfigFile } from '../core/config.mjs'
 import { getVm, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
-import { summarizeCodexSlot, readCodexAccounts, writeCodexAccounts } from '../vm/codex-slot.mjs'
+import { summarizeCodexSlot, readCodexAccounts } from '../vm/codex-slot.mjs'
 import { getCodexKernelMode, upsertSharedCodexAccount } from '../transport/codex-kernel-supervisor.mjs'
 import { refreshCodexAccountCredential } from '../transport/codex-kernel-client.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
@@ -36,12 +36,8 @@ import {
 } from '../protocol/gpt-model-policy.mjs'
 import { modelsDevMeta } from './price-catalog.mjs'
 import { listOfficialModels, validateOfficialModel } from '../protocol/models.mjs'
-import {
-  fetchChatgptModelCatalog,
-  refreshCodexAccessToken,
-  resolveCodexCatalogVersion,
-  CODEX_USER_AGENT,
-} from '../protocol/codex-models.mjs'
+import { refreshCodexSlotAccessToken } from '../oauth/openai-quota.mjs'
+import { fetchChatgptModelCatalog, resolveCodexCatalogVersion, CODEX_USER_AGENT } from '../protocol/codex-models.mjs'
 import { isGptSeriesId } from '../protocol/gpt-ids.mjs'
 import {
   resolveInferenceEngine,
@@ -152,22 +148,6 @@ function listCodexVmsForCatalog(projectRoot, vm) {
     } catch {}
   }
   return out
-}
-
-function persistRefreshedCodexAccount(projectRoot, vmId, patch = {}, previous = {}) {
-  const accounts = readCodexAccounts(projectRoot, vmId)
-  let idx = accounts.findIndex(
-    (row) =>
-      (previous.refresh_token && row.refresh_token === previous.refresh_token) ||
-      (previous.access_token && row.access_token === previous.access_token),
-  )
-  if (idx < 0) idx = 0
-  const cur = { ...(accounts[idx] || {}), ...patch }
-  if (!cur.id) cur.id = cur.email || cur.chatgpt_account_id || 'codex'
-  if (!accounts.length) accounts.push(cur)
-  else accounts[idx] = cur
-  writeCodexAccounts(projectRoot, vmId, accounts)
-  return cur
 }
 
 function isSharedCodexSingleWriter({ fetchImpl, codexKernelOps } = {}) {
@@ -304,7 +284,18 @@ export async function syncCodexCatalog({
           access = nextAccess
           live = await fetchOnce()
         } else if (refreshToken) {
-          const tok = await refreshCodexAccessToken({ refreshToken, proxyUrl, fetchImpl })
+          const tok = await refreshCodexSlotAccessToken({
+            projectRoot,
+            vmId: target.id,
+            proxyUrl,
+            accountId: accountId || account.id || '',
+            accountEmail: account.email || '',
+            currentAccessToken: access,
+            fallbackRefreshToken: refreshToken,
+            fallbackIdToken: account.id_token,
+            fallbackExpiresAt: account.expires_at,
+            fetchImpl,
+          })
           if (!tok.ok) {
             lastError = {
               ok: false,
@@ -314,17 +305,6 @@ export async function syncCodexCatalog({
             }
             continue
           }
-          persistRefreshedCodexAccount(
-            projectRoot,
-            target.id,
-            {
-              access_token: tok.access_token,
-              refresh_token: tok.refresh_token,
-              id_token: tok.id_token || account.id_token,
-              expires_at: tok.expires_at || account.expires_at,
-            },
-            account,
-          )
           access = tok.access_token
           live = await fetchOnce()
         }
@@ -1343,18 +1323,19 @@ export async function runVmTestChat(opts = {}) {
         const refreshToken = String(first.refresh_token || '').trim()
         if (refreshToken) {
           push('info', 'Codex hop 401，尝试刷新 OAuth')
-          const tok = await refreshCodexAccessToken({
-            refreshToken,
+          const tok = await refreshCodexSlotAccessToken({
+            projectRoot,
+            vmId,
             proxyUrl: hostProxyUrlForVm(vm),
+            accountId: first.chatgpt_account_id || first.id || '',
+            accountEmail: first.email || '',
+            currentAccessToken: first.access_token || '',
+            fallbackRefreshToken: refreshToken,
+            fallbackIdToken: first.id_token,
+            fallbackExpiresAt: first.expires_at,
             fetchImpl: opts.fetchImpl,
           })
           if (tok.ok) {
-            persistRefreshedCodexAccount(projectRoot, vmId, {
-              access_token: tok.access_token,
-              refresh_token: tok.refresh_token,
-              id_token: tok.id_token || first.id_token,
-              expires_at: tok.expires_at || first.expires_at,
-            })
             result = await postV1Responses({
               baseUrl,
               apiKey,

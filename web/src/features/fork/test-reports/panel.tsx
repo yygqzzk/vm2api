@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { RefreshCw, Settings2 } from 'lucide-react'
+import { CalendarClock, RefreshCw, Settings2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -44,6 +44,7 @@ import {
   ScheduleBadge,
   slotScheduleStatus,
 } from './schedule-status'
+import { StaggerConfigDialog } from './stagger-config-dialog'
 import {
   REPORT_API,
   REPORT_KEY,
@@ -51,6 +52,7 @@ import {
   type HistoryEntry,
   type SlotHistory,
   type SlotOption,
+  type StaggerConfig,
 } from './types'
 
 const colors = {
@@ -120,7 +122,19 @@ function HistoryPanel({
   const [checked, setChecked] = useState<string[]>([])
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchSaving, setBatchSaving] = useState(false)
+  const [staggerOpen, setStaggerOpen] = useState(false)
   const me = useQuery(meQueryOptions())
+  const staggerQuery = useQuery({
+    queryKey: [...REPORT_KEY, 'stagger'],
+    queryFn: ({ signal }) =>
+      api<{ configs: { anthropic: StaggerConfig; openai: StaggerConfig } }>(
+        `${REPORT_API}/stagger`,
+        { signal }
+      ),
+    enabled: !vmId,
+    retry: false,
+    refetchInterval: 30_000,
+  })
   const query = useQuery({
     queryKey: [...REPORT_KEY, 'summary', vmId || 'all'],
     queryFn: ({ signal }) =>
@@ -257,6 +271,14 @@ function HistoryPanel({
                 <Button
                   size='sm'
                   variant='outline'
+                  onClick={() => setStaggerOpen(true)}
+                >
+                  <CalendarClock className='size-4' />
+                  错峰定时测试
+                </Button>
+                <Button
+                  size='sm'
+                  variant='outline'
                   disabled={!targetIds.length}
                   onClick={() => setBatchOpen(true)}
                 >
@@ -264,6 +286,31 @@ function HistoryPanel({
                 </Button>
               </div>
             ) : null}
+          </div>
+        ) : null}
+        {!vmId &&
+        staggerQuery.data?.configs &&
+        (staggerQuery.data.configs.anthropic.enabled ||
+          staggerQuery.data.configs.openai.enabled) ? (
+          <div className='flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground'>
+            <CalendarClock className='size-3.5 text-foreground' />
+            <span className='font-medium text-foreground'>
+              错峰定时运行中：
+            </span>
+            {staggerQuery.data.configs.anthropic.enabled ? (
+              <span>
+                Claude {staggerQuery.data.configs.anthropic.window_minutes}分钟
+                / 每分钟 {staggerQuery.data.configs.anthropic.slots_per_minute}{' '}
+                槽
+              </span>
+            ) : null}
+            {staggerQuery.data.configs.openai.enabled ? (
+              <span>
+                GPT {staggerQuery.data.configs.openai.window_minutes}分钟 /
+                每分钟 {staggerQuery.data.configs.openai.slots_per_minute} 槽
+              </span>
+            ) : null}
+            <span>· 冷却自动跳过并在恢复后补测</span>
           </div>
         ) : null}
         <div className='divide-y rounded-xl border bg-card'>
@@ -394,6 +441,13 @@ function HistoryPanel({
             />
           </DialogContent>
         </Dialog>
+      ) : null}
+      {!vmId ? (
+        <StaggerConfigDialog
+          open={staggerOpen}
+          onOpenChange={setStaggerOpen}
+          vms={options.length ? options : vms}
+        />
       ) : null}
     </section>
   )

@@ -1562,6 +1562,7 @@ export async function buildProbeOne({
   routingConfig = {},
   slotRegistry = null,
   lifecycleTracker = null,
+  includeResetCreditDetails = true,
 } = {}) {
   const vm = getVm(cfg.paths.project, id)
   if (!vm) {
@@ -1582,6 +1583,7 @@ export async function buildProbeOne({
       policy: normalizeCodexRouting(routingConfig.codex).quota,
       slotRegistry,
       lifecycleTracker,
+      includeResetCreditDetails,
     })
     // Codex 探测结果同样写回账号行 unified.last_probe（claude 池现成的闭环，
     // codex 路径原先只写槽 json 不写账号行——面板 last_probe 恒空=「未探测」假象，

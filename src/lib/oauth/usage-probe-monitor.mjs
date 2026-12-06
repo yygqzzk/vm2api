@@ -11,7 +11,7 @@
  */
 import { createHash } from 'node:crypto'
 import { shouldProbeFable, usageProbeBackoffRemainingMs } from './crs-usage-probe.mjs'
-import { hasRefreshPresence } from './oauth-credentials.mjs'
+import { hasRefreshPresence, readVmTempPark } from './oauth-credentials.mjs'
 import { vmHasProxyPath } from './credential-refresh-monitor.mjs'
 import { hasLiveExtraSample, hasOfficialUsageSample, parseResetMs } from '../pool/quota-window.mjs'
 export const DEFAULT_USAGE_PROBE = Object.freeze({
@@ -59,6 +59,7 @@ export function normalizeUsageProbeConfig(raw = {}) {
 
 export function isUsageProbeTarget(vm) {
   if (!vm?.id) return false
+  if (vm.schedule_off === true || vm.unschedulable?.reason) return false
   if (!hasRefreshPresence(vm.claude) && !vm.has_refresh && !vm.has_token) return false
   const grantErr = String(vm.claude?.refresh_error || vm.refresh_error || '')
   // Skip probing revoked grants: the usage call would just 401 upstream on a dead token.
@@ -72,6 +73,19 @@ export function isUsageProbeTarget(vm) {
   if (HARD_DOWN.has(status)) return false
   if (!vmHasProxyPath(vm)) return false
   return true
+}
+
+function isSlotInUsageProbeCooldown(vm = {}, account = {}, now = Date.now()) {
+  if (Number(vm?._live_cooldown_until) > now) return true
+  if (Number(vm?.cooldown_until) > now) return true
+  if (readVmTempPark(vm, { now }).active) return true
+  const codexLimitedMs = parseResetMs(vm?.codex_limited_until || vm?.codex?.extra?.codex_limited_until)
+  if (Number.isFinite(codexLimitedMs) && codexLimitedMs > now) return true
+  const rateLimitMs = parseResetMs(account?.unified?.rate_limit_reset_at ?? account?.rate_limit_reset_at)
+  if (Number.isFinite(rateLimitMs) && rateLimitMs > now) return true
+  const overloadMs = parseResetMs(account?.unified?.overload_until ?? account?.overload_until)
+  if (Number.isFinite(overloadMs) && overloadMs > now) return true
+  return false
 }
 
 /** Re-hop a stale window at most this often after a probe that did not refresh it. */
@@ -123,6 +137,10 @@ export function isUsageProbeDue(account = {}, opts = {}) {
   if (usageProbeBackoffRemainingMs(unified, now) > 0) {
     return { due: false, reason: 'usage_backoff' }
   }
+  const resetMs = elapsedExtraResetMs(unified, now)
+  if (opts.inCooldown === true && resetMs == null) {
+    return { due: false, reason: 'cooldown_skip' }
+  }
   if (
     String(unified.account_tier || '').toLowerCase() === 'pro' &&
     shouldProbeFable({ fable: unified.fable || {}, quota: unified, storedTier: 'pro', now })
@@ -137,7 +155,6 @@ export function isUsageProbeDue(account = {}, opts = {}) {
     const sampledMs = latestUsageSampleMs(account)
     if (sampledMs == null || now - sampledMs >= staleMs) return { due: true, reason: 'sample_stale' }
   }
-  const resetMs = elapsedExtraResetMs(unified, now)
   const probedAt = Date.parse(account?.last_probe?.at || unified.last_probe?.at || unified.last_probe?.probed_at || '')
   if (resetMs == null) {
     if (hasOfficialUsageSample(unified) || hasLiveExtraSample(unified, { now })) {
@@ -308,12 +325,15 @@ export function createUsageProbeMonitor(opts = {}) {
             opts.logger?.warn?.(`[usage-probe] isActive failed for ${vm.id}: ${err?.message || err}`)
           }
         }
-        const decision = isUsageProbeDue(account || {}, { now: nowFn(), staleMs, active })
+        const inCooldown =
+          isSlotInUsageProbeCooldown(vm, account, nowFn()) ||
+          (typeof opts.isInCooldown === 'function' && !!opts.isInCooldown(vm, account, nowFn()))
+        const decision = isUsageProbeDue(account || {}, { now: nowFn(), staleMs, active, inCooldown })
         if (!decision.due || typeof opts.probeOne !== 'function') {
           items.push({
             vm_id: vm.id,
             ok: true,
-            reason: 'reconcile_extra',
+            reason: decision.reason === 'cooldown_skip' ? 'cooldown_skip' : 'reconcile_extra',
             source: null,
           })
           continue

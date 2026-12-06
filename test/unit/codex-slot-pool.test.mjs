@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   pickCodexSlots,
+  classifyCodexFailure,
   isCodexSlotParked,
   isCodexFailoverError,
   evaluateCodexQuotaSchedule,
@@ -617,4 +618,28 @@ test('classifyCodexFailure marks uncommitted 5xx server_is_overloaded and 503 ov
     }),
     false,
   )
+})
+
+test('classifyCodexFailure differentiates bare 429 (8s rate_limit429), usage_limit_reached (60s quota_exhausted), and 503 overloaded529', () => {
+  const now = Date.parse('2026-12-06T00:00:00.000Z')
+  const bare429 = classifyCodexFailure(
+    { ok: false, status: 429, body: { error: { code: 'rate_limit_exceeded', message: 'slow down' } } },
+    { now },
+  )
+  assert.equal(bare429.errorClass, 'rate_limit429')
+  assert.equal(bare429.cooldownUntil, now + 8_000)
+
+  const usageLimit = classifyCodexFailure(
+    { ok: false, status: 429, body: { error: { code: 'usage_limit_reached', message: 'cap reached' } } },
+    { now },
+  )
+  assert.equal(usageLimit.errorClass, 'quota_exhausted')
+  assert.equal(usageLimit.cooldownUntil, now + 60_000)
+
+  const overloaded = classifyCodexFailure(
+    { ok: false, status: 503, body: { error: { code: 'server_is_overloaded', message: 'overloaded' } } },
+    { now },
+  )
+  assert.equal(overloaded.errorClass, 'overloaded529')
+  assert.equal(overloaded.failoverable, true)
 })

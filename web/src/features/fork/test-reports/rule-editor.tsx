@@ -3,7 +3,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -58,7 +57,6 @@ export function RuleEditor({
   const [contains, setContains] = useState('')
   const [mode, setMode] = useState<Rule['mode']>('all')
   const [unmatched, setUnmatched] = useState<Rule['when_unmatched']>('pending')
-  const [copy, setCopy] = useState(false)
   const [baseRevision, setBaseRevision] = useState<string | null>(null)
   const [tab, setTab] = useState(initialTab)
   const [autoSaving, setAutoSaving] = useState(false)
@@ -77,15 +75,12 @@ export function RuleEditor({
     adopt(query.data.rule)
   }, [query.data, query.isFetching])
   const vm = vms.find((item) => item.id === vmId)
-  const sameKind = vms.filter(
-    (item) => (item.platform === 'openai') === (vm?.platform === 'openai')
-  )
   const save = useMutation({
     mutationFn: () =>
       api<{ updated: number }>(`${REPORT_API}/rules`, {
         method: 'PUT',
         body: JSON.stringify({
-          vm_ids: copy ? sameKind.map((item) => item.id) : [vmId],
+          vm_ids: [vmId],
           rule: {
             enabled,
             mode,
@@ -220,21 +215,10 @@ export function RuleEditor({
                     </div>
                   </div>
                   <p className='text-xs text-muted-foreground'>
-                    回答为空或不完整时为黄色；调用失败为红色，不代表回答质量不合格。
+                    回答为空或不完整时为黄色；调用失败为红色，不代表回答质量不合格。若需按平台批量设置关键字规则，请在「测试结果中心
+                    → 错峰定时测试」统一配置。
                   </p>
                 </>
-              ) : null}
-              {sameKind.length > 1 ? (
-                <label className='flex items-start gap-2 text-sm'>
-                  <Checkbox
-                    checked={copy}
-                    onCheckedChange={(value) => setCopy(value === true)}
-                  />
-                  <span>
-                    同时覆盖当前可见的同平台 {sameKind.length}{' '}
-                    个槽的规则。仅复制规则，不复制测试题，请确认这些槽使用同一道题。
-                  </span>
-                </label>
               ) : null}
             </QueryGate>
             <DialogFooter>

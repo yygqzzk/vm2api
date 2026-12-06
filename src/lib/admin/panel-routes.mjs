@@ -6669,11 +6669,14 @@ export function createPanelHandler(ctx) {
       }
 
       if (p.startsWith('/api/panel/fork/test-reports')) {
+        const ident = panelIdentity(req)
         return await handleTestReports(req, res, url, {
           reports: ctx.testReports,
+          role: ident.role,
+          userId: req.panelUserId,
+          vmTestSchedule: ctx.vmTestSchedule,
           visibleVms: () => keyScopeVms(req),
           summaryVms: async () => {
-            const ident = panelIdentity(req)
             const result = await panel.buildVmList({
               cfg,
               accountQuota,

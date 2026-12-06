@@ -72,6 +72,7 @@ import { loadModelPolicy } from './lib/protocol/model-policy.mjs'
 import { loadGeminiModelPolicy } from './lib/protocol/gemini-model-policy.mjs'
 import { gatewayModelCatalog } from './lib/protocol/models.mjs'
 import { codexUnifiedForUsageProbe } from './lib/protocol/codex-usage.mjs'
+import { getCodexVmLastUsed } from './lib/protocol/handle-codex.mjs'
 import {
   createCredentialRefreshMonitor,
   normalizeCredentialRefreshConfig,
@@ -122,6 +123,8 @@ import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
 import { resolveSelfLoopbackBaseUrl, runVmTestChat } from './lib/admin/vm-test-chat.mjs'
 import { VmTestScheduleRunner } from './lib/admin/vm-test-schedule.mjs'
 import { TestReports } from './lib/fork/test-reports/store.mjs'
+import { evaluateTestAdmission } from './lib/fork/test-reports/admission-gate.mjs'
+import { StaggerTestScheduler } from './lib/fork/test-reports/stagger-scheduler.mjs'
 import {
   preheatNextWindowEnd,
   preheatRenewEpisodeKey,
@@ -965,6 +968,8 @@ function usageProbeActive(vm, account) {
   // passed — too late for a slot that exhausts mid-window and keeps 400-ing
   // on a stale snapshot until an external probe intervenes.
   if (isCodexVm(vm)) {
+    const lastUsed = getCodexVmLastUsed(vm?.id)
+    if (lastUsed && Date.now() - lastUsed < USAGE_ACTIVE_WINDOW_MS) return true
     return Boolean(schedulerRuntime?.hasLiveStickyForNode?.(formatNodeKey('codex_vm', vm?.id)))
   }
   const id = account?.account_id || vm?.claude?.account_uuid || vm?.account_uuid || vm?.id
@@ -976,20 +981,33 @@ function usageProbeActive(vm, account) {
 function attachSlotRuntime(vm) {
   const acc = accountForUsageProbe(vm)
   const keys = [acc?.account_id, vm?.claude?.account_uuid, vm?.account_uuid, vm?.id].filter(Boolean)
+  let runtimeFields = null
   for (const key of keys) {
     try {
       const rt = accountQuota.runtimeRepo?.get?.(key)
       if (rt) {
-        return {
-          ...vm,
-          _account: acc || null,
+        runtimeFields = {
           cooldown_until: rt.cooldown_until || 0,
           cooldown_reason: rt.cooldown_reason || null,
         }
+        break
       }
     } catch {}
   }
-  return acc ? { ...vm, _account: acc } : vm
+  let liveCooldownUntil = 0
+  try {
+    const nodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', vm?.id)
+    const live = schedulerRuntime?.liveNodeState?.(nodeKey)
+    if (live?.in_cooldown && live.cooldown_until_ms > Date.now()) {
+      liveCooldownUntil = live.cooldown_until_ms
+    }
+  } catch {}
+  return {
+    ...vm,
+    ...(acc ? { _account: acc } : {}),
+    ...(runtimeFields || {}),
+    ...(liveCooldownUntil > 0 ? { _live_cooldown_until: liveCooldownUntil } : {}),
+  }
 }
 
 healthMonitor = createHealthProbeMonitor({
@@ -1022,25 +1040,72 @@ healthMonitor = createHealthProbeMonitor({
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
     }),
 })
-const testReports = new TestReports({
+const runScheduledTestChat = (vmId, params) =>
+  runVmTestChat({
+    projectRoot: cfg.paths.project,
+    vmId,
+    ...params,
+    baseUrl: resolveSelfLoopbackBaseUrl(cfg),
+    apiKey: cfg.api_key,
+    accountQuota,
+  })
+
+const checkTestAdmission = (vm, model = null, now = Date.now(), opts = {}) => {
+  const rawFull = getVm(cfg.paths.project, vm?.id)
+  const fullVm = rawFull
+    ? {
+        ...rawFull,
+        ...(vm?.has_token !== undefined ? { has_token: vm.has_token } : {}),
+        ...(vm?.has_refresh !== undefined ? { has_refresh: vm.has_refresh } : {}),
+      }
+    : vm
+  const nodeKey = formatNodeKey(isCodexVm(fullVm) ? 'codex_vm' : 'claude_vm', fullVm?.id)
+  const liveNode = schedulerRuntime?.liveNodeState?.(nodeKey, now) || null
+  return evaluateTestAdmission({
+    vm: fullVm,
+    model,
+    now,
+    liveNode,
+    accountQuota,
+    routingConfig,
+    projectRoot: cfg.paths.project,
+    skipCooldown: opts?.skipCooldown !== false,
+  })
+}
+
+let testReports = null
+const staggerScheduler = new StaggerTestScheduler({
+  settings: () => new SettingsRepo(),
+  listVms: () => listVms(cfg.paths.project),
+  getVm: (id) => getVm(cfg.paths.project, id),
+  admissionGate: (vm, model, now, opts) => checkTestAdmission(vm, model, now, opts),
+  runTest: (vmId, params) => runScheduledTestChat(vmId, params),
+  probeCodexQuota: (vmId) =>
+    panel.buildProbeOne({
+      cfg,
+      accountQuota,
+      id: vmId,
+      routingConfig,
+      includeResetCreditDetails: false,
+    }),
+})
+testReports = new TestReports({
   db: getDb(),
   projectRoot: cfg.paths.project,
   schedule: (id) => vmTestSchedule.get(id),
+  stagger: staggerScheduler,
 })
+staggerScheduler.testReports = testReports
+
 const vmTestSchedule = new VmTestScheduleRunner({
   testReports,
   projectRoot: cfg.paths.project,
   settings: () => new SettingsRepo(),
   list: () => listVms(cfg.paths.project),
-  runTest: (vmId, params) =>
-    runVmTestChat({
-      projectRoot: cfg.paths.project,
-      vmId,
-      ...params,
-      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
-      apiKey: cfg.api_key,
-      accountQuota,
-    }),
+  runTest: (vmId, params) => runScheduledTestChat(vmId, params),
+  isStaggerManaged: (vmId, vm) => staggerScheduler.isManaged(vmId, vm),
+  testAdmissionGate: (vm, model, now, opts) => checkTestAdmission(vm, model, now, opts),
+  onTestDeferred: (vmId, gate, schedule, now) => staggerScheduler.scheduleStandaloneDeferred(vmId, gate, schedule, now),
   // #979 preheat gates: read the same Extra/official windows the scheduler
   // gates on, so a preheat never fires into a live window and never retries
   // a slot the pool already parked.
@@ -1154,6 +1219,10 @@ usageProbeMonitor = createUsageProbeMonitor({
       ? { vm_id: vm.id, unified: codexUnifiedForUsageProbe(vm?.codex_usage || {}) }
       : accountForUsageProbe(vm),
   isActive: usageProbeActive,
+  isInCooldown: (vm, _account, now) => {
+    const nodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', vm?.id)
+    return Boolean(schedulerRuntime?.liveNodeState?.(nodeKey, now)?.in_cooldown)
+  },
   reconcile: (vm, account) => {
     const id = account?.account_id || vm?.claude?.account_uuid || vm?.account_uuid || vm?.id
     if (isCodexVm(vm)) {
@@ -1171,7 +1240,14 @@ usageProbeMonitor = createUsageProbeMonitor({
       poolScheduler.syncQuotaSchedule(vm, account)
     } catch {}
   },
-  probeOne: (vm) => panel.buildProbeOne({ cfg, accountQuota, id: vm.id, routingConfig }),
+  probeOne: (vm) =>
+    panel.buildProbeOne({
+      cfg,
+      accountQuota,
+      id: vm.id,
+      routingConfig,
+      includeResetCreditDetails: false,
+    }),
 })
 catalogMonitor = createCatalogMonitor({
   projectRoot: cfg.paths.project,
@@ -2365,6 +2441,9 @@ function stopLeaderJobs() {
     vmTestSchedule.stop()
   } catch {}
   try {
+    staggerScheduler.stop()
+  } catch {}
+  try {
     backupService.stopScheduler()
     void backupService.abortRunning()
   } catch {}
@@ -3488,6 +3567,11 @@ server.listen(cfg.port, cfg.host, () => {
       vmTestSchedule.start()
     } catch (e) {
       console.warn('[vm-test-schedule] start failed', e?.message || e)
+    }
+    try {
+      staggerScheduler.start()
+    } catch (e) {
+      console.warn('[stagger-scheduler] start failed', e?.message || e)
     }
     try {
       healthMonitor?.start?.({ immediate: true })
