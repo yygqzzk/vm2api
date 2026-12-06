@@ -466,7 +466,9 @@ export function projectTwoStateStatus({ triad = {}, liveNode = null } = {}) {
       triad.schedule_state === 'restricted' &&
       (triad.restriction_reason === 'test_auto_pause' || triad.restriction_reason === 'maintenance') &&
       !liveNode?.permanent_unschedulable &&
-      [...reasons].every((r) => r === 'disabled')
+      [...reasons].every(
+        (r) => r === 'disabled' || (r === 'offline' && liveNode?.unschedulable_reason === 'schedulable_false'),
+      )
     const transitionalState = triad.schedule_state === 'off' ? 'off' : isLocalHoldOnly ? 'restricted' : 'unschedulable'
     return {
       availability_state: 'unavailable',

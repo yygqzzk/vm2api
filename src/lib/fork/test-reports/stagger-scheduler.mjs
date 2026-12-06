@@ -111,8 +111,9 @@ export function normalizeStaggerConfig(input = {}, platform = null) {
     throw new TestReportError('启用错峰定时测试时请填写测试模型与测试题')
   }
 
-  let maxTokens =
-    input.max_tokens === '' || input.max_tokens == null ? DEFAULT_STAGGER_CONFIG.max_tokens : Number(input.max_tokens)
+  let maxTokens = DEFAULT_STAGGER_CONFIG.max_tokens
+  if (plat === 'openai' && input.max_tokens === null) maxTokens = null
+  else if (input.max_tokens != null && input.max_tokens !== '') maxTokens = Number(input.max_tokens)
   if (maxTokens != null && (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 16384)) {
     throw new TestReportError('max_tokens 须为 1–16384 的整数')
   }

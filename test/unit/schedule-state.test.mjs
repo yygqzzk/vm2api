@@ -570,4 +570,34 @@ test('projectTwoStateStatus projects canonical 2-state availability + restricted
     liveNode: { availability_state: 'unavailable', unavailable_reasons: ['disabled'], permanent_unschedulable: true },
   })
   assert.equal(permanentBanned.schedule_state, 'unschedulable')
+
+  const autoPausedOfflineFallback = projectTwoStateStatus({
+    triad: { schedule_state: 'restricted', restriction_reason: 'test_auto_pause' },
+    liveNode: {
+      availability_state: 'unavailable',
+      unavailable_reasons: ['offline'],
+      unschedulable_reason: 'schedulable_false',
+      permanent_unschedulable: false,
+    },
+  })
+  assert.equal(autoPausedOfflineFallback.schedule_state, 'restricted')
+  assert.equal(autoPausedOfflineFallback.availability_state, 'unavailable')
+  assert.deepEqual(autoPausedOfflineFallback.unavailable_reasons, ['offline'])
+
+  const unexplainedOffline = projectTwoStateStatus({
+    triad: { schedule_state: 'restricted', restriction_reason: 'test_auto_pause' },
+    liveNode: { availability_state: 'unavailable', unavailable_reasons: ['offline'] },
+  })
+  assert.equal(unexplainedOffline.schedule_state, 'unschedulable')
+
+  const stoppedVm = projectTwoStateStatus({
+    triad: { schedule_state: 'restricted', restriction_reason: 'test_auto_pause' },
+    liveNode: {
+      availability_state: 'unavailable',
+      unavailable_reasons: ['offline'],
+      unschedulable_reason: 'vm_status_stopped',
+      permanent_unschedulable: false,
+    },
+  })
+  assert.equal(stoppedVm.schedule_state, 'unschedulable')
 })
