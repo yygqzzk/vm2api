@@ -12,6 +12,8 @@ import crypto from 'node:crypto'
 import { verifyDirectClaudeCodeHeaders, verifyOfficialClaudeCode } from '../identity/official-cc-verifier.mjs'
 import { mergeVmRuntime, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 import { readVmTempPark } from '../oauth/oauth-credentials.mjs'
+import { isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
+import { isCodexVm } from '../vm/vm-kind.mjs'
 import { isValidVmId } from '../vm/vm-file.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { slotAllowsModel } from '../pool/slot-model-gate.mjs'
@@ -959,7 +961,7 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
       ...(chat.usage ? { usage: chat.usage } : {}),
     })
     lines.push('data: [DONE]', '')
-    return lines.join('\n')
+    return `${lines.join('\n')}\n`
   }
   if (protocol === 'openai.completions') {
     const cmp = fromClaudeToOpenAICompletions(claude, claude.model)
@@ -972,7 +974,7 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
       ],
     })
     lines.push('data: [DONE]', '')
-    return lines.join('\n')
+    return `${lines.join('\n')}\n`
   }
   if (protocol === 'openai.responses') {
     const text = (claude.content || [])
@@ -992,7 +994,7 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
       delta: text,
     })
     ev('response.completed', { type: 'response.completed', response })
-    return lines.join('\n')
+    return `${lines.join('\n')}\n`
   }
   ev('message_start', {
     type: 'message_start',
@@ -1045,11 +1047,10 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
     usage: { output_tokens: claude.usage?.output_tokens || 0 },
   })
   ev('message_stop', { type: 'message_stop' })
-  return lines.join('\n')
+  return `${lines.join('\n')}\n`
 }
 
 const HARD_UNAVAILABLE = new Set(['stopped', 'dead', 'error', 'disabled'])
-const AUTH_PARK_REASON_RE = /authentication_failed|invalid_grant|oauth_invalid_grant|oauth_revoked/i
 
 function isHealthProbeTarget(vm, now = Date.now()) {
   if (!vm) return false
@@ -1067,13 +1068,10 @@ function isHealthProbeTarget(vm, now = Date.now()) {
   )
     return false
   const park = readVmTempPark(effective, { now })
+  const liveCoolUntil = Number(effective._live_cooldown_until) || 0
   const accountCoolUntil = Number(effective.cooldown_until) || 0
-  if (accountCoolUntil > now && AUTH_PARK_REASON_RE.test(String(effective.cooldown_reason || park.reason || ''))) {
-    return false
-  }
-  if (park.active && AUTH_PARK_REASON_RE.test(String(park.reason || effective.cooldown_reason || ''))) {
-    return false
-  }
+  if (liveCoolUntil > now || accountCoolUntil > now || park.active) return false
+  if (isCodexVm(effective) && isCodexSlotParked(effective, now)) return false
   // Off-shift slots take no real traffic, probes included (a probe is a pinned real chat).
   if (!evaluateActiveHours(activeHoursOf(effective), now, effective.timezone).active) return false
   if (effective.claude) return vmHasClaudeCredential(effective)

@@ -108,7 +108,7 @@ def agy_version_meets_min(version, min_version=MIN_AGY_VERSION):
     if cur is None or req is None:
         return None
     return cur >= req
-MAX_NETNS_SLOTS = 8
+MAX_NETNS_SLOTS = 256
 MAX_ENVIRONMENTS = 256
 MAX_CONCURRENCY = 64
 MAX_LIVE_ACP_SESSIONS = 256
@@ -1923,8 +1923,6 @@ def strip_unsupported_kernel_policy(kernel_cfg, version, *, capabilities=None):
 BLOCKING_ACCOUNT_ELIGIBILITIES = frozenset(
     {
         "verification_required",
-        "location_unsupported",
-        "client_unsupported",
         "ineligible",
     }
 )
@@ -2134,6 +2132,25 @@ class Failure(Exception):
             if isinstance(message, str) and message.strip()
             else None
         )
+
+
+def _classify_failure_reason(error):
+    if (
+        isinstance(error, Failure)
+        and isinstance(error.reason, str)
+        and SAFE_AUTH_REASON.fullmatch(error.reason)
+    ):
+        return error.reason
+    cause = getattr(error, "__cause__", None) or error
+    if isinstance(cause, subprocess.TimeoutExpired):
+        return "timeout"
+    if isinstance(cause, subprocess.CalledProcessError) and isinstance(
+        cause.returncode, int
+    ):
+        return f"exit_code={cause.returncode}"
+    if isinstance(cause, OSError):
+        return "os_error"
+    return "failed"
 
 
 def _read_bounded_text(path, limit=256):
@@ -2625,11 +2642,15 @@ def _resolve_host_oauth_clients(agy_path=None):
 
 OAUTH_ACCOUNT_READ_TIMEOUT = 35
 PERIODIC_CHECK_TRANSIENT_ERROR_THRESHOLD = 2
+REAUTH_CONFIRM_THRESHOLD = 2
+REAUTH_CONFIRM_DELAY_SECS = 0.5
 TRANSIENT_ACCOUNT_CHECK_ERROR_CODES = frozenset(
     {
         "gemini_inference_timeout",
         "gemini_proxy_error",
         "gemini_upstream_unavailable",
+        "gemini_oauth_client_not_configured",
+        "gemini_oauth_client_mismatch",
     }
 )
 
@@ -2644,12 +2665,18 @@ def read_account(
     *,
     timeout=17,
     agy_path=None,
+    skew_seconds=None,
+    force=False,
 ):
     payload = {"proxy_url": proxy_url, "api_key": api_key, "oauth_token": oauth_token}
-    if method in ("oauth_refresh_import", "oauth", "oauth-models"):
+    if method in ("oauth_refresh_import", "oauth", "oauth-models", "oauth-token-refresh"):
         oauth_clients = _resolve_host_oauth_clients(agy_path=agy_path)
         if oauth_clients:
             payload["oauth_clients"] = oauth_clients
+    if method == "oauth-token-refresh":
+        if skew_seconds is not None:
+            payload["skew_seconds"] = skew_seconds
+        payload["force"] = bool(force)
     try:
         result = subprocess.run(
             account_command(uid, method, profile),
@@ -3081,8 +3108,12 @@ asyncio.run(main())
 
 
 def slot_network_addrs(slot):
-    base = 4 * int(slot)
-    return f"198.18.252.{base + 1}", f"198.18.252.{base + 2}"
+    slot_idx = int(slot)
+    if not 0 <= slot_idx < MAX_NETNS_SLOTS:
+        raise ValueError(f"netns slot out of range: {slot_idx}")
+    octet3 = 252 + (slot_idx // 64)
+    base = 4 * (slot_idx % 64)
+    return f"198.18.{octet3}.{base + 1}", f"198.18.{octet3}.{base + 2}"
 
 
 def pick_free_relay_port():
@@ -3382,7 +3413,10 @@ class Agy:
                     )
                 except (Failure, OSError, subprocess.SubprocessError) as err:
                     raise Failure(
-                        503, getattr(err, "code", None), stage="network_prepare"
+                        503,
+                        getattr(err, "code", None) or "gemini_egress_setup_failed",
+                        stage="network_prepare",
+                        reason=_classify_failure_reason(err),
                     ) from err
             try:
                 subprocess.run(
@@ -3402,7 +3436,12 @@ class Agy:
                     stderr=subprocess.DEVNULL,
                 )
             except (Failure, OSError, subprocess.SubprocessError) as err:
-                raise Failure(503, getattr(err, "code", None), stage="proxy_probe") from err
+                raise Failure(
+                    503,
+                    getattr(err, "code", None) or "gemini_egress_setup_failed",
+                    stage="proxy_probe",
+                    reason=_classify_failure_reason(err),
+                ) from err
             try:
                 spawn = getattr(self.host, "spawn", lambda fn: fn())
                 self.egress = spawn(
@@ -3426,7 +3465,12 @@ class Agy:
                 )
                 self.wait_egress()
             except (Failure, OSError, subprocess.SubprocessError) as err:
-                raise Failure(503, getattr(err, "code", None), stage="egress_start") from err
+                raise Failure(
+                    503,
+                    getattr(err, "code", None) or "gemini_egress_setup_failed",
+                    stage="egress_start",
+                    reason=_classify_failure_reason(err),
+                ) from err
         sandbox = [
             resolve_bwrap_argv0(host_root=active_host_root()),
             "--unshare-pid",
@@ -3836,6 +3880,24 @@ _MAX_USAGE_STDERR = 128 * 1024
 _USAGE_IO_CHUNK = 64 * 1024
 
 
+def _normalize_usage_reset_at(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()[:64]
+    if not cleaned:
+        return None
+    try:
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        parsed = datetime.fromisoformat(iso)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        if parsed.timestamp() <= 0:
+            return None
+    except ValueError:
+        pass
+    return cleaned
+
+
 def _normalize_usage_quota_groups(parsed):
     """Project `parse_usage_json` output into canonical `account.quota_groups` shape.
 
@@ -3887,11 +3949,7 @@ def _normalize_usage_quota_groups(parsed):
                 continue
             remaining = max(0.0, min(1.0, float(remaining)))
             reset_raw = bucket.get("reset_at") or bucket.get("reset_time")
-            reset_at = (
-                reset_raw.strip()[:64]
-                if isinstance(reset_raw, str) and reset_raw.strip()
-                else None
-            )
+            reset_at = _normalize_usage_reset_at(reset_raw)
             seen_ids.add(bucket_id)
             windows.append(
                 {
@@ -4990,6 +5048,8 @@ class NativeSession(NativeAgy):
                 return True
         return self._health_failures >= NATIVE_HEALTH_FAIL_THRESHOLD
 
+    _supports_turn_handle = True
+
     def open_stream(
         self,
         request_id,
@@ -5002,6 +5062,7 @@ class NativeSession(NativeAgy):
         provider_result=False,
         session_reset=False,
         conversation_id=None,
+        turn_handle=None,
     ):
         native_mod = native_module()
         if not self.is_alive():
@@ -5029,6 +5090,7 @@ class NativeSession(NativeAgy):
             is_alive=self.is_alive,
             exit_reader=self.read_exit_detail,
             skip_ready_probe=skip_probe,
+            turn_handle=turn_handle,
         )
         self._ever_ready = True
         self._health_failures = 0
@@ -5838,6 +5900,8 @@ class CragDaemonShard:
     def early_exit_code(self):
         return native_module().launcher_exit_code(self.read_exit_detail())
 
+    _supports_turn_handle = True
+
     def open_stream(
         self,
         env_id,
@@ -5851,6 +5915,7 @@ class CragDaemonShard:
         provider_result=False,
         session_reset=False,
         conversation_id=None,
+        turn_handle=None,
     ):
         native_mod = native_module()
         if not self.is_alive():
@@ -5879,6 +5944,7 @@ class CragDaemonShard:
             is_alive=self.is_alive,
             exit_reader=self.read_exit_detail,
             skip_ready_probe=skip_probe,
+            turn_handle=turn_handle,
         )
         self._ever_ready = True
         self._health_failures = 0
@@ -7691,7 +7757,7 @@ class Host:
             relay.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        raise Failure(503, stage="relay_start")
+        raise Failure(503, "gemini_egress_setup_failed", stage="relay_start", reason="failed")
 
     def _probe_egress_target(
         self, target_host, target_port, relay_gateway, relay_port, launch_args_fn
@@ -7715,27 +7781,53 @@ class Host:
         )
         # 1. Verify the bound proxy is reachable via host OUTPUT (traversing any
         #    host transparent proxy front-hop, matching existing sidecar behavior).
-        subprocess.run(
-            self._host_egress_argv()
-            + [sys.executable, "-I", "-c", target_probe_code, target_host, str(target_port)],
-            check=True,
-            timeout=6,
-            env=SYSTEM_ENV,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            subprocess.run(
+                self._host_egress_argv()
+                + [sys.executable, "-I", "-c", target_probe_code, target_host, str(target_port)],
+                check=True,
+                timeout=6,
+                env=SYSTEM_ENV,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            reason_kind = _classify_failure_reason(err)
+            print(
+                f"Gemini host egress probe failed leg=proxy_tcp reason={reason_kind}",
+                file=sys.stderr,
+            )
+            raise Failure(
+                503,
+                "gemini_egress_setup_failed",
+                stage="proxy_probe",
+                reason=reason_kind,
+            ) from err
         # 2. Verify the isolated netns reaches the host relay on the slot gateway.
-        subprocess.run(
-            launch_args_fn(self.egress_uid)
-            + [sys.executable, "-I", "-c", relay_probe_code, relay_gateway, str(relay_port)],
-            check=True,
-            timeout=5,
-            env=SYSTEM_ENV,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            subprocess.run(
+                launch_args_fn(self.egress_uid)
+                + [sys.executable, "-I", "-c", relay_probe_code, relay_gateway, str(relay_port)],
+                check=True,
+                timeout=5,
+                env=SYSTEM_ENV,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            reason_kind = _classify_failure_reason(err)
+            print(
+                f"Gemini host egress probe failed leg=relay_probe reason={reason_kind}",
+                file=sys.stderr,
+            )
+            raise Failure(
+                503,
+                "gemini_egress_setup_failed",
+                stage="proxy_probe",
+                reason=reason_kind,
+            ) from err
 
     def acquire_slot_network(
         self,
@@ -7778,7 +7870,12 @@ class Host:
                     leases.pop(slot, None)
                     self._teardown_slot_network_lease(existing)
                 else:
-                    raise Failure(503, stage="network_prepare")
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="network_prepare",
+                        reason="failed",
+                    )
             lease_dir = env_dir / f".net-{secrets.token_hex(8)}"
             lease_dir.mkdir(mode=0o711)
             lease_dir.chmod(0o711)
@@ -7807,25 +7904,55 @@ class Host:
                 try:
                     lock = self.start_network(lease_dir, relay_network)
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "network_prepare") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "network_prepare",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="network_prepare") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="network_prepare",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 try:
                     relay = self._start_egress_relay(
                         gateway, guest, relay_port, target_host, target_port
                     )
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "relay_start") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "relay_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="relay_start") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="relay_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 try:
                     self._probe_egress_target(
                         target_host, target_port, gateway, relay_port, launch_args_fn
                     )
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "proxy_probe") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "proxy_probe",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="proxy_probe") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="proxy_probe",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 try:
                     spawn = getattr(self, "spawn", lambda fn: fn())
                     egress = spawn(
@@ -7868,11 +7995,26 @@ class Host:
                             break
                         time.sleep(0.05)
                     else:
-                        raise Failure(503, stage="egress_start")
+                        raise Failure(
+                            503,
+                            "gemini_egress_setup_failed",
+                            stage="egress_start",
+                            reason="failed",
+                        )
                 except Failure as err:
-                    raise Failure(err.status, err.code, stage=err.stage or "egress_start") from err
+                    raise Failure(
+                        err.status,
+                        err.code or "gemini_egress_setup_failed",
+                        stage=err.stage or "egress_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 except (OSError, subprocess.SubprocessError) as err:
-                    raise Failure(503, stage="egress_start") from err
+                    raise Failure(
+                        503,
+                        "gemini_egress_setup_failed",
+                        stage="egress_start",
+                        reason=_classify_failure_reason(err),
+                    ) from err
                 lease = {
                     "slot": slot,
                     "directory": lease_dir,
@@ -9276,12 +9418,11 @@ class Host:
             updated_account = dict(current.get("account") or {})
             updated_account["usage_source"] = "agy_usage"
             updated_account["usage_probed_at"] = probed_at
-            updated_account["checked_at"] = probed_at
             updated_account["data_at"] = probed_at
             updated_account["quota_groups"] = normalized_groups
             updated_account["usage_groups"] = parsed_groups
             updated_account["usage_probe_error"] = None
-            if updated_account.get("state") in (None, "", "error", "unknown"):
+            if updated_account.get("state") in (None, "", "unknown"):
                 updated_account["state"] = "ok"
                 for err_key in ("error_code", "error_message", "http_status"):
                     updated_account.pop(err_key, None)
@@ -9292,7 +9433,7 @@ class Host:
                 "ok": True,
                 "id": identifier,
                 "source": "agy_usage",
-                "checked_at": probed_at,
+                "checked_at": updated_account.get("checked_at"),
                 "data_at": probed_at,
                 "usage_probed_at": probed_at,
                 "quota_groups": normalized_groups,
@@ -9441,11 +9582,15 @@ class Host:
         env.clear()
         env.update(updated)
 
-    def _sync_account_meta_into_computer_profile(self, env):
+    def _sync_account_meta_into_computer_profile(self, env, *, fallback_account=None):
         cp = env.get("computer_profile")
         if not isinstance(cp, dict):
             return
-        account = env.get("account") if isinstance(env.get("account"), dict) else {}
+        account = (
+            env.get("account")
+            if isinstance(env.get("account"), dict)
+            else (fallback_account if isinstance(fallback_account, dict) else {})
+        )
         existing_acc = cp.get("account") if isinstance(cp.get("account"), dict) else {}
         principal_email = (
             _clean_profile_text(account.get("principal_email"), 254)
@@ -9504,7 +9649,8 @@ class Host:
             raise Failure(400)
 
         sanitized_cp = _sanitize_computer_profile(raw_cp) if isinstance(raw_cp, dict) else None
-        if preserve_device and sanitized_cp is not None and isinstance(env.get("computer_profile"), dict):
+        had_existing_profile = isinstance(env.get("computer_profile"), dict)
+        if preserve_device and sanitized_cp is not None and had_existing_profile:
             prev_cp = env["computer_profile"]
             prev_dev = prev_cp.get("device") if isinstance(prev_cp.get("device"), dict) else {}
             if prev_dev:
@@ -9539,7 +9685,7 @@ class Host:
 
         if sanitized_cp is not None or raw_sf is not None:
             sf_to_write = dict(raw_sf) if isinstance(raw_sf, dict) else {}
-            if preserve_device and isinstance(env.get("computer_profile"), dict):
+            if preserve_device and had_existing_profile and isinstance(env.get("computer_profile"), dict):
                 prev_dev = env["computer_profile"].get("device") or {}
                 if prev_dev.get("hostname"):
                     sf_to_write["hostname"] = prev_dev["hostname"]
@@ -9719,16 +9865,19 @@ class Host:
             self.stop_native_session(identifier)
             self._remove_account_from_shard(identifier)
             self._clear_runtime_proxy(identifier)
+            prev_account = env.get("account") if isinstance(env.get("account"), dict) else None
             updated = {**env, "proxy_id": new_id, "updated_at": now()}
             updated.pop("call_models", None)
             updated.pop("account", None)
             self.save_environment(env, updated)
             if has_network_sync:
                 self._apply_env_computer_payload(env, body, preserve_device=True)
+                self._sync_account_meta_into_computer_profile(env, fallback_account=prev_account)
                 self.save()
         else:
             if has_network_sync:
                 self._apply_env_computer_payload(env, body, preserve_device=True)
+                self._sync_account_meta_into_computer_profile(env)
                 self.touch_environment(env, invalidate_business=False)
                 self.save()
             if egress_changed or has_network_sync:
@@ -10670,6 +10819,25 @@ class Host:
             if account.get("state") == "reauth_required" and agy_non_auth_error:
                 account["state"] = "error"
             if (
+                account.get("state") == "reauth_required"
+                and has_refresh
+                and account.get("error_kind") == "grant_revoked"
+            ):
+                if REAUTH_CONFIRM_DELAY_SECS > 0:
+                    time.sleep(REAUTH_CONFIRM_DELAY_SECS)
+                confirm = read_account(
+                    self.env_uid(env),
+                    proxy_url,
+                    "oauth",
+                    profile=directory / env["profile"],
+                    timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
+                    agy_path=self._agy_path(),
+                )
+                if confirm.get("state") != "reauth_required":
+                    account = confirm
+                else:
+                    account = {**account, **confirm}
+            if (
                 account.get("state") in ("ok", "partial")
                 and auto_pull_models
                 and not env.get("call_models")
@@ -10720,6 +10888,22 @@ class Host:
             if streaks is None:
                 streaks = {}
                 self._periodic_check_error_streaks = streaks
+            reauth_streaks = getattr(self, "_reauth_confirm_streaks", None)
+            if reauth_streaks is None:
+                reauth_streaks = {}
+                self._reauth_confirm_streaks = reauth_streaks
+            if (
+                periodic
+                and account.get("state") == "reauth_required"
+                and account.get("error_kind") == "grant_revoked"
+                and env.get("auth_state") == "authorized"
+            ):
+                reauth_streak = reauth_streaks.get(env["id"], 0) + 1
+                reauth_streaks[env["id"]] = reauth_streak
+                if reauth_streak < REAUTH_CONFIRM_THRESHOLD:
+                    account = {**account, "state": "error"}
+            elif account.get("state") != "reauth_required":
+                reauth_streaks.pop(env["id"], None)
             is_transient_error = (
                 account.get("state") == "error"
                 and not account.get("eligibility")
@@ -10782,7 +10966,6 @@ class Host:
                 self.stop_run(env["id"])
                 self.stop_native_session(env["id"])
                 self._clear_runtime_proxy(env["id"])
-                env.pop("call_models", None)
                 self.stop_terminal(env["id"])
                 env["auth_state"] = "reauth_required"
             elif account.get("state") in ("ok", "partial"):
@@ -10969,11 +11152,222 @@ class Host:
             "ttl_ms": 30000,
         }
 
+    def token_refresh_request(self, body, *, locked=False):
+        identifier = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(identifier, str) or not ID.fullmatch(identifier):
+            raise Failure(400)
+        raw_skew = body.get("skew_seconds", 600)
+        try:
+            skew_seconds = max(0, min(int(raw_skew), 3600))
+        except (TypeError, ValueError):
+            skew_seconds = 600
+        force = bool(body.get("force"))
+        periodic = bool(body.get("periodic"))
+
+        def _prepare():
+            env = self.environments.get(identifier)
+            if env is None:
+                raise Failure(404)
+            if body.get("proxy_id") != env["proxy_id"]:
+                raise Failure(409)
+            proxy_url = body.get("proxy_url")
+            proxy_config(proxy_url)
+            verify_proxy_sha256(body, proxy_url)
+            egress_opts = normalize_egress_options(body.get("egress_options"))
+            if (
+                env.get("auth_method", "oauth") != "oauth"
+                or env.get("oauth_imported")
+                or not env.get("profile")
+                or env.get("auth_state") not in ("authorized", "reauth_required")
+            ):
+                raise Failure(409)
+            self._remember_runtime_proxy(env, proxy_url, egress_opts)
+            self._heal_env_dir_perms(env)
+            return (
+                env,
+                self.env_uid(env),
+                self.directory / env["id"] / env["profile"],
+                proxy_url,
+            )
+
+        if locked:
+            env, uid, profile_path, proxy_url = _prepare()
+        else:
+            with self.lock:
+                env, uid, profile_path, proxy_url = _prepare()
+
+        res = read_account(
+            uid,
+            proxy_url,
+            "oauth-token-refresh",
+            profile=profile_path,
+            timeout=20,
+            agy_path=self._agy_path(),
+            skew_seconds=skew_seconds,
+            force=force,
+        )
+        if (
+            res.get("state") == "reauth_required"
+            and res.get("error_kind") == "grant_revoked"
+        ):
+            if REAUTH_CONFIRM_DELAY_SECS > 0:
+                time.sleep(REAUTH_CONFIRM_DELAY_SECS)
+            confirm = read_account(
+                uid,
+                proxy_url,
+                "oauth-token-refresh",
+                profile=profile_path,
+                timeout=20,
+                agy_path=self._agy_path(),
+                skew_seconds=skew_seconds,
+                force=True,
+            )
+            if confirm.get("state") != "reauth_required":
+                res = confirm
+            else:
+                res = {**res, **confirm}
+
+        def _commit():
+            current = self.environments.get(identifier)
+            if current is not env:
+                raise Failure(404)
+            reauth_streaks = getattr(self, "_reauth_confirm_streaks", None)
+            if reauth_streaks is None:
+                reauth_streaks = {}
+                self._reauth_confirm_streaks = reauth_streaks
+            state = res.get("state")
+            if state == "ok":
+                reauth_streaks.pop(identifier, None)
+                getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+                changed = False
+                if res.get("refreshed"):
+                    if isinstance(current.get("account"), dict) and res.get("expires_at") is not None:
+                        current["account"]["expires_at"] = res["expires_at"]
+                    if current.get("auth_state") == "reauth_required":
+                        current["auth_state"] = "authorized"
+                    changed = True
+                if changed:
+                    self.touch_environment(current, invalidate_business=False)
+                    self.save()
+                return {
+                    "ok": True,
+                    "id": identifier,
+                    "state": "ok",
+                    "refreshed": bool(res.get("refreshed")),
+                    "skipped": bool(res.get("skipped")),
+                    **({"reason": res["reason"]} if res.get("reason") else {}),
+                    **({"expires_at": res["expires_at"]} if res.get("expires_at") is not None else {}),
+                    "environment": self.view(current),
+                }
+            if state == "reauth_required":
+                if (
+                    periodic
+                    and res.get("error_kind") == "grant_revoked"
+                    and current.get("auth_state") == "authorized"
+                ):
+                    streak = reauth_streaks.get(identifier, 0) + 1
+                    reauth_streaks[identifier] = streak
+                    if streak < REAUTH_CONFIRM_THRESHOLD:
+                        return {
+                            "ok": False,
+                            "id": identifier,
+                            "state": "error",
+                            "refreshed": False,
+                            "debounced": True,
+                            "error_code": res.get("error_code") or "gemini_oauth_required",
+                            "error_message": res.get("error_message"),
+                            "http_status": res.get("http_status") or 401,
+                            "environment": self.view(current),
+                        }
+                self.stop_run(identifier)
+                self.stop_native_session(identifier)
+                self._clear_runtime_proxy(identifier)
+                self.stop_terminal(identifier)
+                current["auth_state"] = "reauth_required"
+                acc = dict(current.get("account") or {})
+                if acc.get("state") in ("ok", "partial") and not acc.get("data_at"):
+                    acc["data_at"] = acc.get("checked_at")
+                acc["state"] = "reauth_required"
+                acc["checked_at"] = res.get("checked_at") or now()
+                for err_key in ("error_code", "error_message", "http_status"):
+                    if res.get(err_key) is not None:
+                        acc[err_key] = res[err_key]
+                current["account"] = acc
+                self.touch_environment(current, invalidate_business=True)
+                self.save()
+                return {
+                    "ok": False,
+                    "id": identifier,
+                    "state": "reauth_required",
+                    "refreshed": False,
+                    "error_code": res.get("error_code") or "gemini_oauth_required",
+                    "error_message": res.get("error_message"),
+                    "http_status": res.get("http_status") or 401,
+                    "environment": self.view(current),
+                }
+            return {
+                "ok": False,
+                "id": identifier,
+                "state": "error",
+                "refreshed": False,
+                "error_code": res.get("error_code") or "gemini_proxy_error",
+                "error_message": res.get("error_message"),
+                "http_status": res.get("http_status") or 502,
+                "environment": self.view(current),
+            }
+
+        if locked:
+            return _commit()
+        with self.lock:
+            return _commit()
+
+    def enable_environment(self, env):
+        identifier = env["id"]
+        if env.get("auth_state") != "disabled":
+            return {
+                "enabled": True,
+                "already_enabled": True,
+                "environment": self.view(env),
+            }
+        method = env.get("auth_method", "oauth")
+        directory = self.directory / identifier
+        if method == "api_key":
+            target_state = (
+                "authorized" if (directory / "credential.json").is_file() else "unverified"
+            )
+        elif env.get("oauth_imported"):
+            target_state = (
+                "authorized"
+                if (directory / "oauth-import.json").is_file()
+                else "reauth_required"
+            )
+        else:
+            health = self._profile_credential_health(env)
+            target_state = (
+                "authorized"
+                if health
+                and health.get("present")
+                and (health.get("has_access") or health.get("has_refresh"))
+                else "reauth_required"
+            )
+        getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+        getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
+        env["auth_state"] = target_state
+        self.touch_environment(env, invalidate_business=True)
+        self.save()
+        return {
+            "enabled": True,
+            "already_enabled": False,
+            "environment": self.view(env),
+        }
+
     def request(self, operation, body):
         if operation == "infer-target":
             return self._resolve_infer_target(body)
         if operation == "usage-probe":
             return self.usage_probe_request(body, locked=False)
+        if operation == "token-refresh":
+            return self.token_refresh_request(body, locked=False)
         # Evaluate any uncached CRAGGemini license checks outside the global Host lock
         # so bwrap forks never stall concurrent infer/list/get traffic.
         if operation == "list":
@@ -11545,6 +11939,7 @@ class Host:
                 except FileNotFoundError:
                     pass
             getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+            getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
             env.pop("account", None)
             env.pop("call_models", None)
             if env["auth_state"] != "disabled":
@@ -11566,13 +11961,18 @@ class Host:
             self.save()
             if operation == "delete":
                 getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+                getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
                 self._invalidate_license_cache(identifier)
                 shutil.rmtree(self.directory / identifier)
                 del self.environments[identifier]
                 self.save()
             return {}
+        if operation == "enable":
+            return self.enable_environment(env)
         if operation == "usage-probe":
             return self.usage_probe_request(body, locked=True)
+        if operation == "token-refresh":
+            return self.token_refresh_request(body, locked=True)
         if body.get("proxy_id") != env["proxy_id"]:
             raise Failure(409)
         proxy_url = body.get("proxy_url")
@@ -12307,12 +12707,30 @@ class Host:
             conn = None
             had_error = False
             stream_started = False
+            shard_turn_handle = {
+                "lock": threading.Lock(),
+                "cancel_io_lock": threading.Lock(),
+                "request_id": ctx["request_id"],
+                "conn": None,
+                "cancel_event": cancel_event,
+                "cancelled_ids": set(),
+            }
 
             def stop_shard_turn():
-                shard.cancel_turn(identifier, ctx["request_id"])
-                if conn is not None:
+                with shard_turn_handle["cancel_io_lock"]:
+                    with shard_turn_handle["lock"]:
+                        req_id = shard_turn_handle["request_id"]
+                        target_conn = conn or shard_turn_handle.get("conn")
+                        do_cancel = req_id not in shard_turn_handle["cancelled_ids"]
+                    if do_cancel and shard.cancel_turn(identifier, req_id):
+                        with shard_turn_handle["lock"]:
+                            shard_turn_handle["cancelled_ids"].add(req_id)
+                if target_conn is not None:
                     try:
-                        conn.close()
+                        if hasattr(target_conn, "abort"):
+                            target_conn.abort()
+                        else:
+                            target_conn.close()
                     except OSError:
                         pass
 
@@ -12322,6 +12740,8 @@ class Host:
                     "model": ctx["model"],
                     "gateway_policy": gateway_policy,
                 }
+                if getattr(shard, "_supports_turn_handle", False):
+                    shard_kwargs["turn_handle"] = shard_turn_handle
                 if ctx.get("restart_resume") is True:
                     shard_kwargs["restart_resume"] = True
                 if ctx.get("wire_protocol") is not None:
@@ -12353,6 +12773,10 @@ class Host:
                     return "cancelled", "gemini_inference_cancelled"
                 return "completed", None
             except native_mod.NativeFailure as error:
+                if cancel_event.is_set() and error.code == "gemini_inference_cancelled":
+                    if not stream_started:
+                        self._emit_json_error(handler, 499, error.code, error.message)
+                    return "cancelled", error.code
                 had_error = (
                     error.code
                     not in (
@@ -12395,10 +12819,18 @@ class Host:
                     )
                     return "failed", error.code
             except (BrokenPipeError, ConnectionResetError):
+                if cancel_event.is_set():
+                    if not stream_started:
+                        self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                    return "cancelled", "gemini_inference_cancelled"
                 had_error = True
                 stop_shard_turn()
                 raise
             except (OSError, TimeoutError, HTTPException):
+                if cancel_event.is_set():
+                    if not stream_started:
+                        self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                    return "cancelled", "gemini_inference_cancelled"
                 had_error = True
                 if (
                     not stream_started
@@ -12425,12 +12857,31 @@ class Host:
         session = self._acquire_native_session(ctx)
         conn = None
         had_error = False
+        stream_started = False
+        session_turn_handle = {
+            "lock": threading.Lock(),
+            "cancel_io_lock": threading.Lock(),
+            "request_id": ctx["request_id"],
+            "conn": None,
+            "cancel_event": cancel_event,
+            "cancelled_ids": set(),
+        }
 
         def stop_native():
-            session.cancel_turn(ctx["request_id"])
-            if conn is not None:
+            with session_turn_handle["cancel_io_lock"]:
+                with session_turn_handle["lock"]:
+                    req_id = session_turn_handle["request_id"]
+                    target_conn = conn or session_turn_handle.get("conn")
+                    do_cancel = req_id not in session_turn_handle["cancelled_ids"]
+                if do_cancel and session.cancel_turn(req_id):
+                    with session_turn_handle["lock"]:
+                        session_turn_handle["cancelled_ids"].add(req_id)
+            if target_conn is not None:
                 try:
-                    conn.close()
+                    if hasattr(target_conn, "abort"):
+                        target_conn.abort()
+                    else:
+                        target_conn.close()
                 except OSError:
                     pass
 
@@ -12440,6 +12891,8 @@ class Host:
                 "model": ctx["model"],
                 "gateway_policy": gateway_policy,
             }
+            if getattr(session, "_supports_turn_handle", False):
+                session_kwargs["turn_handle"] = session_turn_handle
             if ctx.get("restart_resume") is True:
                 session_kwargs["restart_resume"] = True
             if ctx.get("wire_protocol") is not None:
@@ -12455,6 +12908,7 @@ class Host:
                 ctx["native_body"],
                 **session_kwargs,
             )
+            stream_started = True
             handler.begin_sse()
             while not cancel_event.is_set():
                 chunk = response.read1(_SSE_STREAM_READ_BYTES)
@@ -12472,6 +12926,10 @@ class Host:
                 session.native_diagnostic.clear_advisory()
             return "completed", None
         except native_mod.NativeFailure as error:
+            if cancel_event.is_set() and error.code == "gemini_inference_cancelled":
+                if not stream_started:
+                    self._emit_json_error(handler, 499, error.code, error.message)
+                return "cancelled", error.code
             had_error = (
                 error.code
                 not in (
@@ -12536,10 +12994,18 @@ class Host:
             )
             return "failed", code
         except (BrokenPipeError, ConnectionResetError):
+            if cancel_event.is_set():
+                if not stream_started:
+                    self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                return "cancelled", "gemini_inference_cancelled"
             had_error = True
             stop_native()
             raise
         except (OSError, TimeoutError, HTTPException):
+            if cancel_event.is_set():
+                if not stream_started:
+                    self._emit_json_error(handler, 499, "gemini_inference_cancelled", None)
+                return "cancelled", "gemini_inference_cancelled"
             had_error = True
             handler.send_json_error(502, "gemini_inference_failed")
             return "failed", "gemini_inference_failed"
@@ -12687,7 +13153,9 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "authorize",
                 "complete",
                 "refresh",
+                "token-refresh",
                 "disable",
+                "enable",
                 "delete",
                 "logout",
                 "terminal-start",
@@ -12747,14 +13215,44 @@ class ControlHandler(BaseHTTPRequestHandler):
                     raise Failure(400)
             status, payload = 200, self.server.host.request(operation, body)
         except Failure as error:
-            payload = {"code": error.code} if error.code else {}
+            effective_code = error.code
+            if (
+                not effective_code
+                and error.status == 503
+                and error.stage in AUTH_FAILURE_STAGES
+            ):
+                effective_code = (
+                    "gemini_authorization_unavailable"
+                    if operation == "authorize"
+                    else "gemini_egress_setup_failed"
+                )
+            if operation != "authorize" and (
+                error.status >= 500 or error.stage in AUTH_FAILURE_STAGES
+            ):
+                safe_op = (
+                    operation
+                    if isinstance(operation, str)
+                    and re.fullmatch(r"[a-z0-9_-]{1,40}", operation)
+                    else "unknown"
+                )
+                code_text = f" code={effective_code}" if effective_code else ""
+                stage_text = (
+                    f" stage={error.stage}"
+                    if error.stage in AUTH_FAILURE_STAGES
+                    else ""
+                )
+                print(
+                    f"Gemini host op={safe_op} failed status={error.status}{code_text}{stage_text} reason={_classify_failure_reason(error)}",
+                    file=sys.stderr,
+                )
+            payload = {"code": effective_code} if effective_code else {}
             if error.message:
                 payload["message"] = error.message
             if error.stage in AUTH_FAILURE_STAGES:
                 payload["stage"] = error.stage
             if operation == "usage-probe":
                 payload["ok"] = False
-                payload["error"] = error.message or error.code or "usage_probe_failed"
+                payload["error"] = error.message or effective_code or "usage_probe_failed"
             status = error.status
         except (ValueError, TimeoutError, RecursionError):
             status, payload = 400, {}
@@ -12820,7 +13318,7 @@ def main():
         parser.error(
             "--default-public-key and --default-release-verifier must be used together"
         )
-    if os.geteuid() != 0 or not 1024 <= args.uid_base <= 65524:
+    if os.geteuid() != 0 or not 1024 <= args.uid_base <= 65534 - MAX_NETNS_SLOTS:
         raise SystemExit("Gemini host setup requires root and a dedicated UID range")
     os.umask(0o077)
     for uid in range(args.uid_base, args.uid_base + MAX_NETNS_SLOTS + 1):

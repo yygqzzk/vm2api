@@ -31,8 +31,42 @@ export type AutoSchedule = {
 }
 export type TestScheduleSummary = {
   enabled: boolean
+  managed_by?: 'stagger' | null
   next_run_at: string | null
   parse_error?: boolean
+}
+export type StaggerConfig = {
+  enabled: boolean
+  platform: 'anthropic' | 'openai'
+  window_minutes: number
+  slots_per_minute: number
+  scope: 'all' | 'selected'
+  vm_ids: string[]
+  model: string
+  prompt: string
+  max_tokens: number | null
+  reasoning_effort: string | null
+  skip_cooldown: boolean
+  retest_on_recovery: boolean
+  retest_jitter_min_sec: number
+  retest_jitter_max_sec: number
+  timezone: string
+  updated_at?: string | null
+  revision?: string | null
+}
+export type StaggerSlotStatus = {
+  managed: boolean
+  platform: string | null
+  window_minutes: number | null
+  slots_per_minute: number | null
+  next_run_at: string | null
+  last_tested_at: string | null
+  deferred_retest_at: string | null
+  deferred_reason: string | null
+  last_skipped_at: string | null
+  last_skipped_reason: string | null
+  last_skipped_text: string | null
+  running: boolean
 }
 export type AutoDecision = {
   participating: boolean
@@ -143,6 +177,10 @@ export type SlotHistory = {
   latest: ReportSummary | null
   history: HistoryEntry[]
   scheduling: {
+    availability_state?: 'available' | 'unavailable'
+    restricted?: boolean
+    restrict_reasons?: string[]
+    unavailable_reasons?: string[]
     schedule_state: 'on' | 'off' | 'unschedulable' | 'restricted'
     restriction_reason: string | null
     restriction_text: string | null
@@ -154,6 +192,7 @@ export type SlotHistory = {
   }
   automatic: AutoSchedule
   test_schedule: TestScheduleSummary
+  stagger?: StaggerSlotStatus | null
 }
 
 // Color summarizes execution first, then the rule captured when this test began.

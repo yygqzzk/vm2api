@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
+import type { PoolStrategy } from '@/types/panel-routing'
 import {
   Cpu,
   Fingerprint,
@@ -37,6 +38,7 @@ import {
   type GeminiConfig,
   type GeminiDaemonStatus,
 } from './queries'
+import { normalizePoolStrategy } from './routing-draft'
 import {
   ChipGroup,
   PaneSection,
@@ -45,10 +47,11 @@ import {
 } from './scheduler-controls'
 
 type Block = Record<string, unknown>
-type Strategy = 'balanced' | 'fill' | 'round_robin'
-type GeminiPerformanceTier = 'low' | 'medium' | 'high'
+type Strategy = PoolStrategy
+type GeminiProtocolMode = 'native' | 'convert' | 'reject'
+export type GeminiPerformanceTier = 'low' | 'medium' | 'high'
 
-const GEMINI_PERFORMANCE_TIERS: readonly {
+export const GEMINI_PERFORMANCE_TIERS: readonly {
   id: GeminiPerformanceTier
   title: string
   desc: string
@@ -68,7 +71,7 @@ const GEMINI_PERFORMANCE_TIERS: readonly {
     id: 'medium',
     title: '中',
     desc: '性能与内存均衡，适合绝大多数并发与流式场景。',
-    shm: { require_shm: true, request_mb: 4, response_mb: 16 },
+    shm: { require_shm: true, request_mb: 16, response_mb: 16 },
   },
   {
     id: 'high',
@@ -78,14 +81,37 @@ const GEMINI_PERFORMANCE_TIERS: readonly {
   },
 ]
 
-function resolveGeminiPerformanceTier(
-  requestMb: number,
-  responseMb: number
-): GeminiPerformanceTier {
-  const totalMb = requestMb + responseMb
-  if (totalMb <= 14) return 'low'
-  if (totalMb >= 40) return 'high'
-  return 'medium'
+export function resolveGeminiPerformanceTier(shm: {
+  require_shm?: boolean
+  request_mb: number
+  response_mb: number
+}): GeminiPerformanceTier | null {
+  if (shm.require_shm === false) return null
+  const matched = GEMINI_PERFORMANCE_TIERS.find(
+    (tier) =>
+      tier.shm.request_mb === shm.request_mb &&
+      tier.shm.response_mb === shm.response_mb
+  )
+  return matched?.id ?? null
+}
+
+export function resolveGeminiProtocolPatch(
+  existing: Block,
+  defaultMode: 'native' | 'convert',
+  enabled: boolean
+): Block {
+  const rawMode = existing.mode
+  const mode: GeminiProtocolMode =
+    rawMode === 'native' || rawMode === 'convert'
+      ? rawMode
+      : rawMode === 'reject' && !enabled
+        ? 'reject'
+        : defaultMode
+  return {
+    ...existing,
+    mode,
+    enabled,
+  }
 }
 
 export function normalizeUsageProbeIntervalSecs(
@@ -122,7 +148,7 @@ export function toggleUsageProbeAccountId(
   return list.includes(id) ? list.filter((item) => item !== id) : [...list, id]
 }
 
-const GEMINI_DEFAULTS = {
+export const GEMINI_DEFAULTS = {
   pool: {
     strategy: 'balanced' as Strategy,
     accounts_per_daemon: 50,
@@ -130,7 +156,7 @@ const GEMINI_DEFAULTS = {
     max_concurrency_per_account: 20,
     max_sessions_per_account: 20,
     min_warm_slots: 1,
-    session_idle_ttl_secs: 600,
+    session_idle_ttl_secs: 1800,
     max_queue: 32,
     queue_timeout_ms: 10_000,
     timeout_ms: 300_000,
@@ -147,7 +173,7 @@ const GEMINI_DEFAULTS = {
   },
   sticky: {
     enabled: true,
-    ttl_seconds: 3600,
+    ttl_seconds: 1800,
   },
   failover: {
     max_account_switches: 3,
@@ -157,7 +183,7 @@ const GEMINI_DEFAULTS = {
   },
   shm: {
     require_shm: true,
-    request_mb: 4,
+    request_mb: 16,
     response_mb: 16,
   },
 }
@@ -170,17 +196,17 @@ const STRATEGIES: {
   {
     id: 'balanced',
     title: '平衡',
-    desc: '优先分配给占用率最低的 Gemini 账号与 agy 槽位，摊平并发与配额消耗。',
+    desc: '同优先级内按权重平滑分摊并发与配额消耗，旧 round_robin 配置自动归入平衡。',
   },
   {
     id: 'fill',
     title: '填充',
-    desc: '优先填满已预热、活跃度最高且未满的账号，减少空闲账号唤醒。',
+    desc: '同优先级内优先按高权重填满已预热账号，减少空闲账号唤醒。',
   },
   {
-    id: 'round_robin',
-    title: '轮询',
-    desc: '按顺序轮转选择可用账号，适合均匀压测或分散短时突发流量。',
+    id: 'cache_first',
+    title: '缓存优先',
+    desc: '同优先级内优先复用本机/会话热缓存账号，未命中再按权重平滑分配。',
   },
 ]
 
@@ -518,10 +544,7 @@ export function GeminiConfigPane({
   const failover = asBlock(root.failover)
   const shm = asBlock(root.shm)
 
-  const strategy: Strategy =
-    pool.strategy === 'fill' || pool.strategy === 'round_robin'
-      ? pool.strategy
-      : 'balanced'
+  const strategy: Strategy = normalizePoolStrategy(pool.strategy)
   const accountsPerDaemon = numOf(
     pool,
     'accounts_per_daemon',
@@ -633,9 +656,14 @@ export function GeminiConfigPane({
     GEMINI_DEFAULTS.failover.account_cooldown_ms
   )
   const unschedulableOn502 = failover.unschedulable_on_502 === true
+  const shmRequire = shm.require_shm !== false
   const shmReqMb = numOf(shm, 'request_mb', GEMINI_DEFAULTS.shm.request_mb)
   const shmRespMb = numOf(shm, 'response_mb', GEMINI_DEFAULTS.shm.response_mb)
-  const perfTier = resolveGeminiPerformanceTier(shmReqMb, shmRespMb)
+  const perfTier = resolveGeminiPerformanceTier({
+    require_shm: shmRequire,
+    request_mb: shmReqMb,
+    response_mb: shmRespMb,
+  })
 
   const update = (patch: Block) => onChange({ ...root, ...patch })
   const updatePool = (patch: Block) => {
@@ -656,13 +684,17 @@ export function GeminiConfigPane({
   const updateShm = (patch: Block) => update({ shm: { ...shm, ...patch } })
   const setProtocol = (
     key: string,
-    mode: 'native' | 'convert',
+    defaultMode: 'native' | 'convert',
     enabled: boolean
   ) =>
     update({
       protocols: {
         ...protocols,
-        [key]: { mode, enabled },
+        [key]: resolveGeminiProtocolPatch(
+          asBlock(protocols[key]),
+          defaultMode,
+          enabled
+        ),
       },
     })
 
@@ -746,17 +778,30 @@ export function GeminiConfigPane({
         >
           {PROTOCOL_ITEMS.map((item) => {
             const entry = asBlock(protocols[item.key])
-            const enabled = entry.enabled !== false
+            const activeMode: GeminiProtocolMode =
+              entry.mode === 'native' ||
+              entry.mode === 'convert' ||
+              entry.mode === 'reject'
+                ? entry.mode
+                : item.mode
+            const enabled = entry.enabled !== false && activeMode !== 'reject'
             return (
               <SettingRow key={item.key} label={item.label} desc={item.desc}>
-                <Switch
-                  checked={enabled}
-                  disabled={saving}
-                  onCheckedChange={(checked) =>
-                    setProtocol(item.key, item.mode, checked)
-                  }
-                  aria-label={item.label}
-                />
+                <div className='flex items-center gap-2'>
+                  {activeMode !== item.mode ? (
+                    <Badge variant='outline' className='font-mono text-[11px]'>
+                      {activeMode}
+                    </Badge>
+                  ) : null}
+                  <Switch
+                    checked={enabled}
+                    disabled={saving}
+                    onCheckedChange={(checked) =>
+                      setProtocol(item.key, item.mode, checked)
+                    }
+                    aria-label={item.label}
+                  />
+                </div>
               </SettingRow>
             )
           })}
@@ -848,11 +893,11 @@ export function GeminiConfigPane({
               desc='超时未活跃后释放会话与账号的绑定；设为 0 时不保留跨请求粘性绑定。'
               value={stickyTtlSecs}
               min={0}
-              max={86400}
+              max={604800}
               step={60}
               format={(s) => (s === 0 ? '不保留' : fmtDuration(s * 1000))}
               fallback={GEMINI_DEFAULTS.sticky.ttl_seconds}
-              presets={[300, 1800, 3600, 14400, 86400]}
+              presets={[300, 1800, 3600, 86400, 604800]}
               onChange={(ttl_seconds) => updateSticky({ ttl_seconds })}
             />
           </div>
@@ -989,11 +1034,11 @@ export function GeminiConfigPane({
               label='排队等待超时'
               value={queueTimeoutMs}
               min={1000}
-              max={120000}
+              max={600000}
               step={1000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.queue_timeout_ms}
-              presets={[3000, 10000, 30000, 60000]}
+              presets={[3000, 10000, 30000, 60000, 180000]}
               onChange={(queue_timeout_ms) => updatePool({ queue_timeout_ms })}
             />
             <SliderSetting
@@ -1001,11 +1046,11 @@ export function GeminiConfigPane({
               label='首字节超时'
               value={firstByteTimeoutMs}
               min={5000}
-              max={300000}
+              max={600000}
               step={5000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.first_byte_timeout_ms}
-              presets={[30000, 60000, 90000, 180000]}
+              presets={[30000, 60000, 90000, 180000, 300000]}
               onChange={(first_byte_timeout_ms) =>
                 updatePool({ first_byte_timeout_ms })
               }
@@ -1027,11 +1072,11 @@ export function GeminiConfigPane({
               label='流式空闲超时'
               value={idleTimeoutMs}
               min={5000}
-              max={180000}
+              max={600000}
               step={5000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.idle_timeout_ms}
-              presets={[30000, 60000, 120000, 180000]}
+              presets={[30000, 60000, 180000, 300000, 600000]}
               onChange={(idle_timeout_ms) => updatePool({ idle_timeout_ms })}
             />
           </div>
@@ -1042,6 +1087,15 @@ export function GeminiConfigPane({
         icon={Gauge}
         title='CRAGGemini 性能配置'
         desc='按宿主机内存与并发负载选择运行性能等级，保存后应用到 CRAGGemini 数据通道。'
+        aside={
+          perfTier === null ? (
+            <Badge variant='outline' className='font-mono text-xs'>
+              {shmRequire
+                ? `自定义 · ${shmReqMb} / ${shmRespMb} MiB`
+                : `自定义 · 标准通道 (${shmReqMb} / ${shmRespMb} MiB)`}
+            </Badge>
+          ) : null
+        }
       >
         <div
           role='radiogroup'
@@ -1057,7 +1111,9 @@ export function GeminiConfigPane({
                 role='radio'
                 aria-checked={selected}
                 disabled={saving}
-                onClick={() => updateShm({ ...tier.shm })}
+                onClick={() => {
+                  if (!selected) updateShm({ ...tier.shm })
+                }}
                 className={cn(
                   'flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
                   selected
@@ -1068,6 +1124,9 @@ export function GeminiConfigPane({
                 <div className='flex items-center justify-between gap-2'>
                   <div className='flex items-center gap-1.5'>
                     <span className='text-sm font-semibold'>{tier.title}</span>
+                    <span className='font-mono text-[11px] text-muted-foreground'>
+                      {tier.shm.request_mb}/{tier.shm.response_mb} MiB
+                    </span>
                     {tier.id === 'medium' ? (
                       <Badge
                         variant='secondary'
@@ -1139,11 +1198,11 @@ export function GeminiConfigPane({
               label='熔断冷却时长'
               value={circuitOpenMs}
               min={1000}
-              max={300000}
+              max={600000}
               step={1000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.circuit_open_ms}
-              presets={[15000, 30000, 60000]}
+              presets={[15000, 30000, 60000, 300000]}
               onChange={(circuit_open_ms) => updatePool({ circuit_open_ms })}
             />
             <SliderSetting
@@ -1151,11 +1210,11 @@ export function GeminiConfigPane({
               label='配额 429 冷却'
               value={quotaCooldownMs}
               min={5000}
-              max={600000}
+              max={3600000}
               step={5000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.failover.quota_cooldown_ms}
-              presets={[30000, 60000, 180000]}
+              presets={[30000, 60000, 180000, 600000, 1800000]}
               onChange={(quota_cooldown_ms) =>
                 updateFailover({ quota_cooldown_ms })
               }
@@ -1165,11 +1224,11 @@ export function GeminiConfigPane({
               label='账号故障冷却'
               value={accountCooldownMs}
               min={10000}
-              max={1800000}
+              max={3600000}
               step={10000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.failover.account_cooldown_ms}
-              presets={[60000, 300000, 600000]}
+              presets={[60000, 300000, 600000, 1800000, 3600000]}
               onChange={(account_cooldown_ms) =>
                 updateFailover({ account_cooldown_ms })
               }

@@ -24,10 +24,13 @@ import { cn } from '@/lib/utils'
 import {
   claudeTier,
   credentialStatus,
+  isRestrictedSchedule,
   poolStatus,
+  restrictionBadgeText,
   restrictionCopy,
   seatTitle,
   vmFailedAt,
+  vmManuallyOff,
 } from '@/lib/vm-status'
 import { vmTotalCost, vmTotalTokens } from '@/lib/vm-usage'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -35,6 +38,7 @@ import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
 import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import {
   GeminiInlineQuotaPanel,
   GeminiProjectChip,
@@ -53,11 +57,7 @@ import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import {
-  bladeState,
-  zoneOf,
-  type BladeState,
-} from '@/features/vm/vm-rack-model'
+import { bladeState, type BladeState } from '@/features/vm/vm-rack-model'
 
 export type RackSize = 's' | 'm' | 'l'
 
@@ -429,6 +429,16 @@ export function BladeCallout({
               {status.authorization.text}
             </span>
           ) : null}
+          {vm.auto_stop?.state === 'pending' ||
+          vm.auto_stop?.state === 'completed' ? (
+            <AutoStopBadge
+              vmId={vm.id}
+              isGemini
+              autoStop={vm.auto_stop}
+              canCancel={Boolean(perms.power || perms.admin)}
+              compact
+            />
+          ) : null}
           {lifeLine(vm, accounts)}
         </Callout>
       )
@@ -508,6 +518,15 @@ export function BladeCallout({
           <span className='truncate font-mono text-[11.5px] opacity-90'>
             {note}
           </span>
+        ) : null}
+        {vm.auto_stop?.state === 'pending' ||
+        vm.auto_stop?.state === 'completed' ? (
+          <AutoStopBadge
+            vmId={vm.id}
+            autoStop={vm.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+            compact
+          />
         ) : null}
         {lifeLine(vm, accounts)}
       </Callout>
@@ -637,7 +656,8 @@ export const VmBlade = memo(function VmBlade({
   const state = bladeState(vm)
   const large = size === 'l'
   const isOps = theme === 'ops'
-  const restricted = zoneOf(vm) === 'restricted'
+  const restricted = isRestrictedSchedule(vm)
+  const restrictedLabel = restrictionBadgeText(vm)
   const cardInteract = onToggleSelect
     ? {
         onClick: (e: MouseEvent<HTMLElement>) => {
@@ -676,7 +696,7 @@ export const VmBlade = memo(function VmBlade({
         isOps &&
           state === 'dead' &&
           'bg-[color:color-mix(in_oklch,var(--status-bad-bg)_28%,var(--card))]',
-        zoneOf(vm) === 'off' && 'opacity-80',
+        vmManuallyOff(vm) && 'opacity-80',
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
       {...cardInteract}
@@ -734,7 +754,8 @@ export const VmBlade = memo(function VmBlade({
             className='col-span-2 justify-self-start'
             tone={{
               ...poolStatus(vm),
-              label: restrictionCopy(vm) || poolStatus(vm).text,
+              cls: poolStatus(vm).cls === 'ok' ? 'caution' : poolStatus(vm).cls,
+              label: `受限 · ${restrictedLabel || restrictionCopy(vm) || poolStatus(vm).text}`,
             }}
           />
         ) : null}

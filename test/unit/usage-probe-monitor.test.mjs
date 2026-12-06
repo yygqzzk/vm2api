@@ -387,3 +387,35 @@ test('server.mjs usageProbeActive covers codex slots instead of returning false'
   assert.match(body, /formatNodeKey\('codex_vm'/)
   assert.doesNotMatch(body, /if \(isCodexVm\(vm\)\) return false/)
 })
+
+test('usage-probe-monitor skips schedule_off, unschedulable, and non-reset cooled slots (cooldown_skip)', async () => {
+  const now = Date.parse('2026-12-06T00:00:00.000Z')
+  const base = {
+    status: 'running',
+    has_token: true,
+    proxy: { scheme: 'socks5', host: '127.0.0.1', port: 1080 },
+  }
+  assert.equal(isUsageProbeTarget({ ...base, id: 'vm-off', schedule_off: true }), false)
+  assert.equal(isUsageProbeTarget({ ...base, id: 'vm-dead', unschedulable: { reason: 'oauth_revoked' } }), false)
+
+  const cooledVm = { ...base, id: 'vm-cool', cooldown_until: now + 60_000 }
+  const elapsedResetVm = { ...base, id: 'vm-reset', cooldown_until: now + 60_000 }
+  const probed = []
+  const monitor = createUsageProbeMonitor({
+    config: { enabled: true, interval_sec: 60, stale_sec: 300 },
+    now: () => now,
+    listTargets: () => [cooledVm, elapsedResetVm],
+    accountForVm: (vm) =>
+      vm.id === 'vm-reset'
+        ? { vm_id: vm.id, unified: { headers: { '5h': { utilization: 1, reset: new Date(now - 5_000).toISOString() } } } }
+        : { vm_id: vm.id, unified: {} },
+    isActive: () => true,
+    probeOne: async (vm) => {
+      probed.push(vm.id)
+      return { ok: true }
+    },
+  })
+  const run = await monitor.runOnce()
+  assert.deepEqual(probed, ['vm-reset'])
+  assert.equal(run.items.find((i) => i.vm_id === 'vm-cool')?.reason, 'cooldown_skip')
+})

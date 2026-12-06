@@ -13,6 +13,7 @@ import {
   CONTROLLER_DRAINING,
   CONTROLLER_STANDBY,
   handoverRole,
+  isOverlap,
   setHandoverRole,
   setOverlap,
   markExclusive,
@@ -71,6 +72,7 @@ import { loadModelPolicy } from './lib/protocol/model-policy.mjs'
 import { loadGeminiModelPolicy } from './lib/protocol/gemini-model-policy.mjs'
 import { gatewayModelCatalog } from './lib/protocol/models.mjs'
 import { codexUnifiedForUsageProbe } from './lib/protocol/codex-usage.mjs'
+import { getCodexVmLastUsed } from './lib/protocol/handle-codex.mjs'
 import {
   createCredentialRefreshMonitor,
   normalizeCredentialRefreshConfig,
@@ -89,9 +91,16 @@ import {
   isCragZombieGuardTarget,
   normalizeCragZombieGuardConfig,
 } from './lib/vm/crag-zombie-guard.mjs'
+import { createDeadSlotReaper, normalizeDeadSlotReapConfig } from './lib/vm/dead-slot-reaper.mjs'
 import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
-import { recycleStaleCodexKernels } from './lib/transport/codex-kernel-supervisor.mjs'
-import { slotExec } from './lib/vm/slot-runtime.mjs'
+import {
+  getCodexKernelMode,
+  reconcileSharedCodexAccounts,
+  recycleStaleCodexKernels,
+  stopAllCodexKernels,
+  stopSharedCodexKernel,
+} from './lib/transport/codex-kernel-supervisor.mjs'
+import { slotExec, stopSlot } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
 import { releaseKernelInstallSafetyHold, resumePendingKernelInstalls } from './lib/vm/kernel-install.mjs'
 import { createUsageProbeMonitor, normalizeUsageProbeConfig } from './lib/oauth/usage-probe-monitor.mjs'
@@ -114,6 +123,8 @@ import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
 import { resolveSelfLoopbackBaseUrl, runVmTestChat } from './lib/admin/vm-test-chat.mjs'
 import { VmTestScheduleRunner } from './lib/admin/vm-test-schedule.mjs'
 import { TestReports } from './lib/fork/test-reports/store.mjs'
+import { evaluateTestAdmission } from './lib/fork/test-reports/admission-gate.mjs'
+import { StaggerTestScheduler } from './lib/fork/test-reports/stagger-scheduler.mjs'
 import {
   preheatNextWindowEnd,
   preheatRenewEpisodeKey,
@@ -147,6 +158,7 @@ import { bootApiKernel, apiKernelPaths, apiKernelSnapshot } from './lib/transpor
 import { bootProtoFront } from './lib/transport/proto-front-client.mjs'
 import { PanelUserStore } from './lib/admin/panel-users.mjs'
 import { RequestLogStore } from './lib/admin/request-log.mjs'
+import { EvidenceStore, isAccountEndReason } from './lib/admin/evidence-store.mjs'
 import {
   bindVmProxy,
   listVms,
@@ -156,7 +168,9 @@ import {
   migrateHistoricalVmRecords,
   reconcileProxyScheduleHold,
   isCodexVm,
+  setVmRegistryTrackers,
   syncCodexQuotaSchedule,
+  waitForSlotDrain,
 } from './lib/vm/vm-registry.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { createCragRuntimeInventory } from './lib/vm/crag-runtime-inventory.mjs'
@@ -223,6 +237,7 @@ import {
   markVmRefreshError,
   refreshErrorCodeOf,
   mirrorWorkerCredentialsToVm,
+  setOauthDeadSlotReapConfigGetter,
   setOauthLifecycleTracker,
   stripWorkerCredentialEmail,
 } from './lib/oauth/oauth-credentials.mjs'
@@ -567,8 +582,11 @@ const lifecycleTracker = createCredentialLifecycleTracker({
   pgPool: getPgPool(),
   slotRegistry,
 })
+const getDeadSlotReapConfig = () => routingConfig?.dead_slot_reap
 setOauthLifecycleTracker(lifecycleTracker)
-setCodexSlotTrackers({ slotRegistry, lifecycleTracker })
+setOauthDeadSlotReapConfigGetter(getDeadSlotReapConfig)
+setCodexSlotTrackers({ slotRegistry, lifecycleTracker, getDeadSlotReapConfig })
+setVmRegistryTrackers({ lifecycleTracker, getDeadSlotReapConfig })
 try {
   await lifecycleTracker.hydrateAsync()
   const initialVms = listVms(cfg.paths.project)
@@ -605,6 +623,7 @@ let credentialRefreshMonitor = null
 let kernelWatchdog = null
 let cliNodeGuard = null
 let cragZombieGuard = null
+let deadSlotReaper = null
 let usageProbeMonitor = null
 let geminiUsageProbeMonitor = null
 let warmupMonitor = null
@@ -616,6 +635,7 @@ let routingConfig = {}
 let stickyRouter
 let accountQuota
 let requestLog
+let evidenceStore = null
 let proxyPool
 let runtimeRepo
 let attemptsRepo
@@ -682,6 +702,14 @@ const routingRt = createRoutingRuntime({
   get cragZombieGuard() {
     return cragZombieGuard
   },
+  get deadSlotReaper() {
+    return deadSlotReaper
+  },
+  getDeadSlotReaper: () => deadSlotReaper,
+  get lifecycleTracker() {
+    return lifecycleTracker
+  },
+  getLifecycleTracker: () => lifecycleTracker,
 
   get notifyMonitor() {
     return notifyMonitor
@@ -739,6 +767,7 @@ routingConfig.health_probe = normalizeHealthProbeConfig(routingConfig.health_pro
 routingConfig.usage_probe = normalizeUsageProbeConfig(routingConfig.usage_probe)
 routingConfig.warmup = normalizeWarmupConfig(routingConfig.warmup)
 routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig(routingConfig.crag_zombie_guard)
+routingConfig.dead_slot_reap = normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)
 routingConfig.notify = normalizeNotifyConfig(routingConfig.notify)
 routingConfig.tiers = normalizeTiers(routingConfig.tiers, routingConfig.quota, routingConfig.concurrency)
 syncTierDefaultsIntoRouting()
@@ -827,6 +856,20 @@ requestLog = new RequestLogStore({
 })
 requestLog.setLifecycleTracker?.(lifecycleTracker)
 requestLog.setSlotRegistry?.(slotRegistry)
+evidenceStore = new EvidenceStore({ dataDir: cfg.paths.data, db: getDb(), config: routingConfig?.evidence || {} })
+requestLog.setEvidenceStore(evidenceStore)
+if (evidenceStore.captureEnabled()) evidenceStore.start()
+// A revoked / disabled credential pins the slot's recent evidence so the
+// requests before the account event survive ordinary log retention.
+lifecycleTracker.setEndedListener?.(({ slotId, status, reason }) => {
+  if (status !== 'revoked' && !isAccountEndReason(reason)) return
+  evidenceStore
+    .pinForAccountEvent({
+      vmId: String(slotId || '').replace(/^gemini:/, ''),
+      reason: `credential_ended:${reason || status}`,
+    })
+    .catch(() => {})
+})
 if (routingConfig?.logging) {
   requestLog.setConfig({
     // Env wins at boot so e2e / ops can force off|debug. Panel PUT still hot-updates.
@@ -925,6 +968,8 @@ function usageProbeActive(vm, account) {
   // passed — too late for a slot that exhausts mid-window and keeps 400-ing
   // on a stale snapshot until an external probe intervenes.
   if (isCodexVm(vm)) {
+    const lastUsed = getCodexVmLastUsed(vm?.id)
+    if (lastUsed && Date.now() - lastUsed < USAGE_ACTIVE_WINDOW_MS) return true
     return Boolean(schedulerRuntime?.hasLiveStickyForNode?.(formatNodeKey('codex_vm', vm?.id)))
   }
   const id = account?.account_id || vm?.claude?.account_uuid || vm?.account_uuid || vm?.id
@@ -936,20 +981,33 @@ function usageProbeActive(vm, account) {
 function attachSlotRuntime(vm) {
   const acc = accountForUsageProbe(vm)
   const keys = [acc?.account_id, vm?.claude?.account_uuid, vm?.account_uuid, vm?.id].filter(Boolean)
+  let runtimeFields = null
   for (const key of keys) {
     try {
       const rt = accountQuota.runtimeRepo?.get?.(key)
       if (rt) {
-        return {
-          ...vm,
-          _account: acc || null,
+        runtimeFields = {
           cooldown_until: rt.cooldown_until || 0,
           cooldown_reason: rt.cooldown_reason || null,
         }
+        break
       }
     } catch {}
   }
-  return acc ? { ...vm, _account: acc } : vm
+  let liveCooldownUntil = 0
+  try {
+    const nodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', vm?.id)
+    const live = schedulerRuntime?.liveNodeState?.(nodeKey)
+    if (live?.in_cooldown && live.cooldown_until_ms > Date.now()) {
+      liveCooldownUntil = live.cooldown_until_ms
+    }
+  } catch {}
+  return {
+    ...vm,
+    ...(acc ? { _account: acc } : {}),
+    ...(runtimeFields || {}),
+    ...(liveCooldownUntil > 0 ? { _live_cooldown_until: liveCooldownUntil } : {}),
+  }
 }
 
 healthMonitor = createHealthProbeMonitor({
@@ -982,25 +1040,72 @@ healthMonitor = createHealthProbeMonitor({
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
     }),
 })
-const testReports = new TestReports({
+const runScheduledTestChat = (vmId, params) =>
+  runVmTestChat({
+    projectRoot: cfg.paths.project,
+    vmId,
+    ...params,
+    baseUrl: resolveSelfLoopbackBaseUrl(cfg),
+    apiKey: cfg.api_key,
+    accountQuota,
+  })
+
+const checkTestAdmission = (vm, model = null, now = Date.now(), opts = {}) => {
+  const rawFull = getVm(cfg.paths.project, vm?.id)
+  const fullVm = rawFull
+    ? {
+        ...rawFull,
+        ...(vm?.has_token !== undefined ? { has_token: vm.has_token } : {}),
+        ...(vm?.has_refresh !== undefined ? { has_refresh: vm.has_refresh } : {}),
+      }
+    : vm
+  const nodeKey = formatNodeKey(isCodexVm(fullVm) ? 'codex_vm' : 'claude_vm', fullVm?.id)
+  const liveNode = schedulerRuntime?.liveNodeState?.(nodeKey, now) || null
+  return evaluateTestAdmission({
+    vm: fullVm,
+    model,
+    now,
+    liveNode,
+    accountQuota,
+    routingConfig,
+    projectRoot: cfg.paths.project,
+    skipCooldown: opts?.skipCooldown !== false,
+  })
+}
+
+let testReports = null
+const staggerScheduler = new StaggerTestScheduler({
+  settings: () => new SettingsRepo(),
+  listVms: () => listVms(cfg.paths.project),
+  getVm: (id) => getVm(cfg.paths.project, id),
+  admissionGate: (vm, model, now, opts) => checkTestAdmission(vm, model, now, opts),
+  runTest: (vmId, params) => runScheduledTestChat(vmId, params),
+  probeCodexQuota: (vmId) =>
+    panel.buildProbeOne({
+      cfg,
+      accountQuota,
+      id: vmId,
+      routingConfig,
+      includeResetCreditDetails: false,
+    }),
+})
+testReports = new TestReports({
   db: getDb(),
   projectRoot: cfg.paths.project,
   schedule: (id) => vmTestSchedule.get(id),
+  stagger: staggerScheduler,
 })
+staggerScheduler.testReports = testReports
+
 const vmTestSchedule = new VmTestScheduleRunner({
   testReports,
   projectRoot: cfg.paths.project,
   settings: () => new SettingsRepo(),
   list: () => listVms(cfg.paths.project),
-  runTest: (vmId, params) =>
-    runVmTestChat({
-      projectRoot: cfg.paths.project,
-      vmId,
-      ...params,
-      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
-      apiKey: cfg.api_key,
-      accountQuota,
-    }),
+  runTest: (vmId, params) => runScheduledTestChat(vmId, params),
+  isStaggerManaged: (vmId, vm) => staggerScheduler.isManaged(vmId, vm),
+  testAdmissionGate: (vm, model, now, opts) => checkTestAdmission(vm, model, now, opts),
+  onTestDeferred: (vmId, gate, schedule, now) => staggerScheduler.scheduleStandaloneDeferred(vmId, gate, schedule, now),
   // #979 preheat gates: read the same Extra/official windows the scheduler
   // gates on, so a preheat never fires into a live window and never retries
   // a slot the pool already parked.
@@ -1114,6 +1219,10 @@ usageProbeMonitor = createUsageProbeMonitor({
       ? { vm_id: vm.id, unified: codexUnifiedForUsageProbe(vm?.codex_usage || {}) }
       : accountForUsageProbe(vm),
   isActive: usageProbeActive,
+  isInCooldown: (vm, _account, now) => {
+    const nodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', vm?.id)
+    return Boolean(schedulerRuntime?.liveNodeState?.(nodeKey, now)?.in_cooldown)
+  },
   reconcile: (vm, account) => {
     const id = account?.account_id || vm?.claude?.account_uuid || vm?.account_uuid || vm?.id
     if (isCodexVm(vm)) {
@@ -1131,7 +1240,14 @@ usageProbeMonitor = createUsageProbeMonitor({
       poolScheduler.syncQuotaSchedule(vm, account)
     } catch {}
   },
-  probeOne: (vm) => panel.buildProbeOne({ cfg, accountQuota, id: vm.id, routingConfig }),
+  probeOne: (vm) =>
+    panel.buildProbeOne({
+      cfg,
+      accountQuota,
+      id: vm.id,
+      routingConfig,
+      includeResetCreditDetails: false,
+    }),
 })
 catalogMonitor = createCatalogMonitor({
   projectRoot: cfg.paths.project,
@@ -1207,6 +1323,7 @@ backupService.onRestored(async (db) => {
   routingConfig.usage_probe = normalizeUsageProbeConfig(routingConfig.usage_probe)
   routingConfig.warmup = normalizeWarmupConfig(routingConfig.warmup)
   routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig(routingConfig.crag_zombie_guard)
+  routingConfig.dead_slot_reap = normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)
   routingConfig.notify = normalizeNotifyConfig(routingConfig.notify)
   routingConfig.tiers = normalizeTiers(routingConfig.tiers, routingConfig.quota, routingConfig.concurrency)
   syncTierDefaultsIntoRouting()
@@ -1235,6 +1352,7 @@ backupService.onRestored(async (db) => {
   credentialRefreshMonitor?.setConfig(normalizeCredentialRefreshConfig(routingConfig.credential_refresh))
   kernelWatchdog?.setConfig(normalizeKernelWatchdogConfig(routingConfig.kernel_watchdog))
   cragZombieGuard?.setConfig(routingConfig.crag_zombie_guard)
+  deadSlotReaper?.setConfig?.(routingConfig.dead_slot_reap)
   configureSlotCapacity(routingConfig.slot_capacity)
   usageProbeMonitor?.setConfig(routingConfig.usage_probe)
   warmupMonitor?.setConfig(routingConfig.warmup)
@@ -1351,7 +1469,10 @@ async function refreshWorkerCredentialForVm({ vmId, vmPath, homeDir, vm, force =
     } catch {}
   } else if (published.refresh_class !== 'retryable') {
     try {
-      markVmRefreshError(vmPath, result, { lifecycleTracker })
+      markVmRefreshError(vmPath, result, {
+        lifecycleTracker,
+        deadSlotReapConfig: routingConfig?.dead_slot_reap,
+      })
     } catch {}
     try {
       invalidateLiveCredentialCache()
@@ -2061,6 +2182,12 @@ geminiUsageProbeMonitor = createGeminiPanelUsageProbeMonitor({
   slotPrefs: geminiSlotPrefs,
   geminiScheduler,
   geminiOwnersRepo: geminiOwnersProxy,
+  slotRegistry,
+  lifecycleTracker,
+  deadSlotReaper: {
+    scheduleGeminiAutoStop: (...args) => deadSlotReaper?.scheduleGeminiAutoStop?.(...args),
+    cancelGeminiAutoStop: (...args) => deadSlotReaper?.cancelGeminiAutoStop?.(...args),
+  },
   getRoutingConfig: () => routingConfig,
 })
 geminiScheduler.usageProbeMonitor = geminiUsageProbeMonitor
@@ -2160,6 +2287,25 @@ poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setLifecycleTracker?.(lifecycleTracker)
 apiScheduler?.setSchedulerRuntime?.(schedulerRuntime)
+deadSlotReaper = createDeadSlotReaper({
+  projectRoot: cfg.paths.project,
+  getConfig: () => routingConfig?.dead_slot_reap,
+  withVmLock,
+  stopSlot,
+  kernelWatchdog,
+  poolScheduler,
+  waitForSlotDrain: (ps, ids, opts) => waitForSlotDrain(poolScheduler || ps, ids, opts),
+  pushSchedulerTelemetry: (nodes) => schedulerRuntime?.enqueueTelemetry?.(nodes),
+  slotPrefs: geminiSlotPrefs,
+  callGeminiHost,
+  geminiInflightOf: (envId) => geminiScheduler?.inflightOf?.(envId) || 0,
+  releaseGeminiSeat: (envId) => geminiCragSubscription?.releaseEnvironment?.(envId, { ignoreMissing: true }),
+  getGeminiOwner: (envId) => geminiOwnersProxy?.getOwner?.(envId) ?? null,
+  syncSchedulerConfig: (reason = 'dead_slot_reap_gemini') =>
+    geminiScheduler?.syncConfigNow?.(reason) ?? schedulerRuntime?.syncConfigNow?.(reason),
+  onLifecycleEvent: (ev) => lifecycleTracker?.recordEvent?.(ev),
+})
+geminiScheduler.setDeadSlotReaper?.(deadSlotReaper)
 const integrationTokenStore = new IntegrationTokenStore()
 const afoBackendModeStore = new AfoBackendModeStore()
 const supplierTagStore = new SupplierTagStore()
@@ -2215,6 +2361,9 @@ const handlePanel = createPanelHandler({
   },
   get cragZombieGuard() {
     return cragZombieGuard
+  },
+  get deadSlotReaper() {
+    return deadSlotReaper
   },
   get notifyMonitor() {
     return notifyMonitor
@@ -2292,6 +2441,9 @@ function stopLeaderJobs() {
     vmTestSchedule.stop()
   } catch {}
   try {
+    staggerScheduler.stop()
+  } catch {}
+  try {
     backupService.stopScheduler()
     void backupService.abortRunning()
   } catch {}
@@ -2316,6 +2468,9 @@ function stopLeaderJobs() {
   } catch {}
   try {
     cragZombieGuard?.stop?.()
+  } catch {}
+  try {
+    deadSlotReaper?.stop?.()
   } catch {}
   try {
     usageProbeMonitor?.stop?.()
@@ -2344,7 +2499,12 @@ async function handoverLeadership() {
   }
   if (handoverRole() !== 'leader' || !standbyActive) return false
   stopLeaderJobs()
-  // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock.
+  // Logged before anything that can wait: from here on this controller runs no leader jobs, so if the
+  // release below comes late, bg-deploy.sh must restart it as leader, not just remove the standby.
+  console.log(JSON.stringify({ event: 'handover-jobs-stopped' }))
+  // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock. Not bounded:
+  // demoting with a drain still running would drop the rest of its batches. A flush slower than the
+  // script's wait costs a restart of this controller instead.
   await accountQuota?.flushQuota?.().catch(() => {})
   await schedulerRuntime?.drainPersistenceNow?.().catch(() => {})
   schedulerRuntime?.demoteToStandby?.()
@@ -2419,6 +2579,17 @@ const gracefulShutdown = createGracefulShutdown({
     try {
       stopAllRustKernels()
     } catch {}
+    // Blue/green overlap protection: keep the shared Codex daemon running while handing over to the peer controller.
+    if (handoverRole() !== 'draining' && !isOverlap()) {
+      try {
+        await stopSharedCodexKernel({ projectRoot: cfg.paths.project })
+      } catch (e) {
+        console.warn('[shutdown] shared codex kernel stop failed', e?.message || e)
+      }
+      try {
+        stopAllCodexKernels()
+      } catch {}
+    }
     try {
       // After a handover the relay socket paths belong to the new leader: close ours, leave the files.
       await clusterManager.stop({ unlink: handoverRole() !== 'draining' })
@@ -2466,6 +2637,7 @@ const gracefulShutdown = createGracefulShutdown({
       console.warn('[shutdown] write-behind flush failed', e?.message || e)
     }
     try {
+      await evidenceStore?.close?.().catch(() => {})
       await requestLog?.close?.()
     } catch (e) {
       console.warn('[shutdown] request-log close failed', e?.message || e)
@@ -2732,7 +2904,9 @@ const server = http.createServer(async (req, res) => {
           let gemModels = []
           let gemAccounts = null
           try {
-            const gemCat = await geminiScheduler.catalog(modelGeminiScope)
+            // Static model listing & pool-membership inventory must not disappear when accounts
+            // are temporarily paused or unschedulable.
+            const gemCat = await geminiScheduler.catalog({ ...modelGeminiScope, includeUnschedulable: true })
             gemModels = Array.isArray(gemCat?.models) ? gemCat.models : []
             gemAccounts = Array.isArray(gemCat?.accounts) ? gemCat.accounts : null
           } catch {}
@@ -2784,7 +2958,7 @@ const server = http.createServer(async (req, res) => {
       let gemAccountsForAll = null
       if (groupType === 'all') {
         try {
-          const gemCatalog = await geminiScheduler.catalog(modelGeminiScope)
+          const gemCatalog = await geminiScheduler.catalog({ ...modelGeminiScope, includeUnschedulable: true })
           gemAccountsForAll = Array.isArray(gemCatalog?.accounts) ? gemCatalog.accounts : null
           if (Array.isArray(gemCatalog?.models) && gemCatalog.models.length) {
             const existing = Array.isArray(result?.data) ? result.data : []
@@ -2893,9 +3067,13 @@ const server = http.createServer(async (req, res) => {
         }
         let hasOwnedGemEnv = false
         try {
-          const cat = await geminiScheduler.catalog(gemScope)
-          preloadedGemCat = cat
-          hasOwnedGemEnv = Array.isArray(cat?.accounts) && cat.accounts.length > 0
+          // Separate static inventory ownership check from runnable dispatch catalog so
+          // temporarily paused Gemini accounts never silently reroute to apiScheduler.
+          const staticCat = await geminiScheduler.catalog({ ...gemScope, includeUnschedulable: true })
+          hasOwnedGemEnv = Array.isArray(staticCat?.accounts) && staticCat.accounts.length > 0
+          if (hasOwnedGemEnv) {
+            preloadedGemCat = await geminiScheduler.catalog(gemScope).catch(() => null)
+          }
         } catch {
           hasOwnedGemEnv = false
         }
@@ -3218,7 +3396,7 @@ server.listen(cfg.port, cfg.host, () => {
         if (maintainingGeminiSub) return
         maintainingGeminiSub = true
         void (async () => {
-          if (geminiCragSubscription.hasSyncPending?.()) {
+          if (geminiCragSubscription.hasSyncPending?.() || geminiCragSubscription.hasDeferredReleases?.()) {
             await geminiCragSubscription.recover().catch(() => {
               console.warn('[crag-gemini-subscription] background sync-pending recovery deferred')
             })
@@ -3326,13 +3504,20 @@ server.listen(cfg.port, cfg.host, () => {
         }
       }
       void warmGemini()
-      void callGeminiHost('list', {})
-        .then((view) => {
+      void (
+        typeof geminiScheduler?.warmEnvironments === 'function'
+          ? geminiScheduler.warmEnvironments()
+          : callGeminiHost('list', {})
+      )
+        .then(async (view) => {
           if (!Array.isArray(view?.environments)) return
           const enriched = mergeGeminiSlotPrefsIntoEnvs(view.environments, geminiSlotPrefs)
           slotRegistry.backfillSlots({ geminiEnvs: enriched })
           syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, geminiSlotPrefs)
           lifecycleTracker.backfillExistingSlots({ geminiEnvs: enriched })
+          schedulerRuntime?.invalidateGeminiEnvsCache?.()
+          await schedulerRuntime?.syncConfigNow?.('gemini_startup_warm').catch(() => {})
+          await schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
         })
         .catch(() => {})
       const timer = setInterval(warmGemini, 30_000)
@@ -3353,6 +3538,7 @@ server.listen(cfg.port, cfg.host, () => {
             geminiOwnersRepo: geminiOwnersProxy,
             slotRegistry,
             lifecycleTracker,
+            deadSlotReaper,
             getRoutingConfig: () => routingConfig,
           })
         } catch {
@@ -3383,6 +3569,11 @@ server.listen(cfg.port, cfg.host, () => {
       console.warn('[vm-test-schedule] start failed', e?.message || e)
     }
     try {
+      staggerScheduler.start()
+    } catch (e) {
+      console.warn('[stagger-scheduler] start failed', e?.message || e)
+    }
+    try {
       healthMonitor?.start?.({ immediate: true })
     } catch (e) {
       console.warn('[health-probe] start failed', e?.message || e)
@@ -3411,6 +3602,29 @@ server.listen(cfg.port, cfg.host, () => {
         console.warn('[slot-revive] boot pass failed', e?.message || e),
       )
     }
+    // Non-blocking startup reconcile for ABI 2 shared host Codex daemon when Codex slots exist.
+    if (process.env.KIN_CRS_MOCK !== '1' && getCodexKernelMode() === 'shared') {
+      const HARD_DOWN_CODEX = new Set(['stopped', 'dead', 'error', 'disabled'])
+      const codexVms = listVms(cfg.paths.project).filter(
+        (v) => isCodexVm(v) && !HARD_DOWN_CODEX.has(String(v.status || '').toLowerCase()),
+      )
+      if (codexVms.length > 0) {
+        reconcileSharedCodexAccounts(codexVms, {
+          projectRoot: cfg.paths.project,
+          routing: routingConfig,
+        })
+          .then((res) => {
+            if (res?.ok) {
+              console.log(
+                `[codex-shared] startup reconcile ok: accounts=${res.accounts ?? codexVms.length} state=${res.registryState || 'ready'}`,
+              )
+            } else if (res && res.reason !== 'binary_missing' && res.reason !== 'abi2_unsupported') {
+              console.warn('[codex-shared] startup reconcile skipped:', res.reason || res.code || 'unknown')
+            }
+          })
+          .catch((e) => console.warn('[codex-shared] startup reconcile failed:', e?.message || e))
+      }
+    }
     try {
       cliNodeGuard?.start?.({ immediate: true })
     } catch (e) {
@@ -3420,6 +3634,11 @@ server.listen(cfg.port, cfg.host, () => {
       cragZombieGuard?.start?.()
     } catch (e) {
       console.warn('[crag-zombie-guard] start failed', e?.message || e)
+    }
+    try {
+      deadSlotReaper?.start?.({ immediate: false })
+    } catch (e) {
+      console.warn('[dead-slot-reaper] start failed', e?.message || e)
     }
     try {
       usageProbeMonitor?.start?.({ immediate: true })

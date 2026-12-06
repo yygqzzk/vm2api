@@ -1059,7 +1059,7 @@ test('#A07: two admissions racing through kernel init never exceed a cap of 1', 
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('#A04: the fifth GPT slot is reached after four slots fail over', async () => {
+test('#A04: Codex failover stops at the Web SSOT max_accounts_per_request ceiling (3 total, not 1+3 or 5)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-fifth-'))
   const ids = ['vm-gpt-a', 'vm-gpt-b', 'vm-gpt-c', 'vm-gpt-d', 'vm-gpt-e']
   for (const id of ids) writeGptVm(root, id)
@@ -1079,14 +1079,14 @@ test('#A04: the fifth GPT slot is reached after four slots fail over', async () 
           return { ok: true, status: 200, terminalState: 'verified' }
         },
       },
-      { logBag, routing: { failover: { max_account_switches: 10 } } },
+      { logBag, routing: { failover: { max_account_switches: 10, max_accounts_per_request: 3 } } },
     ),
   )
-  assert.equal(out.status, 200)
-  assert.equal(seen.length, 5)
-  assert.equal(new Set(seen).size, 5)
-  assert.equal(logBag.attempt_count, 5)
-  assert.equal(logBag.vm_id, seen[4])
+  assert.equal(out.status, 429)
+  assert.equal(seen.length, 3)
+  assert.equal(new Set(seen).size, 3)
+  assert.equal(logBag.attempt_count, 3)
+  assert.equal(logBag.vm_id, seen[2])
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -1264,10 +1264,23 @@ test('buffered Responses JSON returns the hop error without replaying after the 
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('Codex failover stops at the configured attempt budget', async () => {
+test('Codex failover stops at the configured attempt budget and clamps switches to max_accounts_per_request - 1', async () => {
   assert.deepEqual(codexFailoverBudget({ failover: { max_total_attempts: 3, max_account_switches: 2 } }), {
+    maxAccounts: 3,
     maxAttempts: 3,
     maxSwitches: 2,
+    maxSameAccountRetries: 3,
+  })
+  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 3 } }), {
+    maxAccounts: 3,
+    maxAttempts: 12,
+    maxSwitches: 2,
+    maxSameAccountRetries: 3,
+  })
+  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 2 } }), {
+    maxAccounts: 2,
+    maxAttempts: 12,
+    maxSwitches: 1,
     maxSameAccountRetries: 3,
   })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-budget-'))
@@ -2561,6 +2574,127 @@ test('handleCodexProtocol keeps FIFO session gating and _responsesWsChainSession
     assert.equal(acquireCalls[0].sessionIdSource, 'explicit')
     assert.equal(acquireCalls[0].isEphemeralProbe, false)
     assert.equal(acquireCalls[0].skipSessionGate, undefined)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('codex SSE rate_limits persistence, bare 429 skips 60s disk park, body reset_at forwards to Rust, and first bare 403 gets 30s retry_after_sec', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-opt-b3-'))
+  try {
+    writeGptVm(root, 'vm-gpt-1')
+    writeGptVm(root, 'vm-gpt-2')
+    writeGptVm(root, 'vm-gpt-3')
+
+    const failuresReported = []
+    let idx = 0
+    const order = ['vm-gpt-1', 'vm-gpt-2', 'vm-gpt-3']
+    const runtime = {
+      acquireNode: async () => ({
+        lease_id: 'l-1',
+        selected_node: { node_id: order[0], node_key: `codex_vm:${order[0]}` },
+      }),
+      switchNode: async (payload) => {
+        failuresReported.push(payload.failure)
+        idx += 1
+        const nextId = order[idx]
+        if (!nextId) return { ok: false, no_candidate: true }
+        return { lease_id: `l-${idx + 1}`, selected_node: { node_id: nextId, node_key: `codex_vm:${nextId}` } }
+      },
+      commitLease: async () => ({ ok: true }),
+      releaseLease: async () => ({ ok: true }),
+    }
+    const res = {
+      _kinRequestId: 'req-b3',
+      headersSent: false,
+      setHeader() {},
+      write() {},
+      end() {},
+    }
+    let hop = 0
+    await rawHandleCodexProtocol({
+      req: { headers: {}, apiKeyKind: 'user' },
+      res,
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: 'hello', stream: true } },
+      inbound: { stream: true },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_r, s, b) => ({ status: s, body: b }),
+      writeSSEHeaders() {
+        res.headersSent = true
+      },
+      routing: { failover: { max_accounts_per_request: 3, max_account_switches: 3 } },
+      projectRoot: root,
+      schedulerRuntime: runtime,
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ onEvent }) => {
+          hop += 1
+          if (hop === 1) {
+            return { ok: false, status: 429, body: { error: { code: 'rate_limit_exceeded', message: 'busy' } } }
+          }
+          if (hop === 2) {
+            return {
+              ok: false,
+              status: 429,
+              body: { error: { code: 'usage_limit_reached', resets_in_seconds: 120, message: 'cap reached' } },
+            }
+          }
+          await onEvent(
+            `data: ${JSON.stringify({
+              type: 'codex.rate_limits',
+              rate_limits: { limit_id: 'codex', primary: { used_percent: 33, window_minutes: 300, resets_in_seconds: 900 } },
+            })}\n\n`,
+          )
+          await onEvent('data: {"type":"response.completed"}\n\n')
+          return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_b3' } }
+        },
+      },
+    })
+    assert.equal(getVm(root, 'vm-gpt-1').codex?.extra?.codex_limited_until ?? null, null)
+    assert.equal(failuresReported[0].error_class, 'rate_limit429')
+    assert.equal(failuresReported[1].error_class, 'quota_exhausted')
+    assert.ok(failuresReported[1].quota_headers?.resets_at_ms > Date.now())
+    assert.equal(getVm(root, 'vm-gpt-3').codex?.extra?.codex_primary_used_percent, 33)
+
+    // Bare 403 first hit gets retry_after_sec: 30
+    const b403Failures = []
+    let h403 = 0
+    await rawHandleCodexProtocol({
+      req: { headers: {}, apiKeyKind: 'user' },
+      res: { _kinRequestId: 'req-403', headersSent: false, setHeader() {}, write() {}, end() {} },
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: 'hello', stream: true } },
+      inbound: { stream: true },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_r, s, b) => ({ status: s, body: b }),
+      writeSSEHeaders() {},
+      routing: { failover: { max_accounts_per_request: 2, max_account_switches: 2 } },
+      projectRoot: root,
+      schedulerRuntime: {
+        acquireNode: async () => ({ lease_id: 'l-a', selected_node: { node_id: 'vm-gpt-1', node_key: 'codex_vm:vm-gpt-1' } }),
+        switchNode: async (p) => {
+          b403Failures.push(p.failure)
+          return { lease_id: 'l-b', selected_node: { node_id: 'vm-gpt-2', node_key: 'codex_vm:vm-gpt-2' } }
+        },
+        commitLease: async () => ({ ok: true }),
+        releaseLease: async () => ({ ok: true }),
+      },
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ onEvent }) => {
+          h403 += 1
+          if (h403 === 1) return { ok: false, status: 403, body: { error: { code: 'forbidden', message: 'wait' } } }
+          await onEvent('data: {"type":"response.completed"}\n\n')
+          return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_ok_403' } }
+        },
+      },
+    })
+    assert.equal(b403Failures[0].retry_after_sec, 30)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

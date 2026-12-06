@@ -1,3 +1,4 @@
+import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { StatusTone } from '@/types/status'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 
@@ -140,6 +141,10 @@ type Account = Authorization &
     circuit?: AccountCircuit | null
     crag_license?: CragLicense | null
     account?: AccountCheckMeta | null
+    availability_state?: PoolAvailabilityState
+    restricted?: boolean
+    restrict_reasons?: string[]
+    unavailable_reasons?: string[]
   }
 
 type InventoryPrerequisites = {
@@ -645,11 +650,17 @@ function isQuotaFraction(value: unknown): value is number {
   )
 }
 
+function parseValidResetMs(resetAt: string | null | undefined): number {
+  if (!resetAt) return NaN
+  const ms = Date.parse(resetAt)
+  return Number.isFinite(ms) && ms > 0 ? ms : NaN
+}
+
 function isFutureOrOpenReset(
   resetAt: string | null | undefined,
   now: number
 ): boolean {
-  const ms = Date.parse(resetAt ?? '')
+  const ms = parseValidResetMs(resetAt)
   return !Number.isFinite(ms) || ms > now
 }
 
@@ -729,19 +740,24 @@ export function geminiModelAvailability(
       let resetAt: string | null = null
       for (const c of candidates) {
         if (!isQuotaFraction(c.remaining_fraction)) continue
+        const cReset = Number.isFinite(parseValidResetMs(c.reset_at))
+          ? (c.reset_at ?? null)
+          : null
         if (minRemaining == null || c.remaining_fraction < minRemaining) {
           minRemaining = c.remaining_fraction
-          resetAt = c.reset_at ?? null
+          resetAt = cReset
         } else if (
           c.remaining_fraction === minRemaining &&
           !resetAt &&
-          c.reset_at
+          cReset
         ) {
-          resetAt = c.reset_at
+          resetAt = cReset
         }
       }
       if (minRemaining == null) {
-        resetAt = candidates.find((c) => c.reset_at)?.reset_at ?? null
+        resetAt =
+          candidates.find((c) => Number.isFinite(parseValidResetMs(c.reset_at)))
+            ?.reset_at ?? null
       }
 
       const exhausted =
@@ -1097,6 +1113,10 @@ const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   verification_required: '需完成 Google 身份验证',
   location_unsupported: '账号/代理地区不支持',
   ineligible: '账号资格受限',
+  account_suspended: '账号已封禁 · 需申诉或换号',
+  account_tos_disabled: '违反服务条款 · 已封禁',
+  permanent_ban: '账号已永久封禁',
+  quota_exhausted_paused: '配额耗尽 · 已暂停调度',
   tos_violation: '违反服务条款 · 已停用',
   suspended: '账号已停用 · 需申诉或换号',
   env_not_ready: '宿主环境未就绪 · 已暂停调度',
@@ -1143,6 +1163,19 @@ export function geminiAccountErrorText(
   return null
 }
 
+const RETRYABLE_INFRA_INFERENCE_ERRORS = new Set([
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
+  'gemini_upstream_unavailable',
+  'gemini_inference_timeout',
+  'gemini_operation_busy',
+  'gemini_host_unavailable',
+  'gemini_host_timeout',
+  'gemini_native_worker_unavailable',
+  'gemini_native_bridge_timeout',
+  'gemini_inference_start_failed',
+])
+
 function candidateBlocker(
   environment: Account,
   hostBlocker?: string | null
@@ -1175,19 +1208,13 @@ function candidateBlocker(
   return null
 }
 
-type GeminiGroup =
-  | 'pool'
-  | 'off'
-  | 'none'
-  | 'bad'
-  | 'restricted'
-  | 'quota_exhausted'
-  | 'unschedulable'
-  | 'pending'
-  | 'host_failed'
-  | 'host_verified'
+type GeminiGroup = PoolAvailabilityState
 
-/** Display only: host inference evidence is not a public scheduling gate. */
+/**
+ * Gemini 账号二态归类（可用 / 不可用）：
+ * 额度耗尽、熔断、冷却均归属「可用」并标注 `restricted: true` 自动沉底；
+ * 仅停用、手动关闭、需重新授权、阻断器、未配置归「不可用」。
+ */
 export function geminiAccountStatus(
   environment: Account,
   hostBlocker?: string | null
@@ -1209,73 +1236,134 @@ export function geminiAccountStatus(
   const inference = geminiBusinessEvidenceValid(environment)
     ? ({ key: 'completed', cls: 'ok', text: '最近业务推理完成' } as StatusTone)
     : inferenceTone(environment)
-  let group: GeminiGroup
+  let availability: PoolAvailabilityState
+  let restricted = false
+  let restrictReason: string | null = null
   let tone = authorization
-  if (environment.schedulable === false) {
-    group = 'off'
+  const activeRestriction =
+    environment.restriction &&
+    (!environment.restriction.until ||
+      environment.restriction.until > Date.now())
+      ? environment.restriction
+      : null
+  const activeCircuit =
+    environment.circuit && environment.circuit.state !== 'closed'
+      ? environment.circuit
+      : null
+  const quotaExhausted = environment.quota_status?.state === 'exhausted'
+
+  // A persisted ban (unschedulable) wins over 调度关: see geminiSlot.
+  if (
+    environment.schedulable === false &&
+    !(auth === 'authorized' && environment.unschedulable?.reason)
+  ) {
+    availability = 'unavailable'
     tone = { key: 'off', cls: 'off', text: '调度关' }
-  } else
+  } else {
     switch (auth) {
       case 'disabled':
-        group = 'off'
+        availability = 'unavailable'
         break
       case 'reauth_required':
-        group = 'bad'
+        availability = 'unavailable'
         break
       case 'authorizing':
-        group = 'pending'
+        availability = 'unavailable'
+        tone = PENDING_TONE
         break
       case 'authorized':
         if (blocker) {
-          group = 'unschedulable'
-          tone = { key: group, cls: 'bad', text: blocker }
-        } else if (environment.quota_status?.state === 'exhausted') {
-          group = 'quota_exhausted'
-          tone = { key: group, cls: 'caution', text: '额度耗尽，等待恢复' }
-        } else if (
-          environment.circuit &&
-          environment.circuit.state !== 'closed'
-        ) {
-          group = 'restricted'
+          availability = 'unavailable'
+          tone = { key: 'unschedulable', cls: 'bad', text: blocker }
+        } else if (quotaExhausted) {
+          availability = 'available'
+          restricted = true
+          restrictReason = '额度耗尽，等待恢复'
+          tone = {
+            key: 'quota_exhausted',
+            cls: 'caution',
+            text: restrictReason,
+          }
+        } else if (activeCircuit) {
+          availability = 'available'
+          restricted = true
+          restrictReason =
+            activeCircuit.state === 'open' ? '熔断中' : '熔断探测'
           tone =
-            environment.circuit.state === 'open'
-              ? { key: 'circuit', cls: 'bad', text: '熔断中' }
-              : { key: 'circuit', cls: 'caution', text: '熔断探测' }
-        } else if (
-          environment.restriction &&
-          (!environment.restriction.until ||
-            environment.restriction.until > Date.now())
-        ) {
-          group = 'restricted'
+            activeCircuit.state === 'open'
+              ? { key: 'circuit', cls: 'bad', text: restrictReason }
+              : { key: 'circuit', cls: 'caution', text: restrictReason }
+        } else if (activeRestriction) {
+          availability = 'available'
+          restricted = true
+          restrictReason = activeRestriction.text || '冷却中'
           tone = {
             key: 'cool',
             cls: 'caution',
-            text: environment.restriction.text || '冷却中',
+            text: restrictReason,
           }
         } else if (inference.key === 'completed') {
-          group = 'host_verified'
-          tone = inference
-        } else if (inference.key === 'failed') {
-          group = 'host_failed'
+          availability = 'available'
+          tone = { key: 'pool', cls: 'ok', text: '可用' }
+        } else if (
+          inference.key === 'failed' &&
+          !RETRYABLE_INFRA_INFERENCE_ERRORS.has(
+            environment.last_inference?.error_code ?? ''
+          )
+        ) {
+          availability = 'available'
           tone = inference
         } else if (inference.key === 'running') {
-          group = 'pending'
+          availability = 'available'
           tone = inference
         } else if (
           (environment.quota_status?.state === 'available' ||
             environment.quota_status?.state === 'partial') &&
           environment.quota_status?.snapshot_state === 'fresh'
         ) {
-          group = 'pool'
+          availability = 'available'
           tone = { key: 'pool', cls: 'ok', text: '可用' }
         } else {
-          group = 'pending'
+          availability = 'available'
           tone = PENDING_TONE
         }
         break
       default:
-        group = 'none'
+        availability = 'unavailable'
     }
+  }
+
+  // Honor authoritative Rust SSOT fields when backend projects them.
+  if (
+    environment.availability_state === 'available' ||
+    environment.availability_state === 'unavailable'
+  ) {
+    availability = environment.availability_state
+  }
+  if (availability === 'unavailable') {
+    restricted = false
+    restrictReason = null
+  } else if (
+    environment.restricted === true ||
+    (environment.restrict_reasons?.length ?? 0) > 0
+  ) {
+    restricted = true
+    if (!restrictReason) {
+      restrictReason =
+        activeRestriction?.text ||
+        (environment.restrict_reasons?.includes('quota_gate_reached')
+          ? '额度触线'
+          : environment.restrict_reasons?.includes('rate_limited_429')
+            ? '429 限流'
+            : environment.restrict_reasons?.includes('seats_full')
+              ? '席位已满'
+              : '受限')
+    }
+    if (tone.cls === 'ok' || tone.cls === 'none') {
+      tone = { key: 'cool', cls: 'caution', text: restrictReason }
+    }
+  }
+  const group: GeminiGroup = availability
   return {
     authorization,
     modelsLabel,
@@ -1285,6 +1373,9 @@ export function geminiAccountStatus(
     blocker,
     inference,
     lastInference: environment.last_inference,
+    availability,
+    restricted,
+    restrictReason,
     group,
     tone,
   }

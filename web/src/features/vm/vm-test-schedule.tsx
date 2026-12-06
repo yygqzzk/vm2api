@@ -265,7 +265,6 @@ export function VmTestSchedule({
   const [structure, setStructure] =
     useState<ScheduleStructure>(defaultStructure)
   const [syncOpen, setSyncOpen] = useState(false)
-  const [syncAllOpen, setSyncAllOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const scheduleQuery = useQuery({
     queryKey,
@@ -423,35 +422,17 @@ export function VmTestSchedule({
     onError: (error: Error) => toast.error(error.message),
   })
   const syncSchedule = useMutation({
-    mutationFn: (scope: 'ids' | 'all') =>
+    mutationFn: (scope: 'ids') =>
       api<SyncPayload>('/api/panel/test-schedule/sync', {
         method: 'POST',
         body: JSON.stringify({
           scope,
-          ...(scope === 'ids' ? { vm_ids: [vm.id] } : {}),
+          vm_ids: [vm.id],
           schedule: { ...structure, ...modeFields },
-          // "All slots" copies the whole scheduled test, switch included.
-          ...(scope === 'all'
-            ? {
-                test: {
-                  enabled,
-                  model: selectedModel,
-                  prompt: prompt.trim(),
-                  ...modeFields,
-                  ...(codex
-                    ? { reasoning_effort: reasoningEffort }
-                    : { max_tokens: maxTokens }),
-                },
-              }
-            : {}),
         }),
       }),
-    onSuccess: (data, scope) => {
-      toast.success(
-        scope === 'all'
-          ? `已把定时测试同步到 ${data.updated.length} 个槽`
-          : `已覆盖 ${data.updated.length} 个槽的调度时间`
-      )
+    onSuccess: (data) => {
+      toast.success(`已覆盖 ${data.updated.length} 个槽的调度时间`)
       void qc.invalidateQueries({
         predicate: (query) =>
           query.queryKey[0] === 'panel' &&
@@ -462,7 +443,6 @@ export function VmTestSchedule({
     onError: (error: Error) => toast.error(error.message),
     onSettled: () => {
       setSyncOpen(false)
-      setSyncAllOpen(false)
     },
   })
   const busy =
@@ -716,14 +696,6 @@ export function VmTestSchedule({
             >
               同步到本槽
             </Button>
-            <Button
-              size='sm'
-              variant='outline'
-              disabled={busy || !selectedModel || !prompt.trim()}
-              onClick={() => setSyncAllOpen(true)}
-            >
-              同步到全部槽
-            </Button>
             {isAdmin ? (
               <Button
                 size='sm'
@@ -765,6 +737,11 @@ export function VmTestSchedule({
           ) : (
             <p className='text-xs text-muted-foreground'>尚未创建计划</p>
           )}
+          <p className='text-xs text-muted-foreground'>
+            全局跨槽定时测试与关键字规则已统一收敛至「测试结果中心 →
+            错峰定时测试」；此表单仅管理当前单槽计划与窗口续热（preheat /
+            auto_renew）。
+          </p>
           <VmTestRunHistory vmId={vm.id} />
         </>
       )}
@@ -815,36 +792,6 @@ export function VmTestSchedule({
               }}
             >
               覆盖写入
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-
-      <AlertDialog open={syncAllOpen} onOpenChange={setSyncAllOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>同步到全部槽？</AlertDialogTitle>
-            <AlertDialogDescription>
-              把本槽当前显示的定时测试整个覆盖到你有权限的全部槽（租户仅自己的槽）：
-              开关（{enabled ? '启用' : '暂停'}
-              ）、频率、时刻/分钟、星期、时区、运行模式、自动续热、模型、Prompt、
-              {codex ? 'effort' : 'token 上限'}。不用先点保存。
-              另一类槽（Claude/Codex 不同）保留自己的模型与
-              Prompt，但仍同步开关、时间，以及本表单显式提供的运行模式与自动续热。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={syncSchedule.isPending}>
-              取消
-            </AlertDialogCancel>
-            <AlertDialogAction
-              disabled={syncSchedule.isPending}
-              onClick={(event) => {
-                event.preventDefault()
-                syncSchedule.mutate('all')
-              }}
-            >
-              覆盖全部
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -19,6 +19,167 @@ function int(value) {
   return n == null ? null : Math.trunc(n)
 }
 
+function lowerActiveLimit(value) {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+}
+
+function firstNonEmpty(...values) {
+  for (const v of values) {
+    if (v == null) continue
+    const s = String(v).trim()
+    if (s) return s
+  }
+  return ''
+}
+
+/**
+ * Upstream ChatGPT/Codex responses may stamp non-primary `x-codex-active-limit`
+ * buckets (e.g. `codex_bengalfox`, `codex_spark`). Ignore non-primary buckets
+ * so secondary/model-specific windows never overwrite the primary 5h/7d view.
+ */
+export function isNonPrimaryCodexActiveLimit(value) {
+  const normalized = lowerActiveLimit(value)
+  return Boolean(normalized && normalized !== 'codex')
+}
+
+function normalizeResetMs(rawResetAt, rawResetAfter, now = Date.now()) {
+  const after = int(rawResetAfter)
+  if (rawResetAt != null && rawResetAt !== '') {
+    if (typeof rawResetAt === 'number' || /^-?\d+(?:\.\d+)?$/.test(String(rawResetAt).trim())) {
+      const n = Number(rawResetAt)
+      if (Number.isFinite(n) && n > 0) return n > 1e12 ? Math.trunc(n) : Math.trunc(n * 1000)
+    } else {
+      const parsed = Date.parse(String(rawResetAt))
+      if (Number.isFinite(parsed) && parsed > 0) return parsed
+    }
+  }
+  return after != null ? now + after * 1000 : null
+}
+
+/**
+ * Extract future reset epoch ms from Codex JSON error bodies / messages when
+ * upstream omits `x-codex-*-reset-*` / `Retry-After` headers.
+ */
+export function parseCodexBodyResetMs(body, now = Date.now()) {
+  const err = body?.error && typeof body.error === 'object' ? body.error : body
+  if (!err || typeof err !== 'object') return null
+  const candidateAt = err.resets_at ?? err.reset_at ?? err.limited_until
+  const atMs = normalizeResetMs(candidateAt, null, now)
+  if (atMs != null && atMs > now) return atMs
+
+  const inSec = num(err.resets_in_seconds ?? err.reset_after_seconds ?? err.retry_after_seconds ?? err.retry_after)
+  if (inSec != null && inSec > 0) return Math.trunc(now + inSec * 1000)
+
+  const msg = String(err.message || '').trim()
+  if (!msg) return null
+  let totalSec = 0
+  let matchedRel = false
+  for (const [, rawNum, rawUnit] of msg.matchAll(
+    /(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)/gi,
+  )) {
+    const val = Number(rawNum)
+    if (!Number.isFinite(val) || val <= 0) continue
+    matchedRel = true
+    const u = rawUnit.toLowerCase()
+    if (u.startsWith('s')) totalSec += val
+    else if (u.startsWith('m')) totalSec += val * 60
+    else if (u.startsWith('h')) totalSec += val * 3600
+    else if (u.startsWith('d')) totalSec += val * 86400
+  }
+  if (matchedRel && totalSec > 0) return Math.trunc(now + totalSec * 1000)
+
+  const isoMatch = msg.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/)
+  if (isoMatch) {
+    const isoMs = Date.parse(isoMatch[0])
+    if (Number.isFinite(isoMs) && isoMs > now) return isoMs
+  }
+  return null
+}
+
+/**
+ * Parse SSE / WebSocket `codex.rate_limits` events into extra keys matching
+ * `extraFromCodexHeaders`. Ignores non-primary `limit_id` / `limit_name` /
+ * `active_limit` / `metered_feature` buckets.
+ */
+export function extraFromCodexRateLimitEvent(event, now = Date.now()) {
+  if (!event || typeof event !== 'object') return null
+  let src =
+    event.rate_limits && typeof event.rate_limits === 'object'
+      ? event.rate_limits
+      : event.rateLimits && typeof event.rateLimits === 'object'
+        ? event.rateLimits
+        : event
+  if (!src || typeof src !== 'object') return null
+
+  const outerMeta = [
+    src.limit_id,
+    src.limitId,
+    src.limit_name,
+    src.limitName,
+    src.active_limit,
+    src.activeLimit,
+    src.metered_feature,
+    src.meteredFeature,
+    event.limit_id,
+    event.limitId,
+    event.limit_name,
+    event.limitName,
+    event.active_limit,
+    event.activeLimit,
+    event.metered_feature,
+    event.meteredFeature,
+  ]
+  if (src.primary == null && src.secondary == null && src.codex && typeof src.codex === 'object') {
+    src = src.codex
+  }
+  const bucketTag = firstNonEmpty(
+    src.limit_id,
+    src.limitId,
+    src.limit_name,
+    src.limitName,
+    src.active_limit,
+    src.activeLimit,
+    src.metered_feature,
+    src.meteredFeature,
+    ...outerMeta,
+  )
+  if (isNonPrimaryCodexActiveLimit(bucketTag)) return null
+
+  const extra = {}
+  let seen = false
+  for (const role of ['primary', 'secondary']) {
+    const w = src[role]
+    if (!w || typeof w !== 'object') continue
+    const used = num(w.used_percent ?? w.usedPercent)
+    let minutes = int(w.window_minutes ?? w.windowMinutes)
+    if (minutes == null) {
+      const winSec = num(w.limit_window_seconds ?? w.limitWindowSeconds)
+      if (winSec != null && winSec > 0) minutes = Math.round(winSec / 60)
+    }
+    const rawResetAt = w.resets_at ?? w.resetsAt ?? w.reset_at ?? w.resetAt
+    const rawResetAfter = w.reset_after_seconds ?? w.resetAfterSeconds ?? w.resets_in_seconds ?? w.resetsInSeconds
+    if (used == null && minutes == null && rawResetAt == null && rawResetAfter == null) continue
+    seen = true
+    const resetMs = normalizeResetMs(rawResetAt, rawResetAfter, now)
+    extra[`codex_${role}_used_percent`] = used
+    extra[`codex_${role}_window_minutes`] = minutes
+    extra[`codex_${role}_reset_at`] = resetMs == null ? null : new Date(resetMs).toISOString()
+    extra[`codex_${role}_reset_after_seconds`] =
+      rawResetAfter != null
+        ? int(rawResetAfter)
+        : resetMs == null
+          ? null
+          : Math.max(0, Math.round((resetMs - now) / 1000))
+  }
+  if (!seen) return null
+  const reached = firstNonEmpty(src.rate_limit_reached_type, event.rate_limit_reached_type)
+  extra.codex_rate_limit_reached_type = reached || null
+  extra.codex_usage_updated_at = new Date(now).toISOString()
+  return extra
+}
+
 /**
  * Live `x-codex-*` rate-limit headers -> extra keys.
  *
@@ -31,6 +192,8 @@ function int(value) {
 export function extraFromCodexHeaders(headers = {}, now = Date.now()) {
   const h = lowerHeaders(headers)
   if (!h) return null
+  const activeLimit = firstNonEmpty(h['x-codex-active-limit'], h['x-codex-limit-name'])
+  if (isNonPrimaryCodexActiveLimit(activeLimit)) return null
   const extra = {}
   let seen = false
   for (const role of ['primary', 'secondary']) {
@@ -221,9 +384,7 @@ export function extraToCodexSnapshot(extra = {}) {
  */
 export function codexUnifiedForUsageProbe(viewOrExtra = {}) {
   const input = viewOrExtra && typeof viewOrExtra === 'object' ? viewOrExtra : {}
-  const view = Array.isArray(input.windows)
-    ? input
-    : buildCodexUsageView(extraToCodexSnapshot(input))
+  const view = Array.isArray(input.windows) ? input : buildCodexUsageView(extraToCodexSnapshot(input))
   const rows = Array.isArray(view.windows) ? view.windows : []
   const sampled = view.snapshot?.updated_at || null
   const byId = new Map(rows.map((w) => [String(w?.id || ''), w]))

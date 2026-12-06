@@ -34,7 +34,7 @@ import {
   renderZeroPersonaTemplateText,
 } from './crs-persona.mjs'
 import { CRS_OFFICIAL_CONTINUATION } from './official-cc-system-2.1.241.mjs'
-import { OFFICIAL_303_GUIDANCE } from './official-profiles.mjs'
+import { OFFICIAL_303_GUIDANCE, OFFICIAL_321_ALL_GUIDANCE_CHUNKS } from './official-profiles.mjs'
 import { agentStandingVar, isOfficialIdentityText, templatePresetFor } from './persona-template.mjs'
 
 const SYSTEM_REMINDER_RE = /<system-reminder>\n[\s\S]*?<\/system-reminder>\n?/
@@ -636,6 +636,7 @@ const OFFICIAL_EXACT_MASK_STRINGS = Object.freeze([
 const OFFICIAL_MULTI_PARAGRAPH_CONSTANTS = Object.freeze([
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_GUIDANCE,
+  ...OFFICIAL_321_ALL_GUIDANCE_CHUNKS,
   OFFICIAL_303_ENV_INSTRUCTIONS,
   CRS_OFFICIAL_AGENT_PROMPT,
   CRS_OFFICIAL_AGENT_PROMPT_303,
@@ -894,6 +895,7 @@ export function createPersonaResponseSseMasker(maskConfig) {
   let pendingEventLine = null
   let suppressNextBlank = false
   let sawEventLine = false
+  let terminalSeen = false
   let lastDataPrefix = 'data:'
 
   const getMasker = (idx) => {
@@ -920,6 +922,15 @@ export function createPersonaResponseSseMasker(maskConfig) {
     lines.push(`${lastDataPrefix} ${JSON.stringify(flushEvent)}`)
     if (emitEventHeader) lines.push('')
     return lines
+  }
+
+  const flushOpenBlocks = (emitEventHeader) => {
+    const out = []
+    const openIndices = Array.from(blockMaskers.keys()).sort((a, b) => a - b)
+    for (const idx of openIndices) {
+      out.push(...flushBlockTail(idx, emitEventHeader))
+    }
+    return out
   }
 
   return {
@@ -1027,18 +1038,25 @@ export function createPersonaResponseSseMasker(maskConfig) {
         return [...extraLines, ...(evLine ? [evLine] : []), rewritten]
       }
 
+      if (payload.type === 'error' || payload.type === 'message_stop') {
+        const extraLines = flushOpenBlocks(Boolean(evLine) || sawEventLine)
+        terminalSeen = true
+        return [...extraLines, ...(evLine ? [evLine] : []), raw]
+      }
+
       return evLine ? [evLine, raw] : [raw]
     },
     flush() {
+      if (terminalSeen) {
+        pendingEventLine = null
+        return []
+      }
       const out = []
       if (pendingEventLine !== null) {
         out.push(pendingEventLine)
         pendingEventLine = null
       }
-      const openIndices = Array.from(blockMaskers.keys()).sort((a, b) => a - b)
-      for (const idx of openIndices) {
-        out.push(...flushBlockTail(idx, sawEventLine))
-      }
+      out.push(...flushOpenBlocks(sawEventLine))
       return out
     },
   }

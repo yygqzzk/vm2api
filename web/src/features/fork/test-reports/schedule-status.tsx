@@ -52,7 +52,7 @@ export function ScheduleBadge({ row }: { row: SlotHistory }) {
 }
 
 export function AutoScheduleProgress({ row }: { row: SlotHistory }) {
-  const { automatic: auto, test_schedule: schedule } = row
+  const { automatic: auto, test_schedule: schedule, stagger } = row
   const status = slotScheduleStatus(row)
   const policy = auto.policy
   const conditions = policy.pause_on
@@ -79,13 +79,29 @@ export function AutoScheduleProgress({ row }: { row: SlotHistory }) {
                 : '仅人工恢复'}
             </span>
           ) : null}
+          {stagger?.managed ? (
+            <span className='rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-foreground'>
+              错峰 {stagger.window_minutes}m / {stagger.slots_per_minute}槽
+            </span>
+          ) : null}
         </p>
         <span className='shrink-0 tabular-nums'>
-          {schedule.enabled && !schedule.parse_error
-            ? `下次测试：${schedule.next_run_at ? fmtExpiresAt(schedule.next_run_at) : '等待计划'}`
-            : '定时测试未启用'}
+          {stagger?.deferred_retest_at
+            ? `恢复补测：${fmtExpiresAt(stagger.deferred_retest_at)}`
+            : schedule.enabled && !schedule.parse_error
+              ? `${stagger?.managed ? '错峰下次：' : '下次测试：'}${schedule.next_run_at ? fmtExpiresAt(schedule.next_run_at) : '轮询等待'}`
+              : '定时测试未启用'}
         </span>
       </div>
+      {stagger?.last_skipped_reason && !stagger?.deferred_retest_at ? (
+        <p className='text-muted-foreground'>
+          最近冷却跳过：
+          {stagger.last_skipped_text || stagger.last_skipped_reason}
+          {stagger.last_skipped_at
+            ? ` · ${fmtExpiresAt(stagger.last_skipped_at)}`
+            : ''}
+        </p>
+      ) : null}
       {status.key === 'manual' ? (
         <p>人工关闭优先，自动策略不会恢复；重新开启后从零观察。</p>
       ) : auto.blocked_reason ? (

@@ -125,6 +125,10 @@ test('1.4.076 migrations preserve accounts and correlated usage across lifetime-
     '078_slot_identities_and_credential_lifecycles.sql',
     '079_refusal_evidence_logs.sql',
     '080_notify_audit.sql',
+    '081_usage_logs_scheduler_session.sql',
+    '082_evidence_files.sql',
+    '083_usage_logs_scheduler_session_index.sql',
+    '084_credential_lifecycle_events_and_meta.sql',
   ])
   assert.deepEqual(db.prepare('SELECT * FROM accounts').all(), accounts)
   const usage = db.prepare('SELECT id, request_id, correlation_id, usage_account_id FROM usage_logs').get()
@@ -182,6 +186,10 @@ test('1.4.115 upgrades preserve correlated history and keep the previous schema 
     '078_slot_identities_and_credential_lifecycles.sql',
     '079_refusal_evidence_logs.sql',
     '080_notify_audit.sql',
+    '081_usage_logs_scheduler_session.sql',
+    '082_evidence_files.sql',
+    '083_usage_logs_scheduler_session_index.sql',
+    '084_credential_lifecycle_events_and_meta.sql',
   ])
   assert.deepEqual(db.prepare('SELECT * FROM accounts').all(), accounts)
   const reopened = f.open({ migrationsDir: legacy })

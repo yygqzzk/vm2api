@@ -1,13 +1,31 @@
-import { TestReportError } from './rules.mjs'
+import { withTransaction } from '../../db/database.mjs'
+import { isCodexVm } from '../../vm/vm-kind.mjs'
+import { normalizeRule, TestReportError } from './rules.mjs'
+import { staggerOwnerKey } from './stagger-scheduler.mjs'
 
 const ROOT = '/api/panel/fork/test-reports'
+
+function platformOfVm(vm) {
+  return isCodexVm(vm) ? 'openai' : 'anthropic'
+}
 
 export async function handleTestReports(
   req,
   res,
   url,
-  { reports, visibleVms, summaryVms = visibleVms, json, readBody },
+  {
+    reports,
+    visibleVms,
+    summaryVms = visibleVms,
+    json,
+    readBody,
+    ownerKey = undefined,
+    role = undefined,
+    userId = undefined,
+    vmTestSchedule = null,
+  },
 ) {
+  const resolveOwnerKey = () => (ownerKey !== undefined ? ownerKey : staggerOwnerKey({ role, userId }))
   const vms = visibleVms()
   const ids = vms.map((vm) => vm.id)
   const path = url.pathname
@@ -40,16 +58,151 @@ export async function handleTestReports(
       if (!ids.includes(id)) throw new TestReportError('vm not found', 404)
       return json(res, 200, { ok: true, data: { rule: reports.rule(id) } })
     }
+    if (path === `${ROOT}/stagger` && req.method === 'GET') {
+      if (!reports.stagger) throw new TestReportError('错峰调度器未初始化', 503)
+      const resolvedOwnerKey = resolveOwnerKey()
+      const configs = reports.stagger.getAll(resolvedOwnerKey)
+      const managed_counts = {
+        anthropic: vms.filter((vm) => platformOfVm(vm) === 'anthropic' && reports.stagger.isManaged(vm.id, vm)).length,
+        openai: vms.filter((vm) => platformOfVm(vm) === 'openai' && reports.stagger.isManaged(vm.id, vm)).length,
+      }
+      return json(res, 200, { ok: true, data: { configs, managed_counts } })
+    }
+    if (path === `${ROOT}/stagger` && req.method === 'PUT') {
+      if (!reports.stagger) throw new TestReportError('错峰调度器未初始化', 503)
+      const resolvedOwnerKey = resolveOwnerKey()
+      let body
+      try {
+        body = await readBody(req, 64 * 1024)
+      } catch {
+        throw new TestReportError('无效的 JSON 或请求体过大')
+      }
+      const platform = String(body?.platform || body?.config?.platform || '')
+        .trim()
+        .toLowerCase()
+      if (!['anthropic', 'openai'].includes(platform)) {
+        throw new TestReportError('platform 须为 anthropic 或 openai')
+      }
+      const writableVms = visibleVms()
+      const vmById = new Map(writableVms.map((vm) => [vm.id, vm]))
+      const configInput = body?.config && typeof body.config === 'object' ? body.config : body
+      if (Array.isArray(configInput?.vm_ids)) {
+        for (const id of configInput.vm_ids) {
+          const vm = typeof id === 'string' ? vmById.get(id) : null
+          if (!vm) throw new TestReportError('vm not found', 404)
+          if (platformOfVm(vm) !== platform) throw new TestReportError('所选槽位平台与错峰配置不匹配')
+        }
+      }
+      if (Array.isArray(body?.vm_ids)) {
+        for (const id of body.vm_ids) {
+          const vm = typeof id === 'string' ? vmById.get(id) : null
+          if (!vm) throw new TestReportError('vm not found', 404)
+          if (platformOfVm(vm) !== platform) throw new TestReportError('所选槽位平台与错峰配置不匹配')
+        }
+      }
+      const preparedConfig = reports.stagger.prepare(resolvedOwnerKey, platform, { ...configInput, platform })
+      const normalizedRule = body?.rule != null ? normalizeRule(body.rule) : null
+      const platformVms = writableVms.filter((vm) => platformOfVm(vm) === platform)
+      const targets = Array.isArray(body?.vm_ids)
+        ? [...new Set(body.vm_ids)]
+        : preparedConfig.scope === 'selected'
+          ? [...new Set(preparedConfig.vm_ids)]
+          : platformVms.map((vm) => vm.id)
+
+      const prevStaggerRaw = reports.stagger.getRaw?.(resolvedOwnerKey, platform)
+      const staggerUsesOwnStore = reports.stagger._settings?.()?.db !== reports.db
+      const prevSchedules = new Map()
+      const runnerUsesOwnStore = vmTestSchedule?._settings?.()?.db !== reports.db
+
+      let rule = null
+      let policy = null
+      let cleared_slot_crons = 0
+      const clearedIds = []
+      try {
+        withTransaction(reports.db, () => {
+          reports.stagger.commitPrepared(resolvedOwnerKey, platform, preparedConfig)
+          if (normalizedRule && targets.length) {
+            rule = reports.saveRule(targets, normalizedRule)
+          }
+          if (body?.policy != null && targets.length) {
+            policy = reports.auto.save(targets, body.policy, body.paused_action, { deferApply: true })
+          }
+          if (body?.clear_slot_cron === true && vmTestSchedule) {
+            for (const id of targets) {
+              const rawPrev = vmTestSchedule._settings?.().get?.(`vm_test_schedule:${id}`)
+              const existing = vmTestSchedule.get?.(id)
+              if (existing && existing.enabled === true && existing.mode !== 'preheat') {
+                if (runnerUsesOwnStore) prevSchedules.set(id, rawPrev)
+                vmTestSchedule.save(id, { ...existing, enabled: false }, { deferJobSync: true })
+                clearedIds.push(id)
+                cleared_slot_crons += 1
+              }
+            }
+          }
+          for (const vm of platformVms) {
+            reports.auto.sync(vm.id)
+          }
+        })
+      } catch (err) {
+        if (staggerUsesOwnStore) {
+          try {
+            reports.stagger.restoreRaw?.(resolvedOwnerKey, platform, prevStaggerRaw)
+          } catch {}
+        }
+        if (runnerUsesOwnStore && prevSchedules.size) {
+          for (const [id, rawPrev] of prevSchedules) {
+            try {
+              if (rawPrev == null) vmTestSchedule._settings?.().remove?.(`vm_test_schedule:${id}`)
+              else vmTestSchedule._settings?.().set?.(`vm_test_schedule:${id}`, rawPrev)
+            } catch {}
+          }
+        }
+        throw err
+      }
+
+      let action_errors = []
+      if (body?.policy != null && targets.length) {
+        for (const id of targets) {
+          reports.auto.applyPending(id)
+          const message = reports.auto.view(id).action_error
+          if (message) action_errors.push({ id, message })
+        }
+      }
+      for (const id of clearedIds) {
+        vmTestSchedule?.syncStoredJob?.(id)
+      }
+      reports.stagger.reconcileDeferred()
+
+      return json(res, 200, {
+        ok: true,
+        data: {
+          config: preparedConfig,
+          rule,
+          policy,
+          action_errors,
+          cleared_slot_crons,
+          updated: targets.length,
+        },
+      })
+    }
     if (path === `${ROOT}/auto-schedule` && req.method === 'GET') {
       const id = url.searchParams.get('vm_id')
       if (!ids.includes(id)) throw new TestReportError('vm not found', 404)
       const schedule = reports.schedule?.(id) || reports.auto.plan(id)
+      const staggerStatus = reports.stagger?.slotStatus?.(id) || null
       return json(res, 200, {
         ok: true,
         data: {
           automatic: reports.auto.view(id),
           rule_enabled: reports.rule(id).enabled,
-          test_schedule: { enabled: schedule?.enabled === true, next_run_at: schedule?.next_run_at || null },
+          stagger: staggerStatus,
+          test_schedule: staggerStatus?.managed
+            ? {
+                enabled: true,
+                managed_by: 'stagger',
+                next_run_at: staggerStatus.next_run_at || schedule?.next_run_at || null,
+              }
+            : { enabled: schedule?.enabled === true, next_run_at: schedule?.next_run_at || null },
         },
       })
     }
@@ -103,9 +256,16 @@ export async function handleTestReports(
 }
 
 export function testReportsRouteAllowed(method, path, role) {
-  if (method === 'GET' && [ROOT, `${ROOT}/summary`, `${ROOT}/rules`, `${ROOT}/auto-schedule`].includes(path))
+  if (
+    method === 'GET' &&
+    [ROOT, `${ROOT}/summary`, `${ROOT}/rules`, `${ROOT}/auto-schedule`, `${ROOT}/stagger`].includes(path)
+  )
     return true
   if (method === 'GET' && new RegExp(`^${ROOT}/[0-9]+$`).test(path)) return true
   if (method === 'POST' && path === `${ROOT}/auto-schedule/release`) return ['user', 'super'].includes(role)
-  return method === 'PUT' && [`${ROOT}/rules`, `${ROOT}/auto-schedule`].includes(path) && role === 'user'
+  return (
+    method === 'PUT' && [`${ROOT}/rules`, `${ROOT}/auto-schedule`, `${ROOT}/stagger`].includes(path) && role === 'user'
+  )
 }
+
+export { staggerOwnerKey }
