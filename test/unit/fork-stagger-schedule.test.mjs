@@ -213,11 +213,15 @@ test('StaggerTestScheduler rotates 1 slot/min across 60m, passes keyword 21 with
     resume_after: 1,
   })
 
-  // Minute 0: vm-a is cooled -> skipped (0 reports written for vm-a!), vm-b runs and passes keyword 21
+  // Minute 0: vm-a is cooled -> skipped (1 persisted skipped record, runTest NOT called!), vm-b runs and passes keyword 21
   const r1 = await scheduler.tick(now)
   assert.deepEqual(r1.ran, ['vm-b'])
   assert.equal(r1.skipped[0].vm_id, 'vm-a')
-  assert.equal(reports.list(['vm-a'], { vm_id: 'vm-a' }).total, 0)
+  const vmASkippedList = reports.list(['vm-a'], { vm_id: 'vm-a' })
+  assert.equal(vmASkippedList.total, 1)
+  assert.equal(vmASkippedList.items[0].verdict, 'skipped')
+  assert.equal(vmASkippedList.items[0].skipped, true)
+  assert.equal(vmASkippedList.items[0].skip_reason, 'node_cooldown')
   const vmBHistory = reports.list(['vm-b'], { vm_id: 'vm-b' })
   assert.equal(vmBHistory.total, 1)
   assert.equal(vmBHistory.items[0].verdict, 'pass')
@@ -246,7 +250,10 @@ test('StaggerTestScheduler rotates 1 slot/min across 60m, passes keyword 21 with
   now += 31_000
   const r4 = await scheduler.tick(now)
   assert.deepEqual(r4.deferred_ran, ['vm-a'])
-  assert.equal(reports.list(['vm-a'], { vm_id: 'vm-a' }).total, 1)
+  const vmARecoveredList = reports.list(['vm-a'], { vm_id: 'vm-a' })
+  assert.equal(vmARecoveredList.total, 2)
+  assert.equal(vmARecoveredList.items[0].verdict, 'pass')
+  assert.equal(vmARecoveredList.items[1].verdict, 'skipped')
   assert.equal(scheduler.slotStatus('vm-a', readVm('vm-a')).deferred_retest_at, null)
 })
 
@@ -451,11 +458,14 @@ test('VmTestScheduleRunner deduplicates stagger-managed test crons while preserv
   await runner._run('vm-preheat')
   assert.deepEqual(runnerCalls, ['vm-preheat'])
 
-  // Standalone per-slot test under cooldown skips cleanly, leaves TestReports empty, and calls onTestDeferred
+  // Standalone per-slot test under cooldown skips cleanly, persists a skipped record, and calls onTestDeferred
   scheduler.save('global', 'anthropic', { enabled: false })
   cooledForRunner = true
   await runner._run('vm-managed')
-  assert.equal(reports.list(['vm-managed'], { vm_id: 'vm-managed' }).total, 0)
+  const managedReports = reports.list(['vm-managed'], { vm_id: 'vm-managed' })
+  assert.equal(managedReports.total, 1)
+  assert.equal(managedReports.items[0].verdict, 'skipped')
+  assert.equal(managedReports.items[0].skip_reason, 'node_cooldown')
   assert.equal(deferredHooks.length, 1)
   assert.equal(deferredHooks[0].gate.reason, 'node_cooldown')
   assert.equal(runner.get('vm-managed').last_skipped, 'node_cooldown')
@@ -1216,4 +1226,226 @@ test('StaggerTestScheduler retries transient truncated/network-error answers aft
   assert.deepEqual(t5.ran, ['vm-tr'])
   assert.ok(readVm().test_schedule_hold)
   assert.equal(scheduler.slotStatus('vm-tr', readVm()).deferred_retest_at, null)
+})
+
+test('StaggerTestScheduler dynamic and pool prompt modes generate varied prompts, apply per-run rule_override, allow auto-schedule, and skip transient retry on invalid_prompt', async (t) => {
+  const root = fs.mkdtempSync(path.join(data, 'stagger-dynamic-pool-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  let now = Date.parse('2026-12-06T12:00:00.000Z')
+  const db = makeDb(t)
+  const settings = new SettingsRepo(db)
+
+  writeVmFile(root, {
+    id: 'vm-dyn',
+    platform: 'openai',
+    family: 'codex',
+    status: 'running',
+    schedulable: true,
+    has_token: true,
+    proxy: { scheme: 'socks5', host: '127.0.0.1', port: 1080 },
+  })
+  const readVm = () => JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-dyn.json'), 'utf8'))
+
+  const seenCalls = []
+  let mode = 'match'
+  const scheduler = new StaggerTestScheduler({
+    settings,
+    now: () => now,
+    listVms: () => [readVm()],
+    getVm: (id) => (id === 'vm-dyn' ? readVm() : null),
+    admissionGate: (vm, model, at) => evaluateTestAdmission({ vm, model, now: at }),
+    runTest: async (_vmId, params) => {
+      seenCalls.push(params)
+      if (mode === 'policy_error') {
+        return {
+          ok: false,
+          status: 400,
+          error: {
+            code: 'invalid_prompt',
+            message: 'Invalid prompt: flagged as potentially violating our usage policy',
+          },
+        }
+      }
+      if (mode === 'wrong_with_intermediate') {
+        return {
+          ok: true,
+          stop_reason: 'completed',
+          text: `中间步骤出现过 ${nextExpectedAnswer}，但最后错误答成：\n999999`,
+        }
+      }
+      // Echo the correct answer by re-reading from report rule in test via helper:
+      return { ok: true, stop_reason: 'completed', text: mode === 'custom' ? mode : nextExpectedAnswer }
+    },
+  })
+  let nextExpectedAnswer = ''
+  const reports = new TestReports({ db, projectRoot: root, vm: readVm, now: () => now, stagger: scheduler })
+  const origBegin = reports.begin.bind(reports)
+  reports.begin = (vmId, source, params) => {
+    const ctx = origBegin(vmId, source, params)
+    nextExpectedAnswer = ctx.rule?.contains?.[0] || ''
+    return ctx
+  }
+  scheduler.testReports = reports
+
+  // Dynamic mode allows enabling auto-schedule without manual per-slot fixed rule
+  scheduler.save('global', 'openai', {
+    enabled: true,
+    window_minutes: 60,
+    slots_per_minute: 1,
+    scope: 'all',
+    model: 'gpt-6.1-sol',
+    prompt_mode: 'dynamic',
+    dynamic_preset: 'pigeonhole_mix',
+    dynamic_when_unmatched: 'fail',
+  })
+  reports.auto.save(['vm-dyn'], {
+    enabled: true,
+    pause_on: ['fail'],
+    pause_after: 2,
+    resume_enabled: true,
+    resume_after: 1,
+  })
+  assert.equal(reports.auto.blocked('vm-dyn', reports.auto.view('vm-dyn').policy), null)
+
+  await scheduler.tick(now)
+  now += 61 * 60_000
+  await scheduler.tick(now)
+  assert.equal(seenCalls.length, 2)
+  assert.notEqual(seenCalls[0].prompt, seenCalls[1].prompt)
+  const listDyn = reports.list(['vm-dyn'], { vm_id: 'vm-dyn' }).items
+  assert.equal(listDyn[0].verdict, 'pass')
+  assert.equal(listDyn[1].verdict, 'pass')
+
+  // Answer with expected number in body but wrong last line must fail
+  now += 61 * 60_000
+  mode = 'wrong_with_intermediate'
+  await scheduler.tick(now)
+  const wrongRec = reports.list(['vm-dyn'], { vm_id: 'vm-dyn', limit: 1 }).items[0]
+  assert.equal(wrongRec.verdict, 'fail')
+
+  // Policy 400 invalid_prompt does NOT schedule 2-minute transient retry
+  now += 61 * 60_000
+  mode = 'policy_error'
+  await scheduler.tick(now)
+  assert.equal(scheduler.slotStatus('vm-dyn', readVm()).deferred_retest_at, null)
+
+  // Pool mode rotates questions and applies per-item rule_override
+  mode = 'match'
+  scheduler.save('global', 'openai', {
+    enabled: true,
+    window_minutes: 60,
+    slots_per_minute: 1,
+    scope: 'all',
+    model: 'gpt-6.1-sol',
+    prompt_mode: 'pool',
+    prompt_pool: [
+      { prompt: 'Compute 12+13', contains: ['25'], mode: 'all', when_unmatched: 'fail' },
+      { prompt: 'Compute 14+15', contains: ['29'], mode: 'all', when_unmatched: 'fail' },
+    ],
+  })
+  now += 61 * 60_000
+  await scheduler.tick(now)
+  now += 61 * 60_000
+  await scheduler.tick(now)
+  assert.notEqual(seenCalls[4].prompt, seenCalls[5].prompt)
+  const listPool = reports.list(['vm-dyn'], { vm_id: 'vm-dyn', limit: 2 }).items
+  assert.equal(listPool[0].verdict, 'pass')
+  assert.equal(listPool[1].verdict, 'pass')
+})
+
+test('evaluateTestAdmission and StaggerTestScheduler skip OAuth-revoked and paused slots once per window with skipped report', async (t) => {
+  const root = fs.mkdtempSync(path.join(data, 'stagger-oauth-skip-'))
+  let now = Date.parse('2026-12-08T01:00:00.000Z')
+  const db = makeDb(t)
+  const settings = new SettingsRepo(db)
+
+  const vms = new Map([
+    [
+      'vm-revoked',
+      {
+        id: 'vm-revoked',
+        name: 'Revoked Codex',
+        platform: 'openai',
+        status: 'running',
+        schedulable: true,
+        codex: { has_access: true, has_refresh: true, refresh_error: 'oauth_revoked' },
+        proxy: { scheme: 'socks5', host: '127.0.0.1', port: 1080 },
+      },
+    ],
+    [
+      'vm-paused',
+      {
+        id: 'vm-paused',
+        name: 'Paused Codex',
+        platform: 'openai',
+        status: 'paused',
+        schedulable: true,
+        codex: { has_access: true, has_refresh: true },
+        proxy: { scheme: 'socks5', host: '127.0.0.1', port: 1080 },
+      },
+    ],
+  ])
+
+  let runCount = 0
+  const scheduler = new StaggerTestScheduler({
+    db,
+    settings,
+    now: () => now,
+    listVms: () => [...vms.values()],
+    getVm: (id) => vms.get(id) || null,
+    admissionGate: (vm, model, tNow, opts) =>
+      evaluateTestAdmission({ vm, model, now: tNow, projectRoot: root, skipCooldown: opts?.skipCooldown }),
+    runTest: async () => {
+      runCount += 1
+      return { ok: true, text: '42', stop_reason: 'completed', duration_ms: 10 }
+    },
+  })
+  const reports = new TestReports({
+    db,
+    projectRoot: root,
+    vm: (id) => vms.get(id),
+    now: () => now,
+    stagger: scheduler,
+  })
+  scheduler.testReports = reports
+
+  scheduler.save('global', 'openai', {
+    enabled: true,
+    window_minutes: 60,
+    slots_per_minute: 5,
+    scope: 'all',
+    model: 'gpt-6.1-sol',
+    prompt_mode: 'dynamic',
+    dynamic_preset: 'pigeonhole_mix',
+  })
+  reports.auto.save(['vm-revoked', 'vm-paused'], {
+    enabled: true,
+    pause_on: ['fail'],
+    pause_after: 1,
+    resume_enabled: true,
+    resume_after: 2,
+  })
+
+  const r1 = await scheduler.tick(now)
+  assert.deepEqual(r1.ran, [])
+  assert.equal(runCount, 0)
+  assert.equal(r1.skipped.length, 2)
+
+  // Immediate next tick within window must NOT spam another skip record
+  now += 60_000
+  const r2 = await scheduler.tick(now)
+  assert.deepEqual(r2.skipped, [])
+
+  const revokedRecs = reports.list(['vm-revoked'], { vm_id: 'vm-revoked' })
+  assert.equal(revokedRecs.total, 1)
+  assert.equal(revokedRecs.items[0].verdict, 'skipped')
+  assert.equal(revokedRecs.items[0].skipped, true)
+  assert.equal(revokedRecs.items[0].skip_reason, 'oauth_invalid:oauth_revoked')
+  assert.equal(reports.auto.view('vm-revoked').paused, false)
+  assert.equal(reports.auto.view('vm-revoked').pause_streak, 0)
+
+  const pausedRecs = reports.list(['vm-paused'], { vm_id: 'vm-paused' })
+  assert.equal(pausedRecs.total, 1)
+  assert.equal(pausedRecs.items[0].verdict, 'skipped')
+  assert.equal(pausedRecs.items[0].skip_reason, 'vm_offline')
 })

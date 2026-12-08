@@ -10,6 +10,7 @@
  * official four-gate inbound (context-1m / CC session scope would 401).
  */
 import http from 'node:http'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import { Readable } from 'node:stream'
 import path from 'node:path'
@@ -1250,7 +1251,7 @@ export async function runVmTestChat(opts = {}) {
     headers = {
       'user-agent': CODEX_USER_AGENT,
       'x-codex-installation-id': String(vm.device_id || vm.id),
-      'session-id': `kin-test-${vmId}`,
+      'session-id': String(opts.sessionId || '').trim() || randomUUID(),
       accept: 'text/event-stream',
     }
     identitySource = 'codex'

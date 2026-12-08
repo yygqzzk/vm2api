@@ -49,8 +49,8 @@ describe('test report detail', () => {
     const html = renderToStaticMarkup(<ReportBody item={report} />)
     expect(html).toContain('&lt;script&gt;')
     expect(html).not.toContain('<script>')
-    expect(html).toContain('调用成功')
-    expect(html).toContain('内容通过')
+    expect(html).toContain('发送成功')
+    expect(html).toContain('测试通过')
     expect(html).toContain('original question')
     expect(html).toContain('original-rule-version')
     expect(html).toContain('命中：expected answer')
@@ -73,8 +73,8 @@ describe('test report detail', () => {
         }}
       />
     )
-    expect(html).toContain('调用成功')
-    expect(html).toContain('内容不通过')
+    expect(html).toContain('发送成功')
+    expect(html).toContain('测试不通过')
     expect(html).toContain('未命中：expected answer')
   })
   it('shows invocation success, not pending content, when the captured rule was disabled', () => {
@@ -89,7 +89,7 @@ describe('test report detail', () => {
     )
     expect(html).toContain('调用成功')
     expect(html).toContain('本次未启用匹配规则')
-    expect(html).not.toContain('内容待定')
+    expect(html).not.toContain('测试待定')
   })
   it('shows automation evidence separately and never claims an unsuccessful action was applied', () => {
     const html = renderToStaticMarkup(
@@ -154,10 +154,38 @@ describe('test report detail', () => {
         }}
       />
     )
-    expect(html).toContain('调用失败')
-    expect(html).toContain('内容待定')
+    expect(html).toContain('发送失败')
+    expect(html).toContain('测试待定')
     expect(html).toContain('不能判断回答质量')
     expect(html).toContain('timeout')
     expect(html).not.toContain('确认降智')
+  })
+  it('renders pre-flight skipped records cleanly', () => {
+    const html = renderToStaticMarkup(
+      <ReportBody
+        item={{
+          ...report,
+          ok: false,
+          skipped: true,
+          skip_reason: 'oauth_invalid:oauth_revoked',
+          skip_text: 'OAuth 凭证失效（oauth_revoked）',
+          status: null,
+          duration_ms: 0,
+          verdict: 'skipped',
+          text: null,
+          text_truncated: false,
+          sample_complete: false,
+          evaluation: {
+            verdict: 'skipped',
+            reason: 'skipped',
+            matched: [],
+            missing: [],
+          },
+        }}
+      />
+    )
+    expect(html).toContain('OAuth 凭证失效（oauth_revoked）')
+    expect(html).toContain('未发送请求')
+    expect(html).toContain('未消耗额度')
   })
 })

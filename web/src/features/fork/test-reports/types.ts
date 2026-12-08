@@ -1,6 +1,7 @@
 export const REPORT_KEY = ['panel', 'fork-test-reports'] as const
 export const REPORT_API = '/api/panel/fork/test-reports'
-export type Verdict = 'pass' | 'pending' | 'fail'
+export type Verdict = 'pass' | 'pending' | 'fail' | 'skipped'
+export type OutcomeTone = 'pass' | 'warn' | 'error' | 'skipped'
 export type PauseOutcome = 'pending' | 'fail' | 'error'
 export type AutoPolicy = {
   enabled: boolean
@@ -35,6 +36,16 @@ export type TestScheduleSummary = {
   next_run_at: string | null
   parse_error?: boolean
 }
+export type PromptMode = 'single' | 'pool' | 'dynamic'
+export type DynamicPreset =
+  'pigeonhole_mix' | 'tactile_cross' | 'tactile_same2' | 'tactile_same3'
+export type PromptPoolItem = {
+  id?: string
+  prompt: string
+  contains: string[]
+  mode?: 'all' | 'any'
+  when_unmatched?: 'pending' | 'fail'
+}
 export type StaggerConfig = {
   enabled: boolean
   platform: 'anthropic' | 'openai'
@@ -43,7 +54,11 @@ export type StaggerConfig = {
   scope: 'all' | 'selected'
   vm_ids: string[]
   model: string
+  prompt_mode?: PromptMode
   prompt: string
+  prompt_pool?: PromptPoolItem[]
+  dynamic_preset?: DynamicPreset
+  dynamic_when_unmatched?: 'pending' | 'fail'
   max_tokens: number | null
   reasoning_effort: string | null
   skip_cooldown: boolean
@@ -82,8 +97,8 @@ export type AutoDecision = {
 }
 export const PAUSE_OUTCOMES: Record<PauseOutcome, string> = {
   pending: '待定',
-  fail: '内容不通过',
-  error: '调用失败',
+  fail: '测试不通过',
+  error: '发送失败',
 }
 export const AUTO_ACTIONS: Record<string, string> = {
   pause: '触发测试停调',
@@ -96,6 +111,7 @@ export const AUTO_ACTIONS: Record<string, string> = {
 }
 export const AUTO_REASONS: Record<string, string> = {
   manual_test: '手动测试不参与自动调度',
+  skipped: '槽位冷却或不可用，已跳过本次测试',
   disabled: '自动策略未启用',
   stale_test: '测试开始后配置或槽位状态已变化，不参与新策略',
   action_pending: '上一次调度动作尚未完成',
@@ -119,6 +135,9 @@ export type ReportSummary = {
   started_at: string
   model: string
   ok: boolean
+  skipped?: boolean
+  skip_reason?: string | null
+  skip_text?: string | null
   status: number | null
   duration_ms: number
   verdict: Verdict
@@ -169,6 +188,9 @@ export type HistoryEntry = {
   rule_enabled: boolean
   source?: 'manual' | 'scheduled'
   participating?: boolean
+  skipped?: boolean
+  skip_reason?: string | null
+  skip_text?: string | null
 }
 export type SlotHistory = {
   vm_id: string
@@ -195,19 +217,30 @@ export type SlotHistory = {
   stagger?: StaggerSlotStatus | null
 }
 
-// Color summarizes execution first, then the rule captured when this test began.
+// Color semantics: green=pass, yellow=test fail/pending, red=send failure, gray=skipped.
 export function testOutcome(
-  item: Pick<HistoryEntry, 'ok' | 'verdict' | 'rule_enabled'>
-) {
-  if (!item.ok) return { tone: 'fail' as const, label: '调用失败' }
-  if (!item.rule_enabled) return { tone: 'pass' as const, label: '调用成功' }
+  item: Pick<
+    HistoryEntry,
+    'ok' | 'verdict' | 'rule_enabled' | 'skipped' | 'skip_text' | 'skip_reason'
+  >
+): { tone: OutcomeTone; label: string } {
+  if (item.skipped || item.verdict === 'skipped') {
+    return {
+      tone: 'skipped',
+      label:
+        item.skip_text ||
+        (item.skip_reason ? `已跳过（${item.skip_reason}）` : '已跳过'),
+    }
+  }
+  if (!item.ok) return { tone: 'error', label: '发送失败' }
+  if (!item.rule_enabled) return { tone: 'pass', label: '调用成功' }
   return {
-    tone: item.verdict,
+    tone: item.verdict === 'pass' ? 'pass' : 'warn',
     label:
       item.verdict === 'pass'
-        ? '匹配通过'
+        ? '测试通过'
         : item.verdict === 'fail'
-          ? '匹配不通过'
+          ? '测试不通过'
           : '待定',
   }
 }
@@ -216,12 +249,14 @@ export const VERDICTS: Record<Verdict, string> = {
   pass: '通过',
   pending: '待定',
   fail: '不通过',
+  skipped: '已跳过',
 }
 export const REASONS: Record<string, string> = {
   matched: '符合字符串规则',
   unmatched: '未满足字符串规则',
   no_rule: '未启用规则',
-  execution_error: '调用失败，不能判断回答质量',
+  skipped: '槽位冷却、凭证失效或不可调度，已跳过',
+  execution_error: '发送失败，不能判断回答质量',
   incomplete_sample: '样本不完整，不能据此判失败',
   empty_answer: '没有可见正文',
 }

@@ -6,6 +6,7 @@ import { isCodexVm } from '../../vm/vm-kind.mjs'
 import { vmOwnerId } from '../../admin/resource-owner.mjs'
 import { VM_TEST_SCHEDULE_PREFIX } from '../../admin/vm-test-schedule.mjs'
 import { TestReportError } from './rules.mjs'
+import { PROMPT_MODES, normalizeDynamicPreset, normalizePromptPool, resolveStaggerPrompt } from './prompt-pool.mjs'
 
 export const STAGGER_KEY_PREFIX = 'fork.test_stagger.'
 const PLATFORMS = new Set(['anthropic', 'openai'])
@@ -27,7 +28,11 @@ export const DEFAULT_STAGGER_CONFIG = Object.freeze({
   scope: 'all',
   vm_ids: [],
   model: '',
+  prompt_mode: 'single',
   prompt: '请只回复21',
+  prompt_pool: [],
+  dynamic_preset: 'pigeonhole_mix',
+  dynamic_when_unmatched: 'fail',
   max_tokens: 64,
   reasoning_effort: 'medium',
   skip_cooldown: true,
@@ -104,11 +109,34 @@ export function normalizeStaggerConfig(input = {}, platform = null) {
   const rawModel = String(input.model ?? DEFAULT_MODELS[plat])
     .trim()
     .slice(0, 200)
+  const promptMode = String(input.prompt_mode ?? DEFAULT_STAGGER_CONFIG.prompt_mode)
+    .trim()
+    .toLowerCase()
+  if (!PROMPT_MODES.includes(promptMode)) {
+    throw new TestReportError(`prompt_mode 须为 ${PROMPT_MODES.join(' / ')}`)
+  }
   const rawPrompt = String(input.prompt ?? DEFAULT_STAGGER_CONFIG.prompt)
     .trim()
     .slice(0, 16_000)
-  if (enabled && (!rawModel || !rawPrompt)) {
+  const promptPool = normalizePromptPool(input.prompt_pool)
+  const dynamicPreset = normalizeDynamicPreset(input.dynamic_preset ?? DEFAULT_STAGGER_CONFIG.dynamic_preset, {
+    fallback: DEFAULT_STAGGER_CONFIG.dynamic_preset,
+    strict: true,
+  })
+  const dynamicWhenUnmatched = String(input.dynamic_when_unmatched ?? DEFAULT_STAGGER_CONFIG.dynamic_when_unmatched)
+    .trim()
+    .toLowerCase()
+  if (!['pending', 'fail'].includes(dynamicWhenUnmatched)) {
+    throw new TestReportError('dynamic_when_unmatched 须为 pending 或 fail')
+  }
+  if (enabled && !rawModel) {
+    throw new TestReportError('启用错峰定时测试时请填写测试模型')
+  }
+  if (enabled && promptMode === 'single' && !rawPrompt) {
     throw new TestReportError('启用错峰定时测试时请填写测试模型与测试题')
+  }
+  if (enabled && promptMode === 'pool' && !promptPool.length) {
+    throw new TestReportError('题库模式至少需要配置 1 道测试题')
   }
 
   let maxTokens = DEFAULT_STAGGER_CONFIG.max_tokens
@@ -145,7 +173,11 @@ export function normalizeStaggerConfig(input = {}, platform = null) {
     scope,
     vm_ids: scope === 'selected' ? vmIds : [],
     model: rawModel || DEFAULT_MODELS[plat],
+    prompt_mode: promptMode,
     prompt: rawPrompt || DEFAULT_STAGGER_CONFIG.prompt,
+    prompt_pool: promptPool,
+    dynamic_preset: dynamicPreset,
+    dynamic_when_unmatched: dynamicWhenUnmatched,
     max_tokens: maxTokens,
     reasoning_effort: plat === 'openai' ? reasoningEffort : null,
     skip_cooldown: input.skip_cooldown !== false,
@@ -173,6 +205,7 @@ export class StaggerTestScheduler {
     probeCodexQuota = null,
     now = () => Date.now(),
     onTestError = null,
+    rng = Math.random,
   } = {}) {
     this.settingsFactory = typeof settings === 'function' ? settings : () => settings
     this.listVms = listVms
@@ -184,6 +217,7 @@ export class StaggerTestScheduler {
     this.probeCodexQuota = typeof probeCodexQuota === 'function' ? probeCodexQuota : null
     this.now = now
     this.onTestError = typeof onTestError === 'function' ? onTestError : null
+    this.rng = typeof rng === 'function' ? rng : Math.random
 
     this.ticker = null
     this.started = false
@@ -191,10 +225,26 @@ export class StaggerTestScheduler {
     this.running = new Set()
     this.lastTestedAt = new Map()
     this.lastSkipByVm = new Map()
+    this.lastPoolIndexByVm = new Map()
     /** vmId -> { dueAtMs, reason, text, isCodexQuota, ownerKey, platform, params } */
     this.deferredRetests = new Map()
     /** vmId -> consecutive transient truncation/execution retry count within cycle */
     this.transientRetryCounts = new Map()
+  }
+
+  _buildStaggerTestParams(plan, vmId) {
+    const resolved = resolveStaggerPrompt(plan, vmId, {
+      lastPoolIndexByVm: this.lastPoolIndexByVm,
+      rng: this.rng,
+    })
+    return {
+      model: plan.model,
+      prompt: resolved.prompt,
+      max_tokens: plan.max_tokens ?? null,
+      reasoning_effort: plan.reasoning_effort ?? null,
+      rule_override: resolved.rule_override,
+      prompt_meta: resolved.prompt_meta,
+    }
   }
 
   _settings() {
@@ -359,12 +409,8 @@ export class StaggerTestScheduler {
       }
       return {
         valid: true,
-        params: {
-          model: livePlan.model,
-          prompt: livePlan.prompt,
-          max_tokens: livePlan.max_tokens ?? null,
-          reasoning_effort: livePlan.reasoning_effort ?? null,
-        },
+        params: () => this._buildStaggerTestParams(livePlan, entry.vmId),
+        model: livePlan.model,
         jitterCfg: livePlan,
         retestOnRecovery: true,
       }
@@ -486,6 +532,18 @@ export class StaggerTestScheduler {
   }
 
   _transientRetryReason(savedReport, rawResult) {
+    const errCode = String(rawResult?.error?.code || '').toLowerCase()
+    const errMsg = String(rawResult?.error?.message || savedReport?.error || '').toLowerCase()
+    const status = Number(rawResult?.status ?? savedReport?.status ?? 0)
+    if (
+      errCode === 'invalid_prompt' ||
+      errCode === 'policy_blocked' ||
+      errCode === 'refusal_guard' ||
+      errMsg.includes('usage policy') ||
+      (status === 400 && (errMsg.includes('invalid prompt') || errMsg.includes('policy')))
+    ) {
+      return null
+    }
     if (savedReport && typeof savedReport === 'object' && savedReport.evaluation?.reason) {
       return TRANSIENT_EVAL_REASONS.has(savedReport.evaluation.reason) ? savedReport.evaluation.reason : null
     }
@@ -567,8 +625,9 @@ export class StaggerTestScheduler {
         this.transientRetryCounts.delete(entry.vmId)
         continue
       }
+      const liveModel = live.model || (typeof live.params === 'function' ? null : live.params?.model)
       let gate = this.admissionGate
-        ? await Promise.resolve(this.admissionGate(vm, live.params.model, now, { skipCooldown: true }))
+        ? await Promise.resolve(this.admissionGate(vm, liveModel, now, { skipCooldown: true }))
         : { runnable: true }
       if (gate.runnable && entry.isCodexQuota && isCodexVm(vm) && this.probeCodexQuota) {
         let probeOk = true
@@ -584,8 +643,9 @@ export class StaggerTestScheduler {
           this.deferredRetests.delete(entry.vmId)
           continue
         }
+        const refreshedModel = live.model || (typeof live.params === 'function' ? null : live.params?.model)
         gate = this.admissionGate
-          ? await Promise.resolve(this.admissionGate(vm, live.params.model, now, { skipCooldown: true }))
+          ? await Promise.resolve(this.admissionGate(vm, refreshedModel, now, { skipCooldown: true }))
           : { runnable: true }
         if (gate.runnable && !probeOk) {
           this.lastSkipByVm.set(entry.vmId, {
@@ -619,7 +679,8 @@ export class StaggerTestScheduler {
         continue
       }
       this.deferredRetests.delete(entry.vmId)
-      await this._executeTest(entry.vmId, live.params, now, {
+      const resolvedParams = typeof live.params === 'function' ? live.params() : live.params
+      await this._executeTest(entry.vmId, resolvedParams, now, {
         source: entry.source,
         ownerKey: entry.ownerKey,
         ownerUserId: entry.ownerUserId,
@@ -653,7 +714,10 @@ export class StaggerTestScheduler {
           .filter((vm) => this._configMatchesVm(entry, vm, tenantOwners))
           .filter((vm) => {
             if (this.deferredRetests.has(vm.id) || deferredSet.has(vm.id) || this.running.has(vm.id)) return false
-            const last = this.lastTestedAt.get(vm.id)
+            const skip = this.lastSkipByVm.get(vm.id)
+            const skipAt =
+              skip && skip.throttle !== false && skip.planRevision === entry.cfg.revision ? skip.atMs || 0 : 0
+            const last = Math.max(this.lastTestedAt.get(vm.id) || 0, skipAt)
             return !last || now - last >= intervalMs
           })
           .sort((a, b) => {
@@ -670,8 +734,15 @@ export class StaggerTestScheduler {
               this.admissionGate(vm, entry.cfg.model, now, { skipCooldown: entry.cfg.skip_cooldown !== false }),
             )
             if (!gate.runnable) {
-              this.lastSkipByVm.set(vm.id, { atMs: now, reason: gate.reason, text: gate.text || null })
-              if (gate.deferred && entry.cfg.retest_on_recovery !== false) {
+              const retestScheduled = Boolean(gate.deferred && entry.cfg.retest_on_recovery !== false)
+              this.lastSkipByVm.set(vm.id, {
+                atMs: now,
+                reason: gate.reason,
+                text: gate.text || null,
+                throttle: !retestScheduled,
+                planRevision: entry.cfg.revision || null,
+              })
+              if (retestScheduled) {
                 this.scheduleDeferred(vm.id, gate, entry.cfg, now, {
                   source: 'stagger',
                   ownerKey: entry.ownerKey,
@@ -679,29 +750,35 @@ export class StaggerTestScheduler {
                   planRevision: entry.cfg.revision,
                 })
               }
+              this.testReports?.recordSkip?.(
+                vm.id,
+                'scheduled',
+                {
+                  model: entry.cfg.model,
+                  prompt: entry.cfg.prompt_mode === 'dynamic' ? '' : entry.cfg.prompt,
+                  max_tokens: entry.cfg.max_tokens,
+                  reasoning_effort: entry.cfg.reasoning_effort,
+                  prompt_meta: {
+                    mode: entry.cfg.prompt_mode || 'static',
+                    ...(entry.cfg.dynamic_preset ? { family: entry.cfg.dynamic_preset } : {}),
+                  },
+                },
+                gate,
+                now,
+              )
               skipped.push({ vm_id: vm.id, reason: gate.reason })
               continue
             }
           }
           budget -= 1
-          await this._executeTest(
-            vm.id,
-            {
-              model: entry.cfg.model,
-              prompt: entry.cfg.prompt,
-              max_tokens: entry.cfg.max_tokens ?? null,
-              reasoning_effort: entry.cfg.reasoning_effort ?? null,
-            },
-            now,
-            {
-              source: 'stagger',
-              ownerKey: entry.ownerKey,
-              ownerUserId: vmOwnerId(vm),
-              planRevision: entry.cfg.revision,
-              jitterCfg: entry.cfg,
-              retestOnRecovery: entry.cfg.retest_on_recovery !== false,
-            },
-          )
+          await this._executeTest(vm.id, this._buildStaggerTestParams(entry.cfg, vm.id), now, {
+            source: 'stagger',
+            ownerKey: entry.ownerKey,
+            ownerUserId: vmOwnerId(vm),
+            planRevision: entry.cfg.revision,
+            jitterCfg: entry.cfg,
+            retestOnRecovery: entry.cfg.retest_on_recovery !== false,
+          })
           ran.push(vm.id)
         }
       }

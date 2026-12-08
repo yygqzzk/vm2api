@@ -8,6 +8,7 @@ import { patchVmRecord } from '../../vm/vm-registry.mjs'
 import { stopIdleCodexKernel } from '../../transport/codex-kernel-supervisor.mjs'
 import { applyScheduleOff, deriveScheduleFields } from '../../pool/schedule-state.mjs'
 import { reportOutcome, TestReportError } from './rules.mjs'
+import { staggerPlanHasPrompt, staggerPlanProvidesRule } from './prompt-pool.mjs'
 
 const PREFIX = 'fork_test_auto_schedule:'
 const keyFor = (id) => `${PREFIX}${id}`
@@ -119,11 +120,12 @@ export class TestAutoSchedule {
   blocked(id, policy) {
     const plan = this.plan(id)
     if (!plan?.enabled) return '请先启用定时测试；已停调的槽位不会因此自动放行'
-    if (!plan.model || !plan.prompt || (!plan.managed && (!plan.cron || !plan.timezone))) {
+    const hasPrompt = plan.managed ? staggerPlanHasPrompt(plan) : Boolean(plan.prompt)
+    if (!plan.model || !hasPrompt || (!plan.managed && (!plan.cron || !plan.timezone))) {
       return '定时测试计划不完整，请重新保存计划'
     }
-    if (!policy.pause_on.includes('error') && !this.rule(id).enabled)
-      return '请先启用内容判定规则，才能按待定或内容不通过停调'
+    const hasRule = this.rule(id).enabled || (plan.managed && staggerPlanProvidesRule(plan))
+    if (!policy.pause_on.includes('error') && !hasRule) return '请先启用内容判定规则，才能按待定或内容不通过停调'
     return null
   }
 
@@ -205,6 +207,7 @@ export class TestAutoSchedule {
   consume(record, generation) {
     const ignored = (reason) => ({ participating: false, reason, action: null })
     if (record.source !== 'scheduled') return ignored('manual_test')
+    if (record.skipped) return ignored('skipped')
     const { policy, state } = this.sync(record.vm_id)
     if (!policy.enabled) return ignored('disabled')
     if (generation !== state.generation) return ignored('stale_test')

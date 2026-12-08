@@ -57,10 +57,11 @@ import {
 
 const colors = {
   pass: 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-emerald-950',
-  pending: 'bg-amber-400 text-amber-950 dark:bg-amber-400',
-  fail: 'bg-rose-600 text-white dark:bg-rose-500 dark:text-rose-950',
+  warn: 'bg-amber-400 text-amber-950 dark:bg-amber-400',
+  error: 'bg-rose-600 text-white dark:bg-rose-500 dark:text-rose-950',
+  skipped: 'bg-muted text-muted-foreground border border-border',
 }
-const symbols = { pass: '✓', pending: '−', fail: '!' }
+const symbols = { pass: '✓', warn: '✕', error: '!', skipped: '−' }
 
 export function HistoryBlocks({
   items,
@@ -78,8 +79,9 @@ export function HistoryBlocks({
     >
       {items.map((item) => {
         const outcome = testOutcome(item)
-        const source =
-          item.source === 'manual'
+        const source = item.skipped
+          ? '跳过 · 不参与自动调度'
+          : item.source === 'manual'
             ? '手动 · 不参与自动调度'
             : item.source === 'scheduled'
               ? `定时 · ${item.participating ? '参与策略计数' : '未参与策略计数'}`
@@ -202,15 +204,19 @@ function HistoryPanel({
         ) : (
           <h4 className='text-sm font-medium'>最近测试</h4>
         )}
-        <div className='flex items-center gap-4 text-xs text-muted-foreground'>
+        <div className='flex flex-wrap items-center gap-3 text-xs text-muted-foreground'>
           <span>
-            <span className='text-emerald-600'>✓</span> 成功 / 通过
+            <span className='text-emerald-600'>✓</span> 测试通过
           </span>
           <span>
-            <span className='text-amber-600'>−</span> 待定
+            <span className='text-amber-600'>✕</span> 测试不通过 / 待定
           </span>
           <span>
-            <span className='text-rose-600'>!</span> 失败 / 不通过
+            <span className='text-rose-600'>!</span>{' '}
+            发送失败（额度/禁用/冷却/过载）
+          </span>
+          <span>
+            <span className='text-muted-foreground'>−</span> 已跳过
           </span>
           <Button
             size='icon'

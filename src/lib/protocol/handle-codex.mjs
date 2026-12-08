@@ -1273,7 +1273,7 @@ export async function handleCodexProtocol({
   }
 
   // Enforce pre-dispatch JEV BEFORE Rust `acquireNode` so blocked requests reserve zero slots.
-  if (!isTrustedGateDecision(preDispatchDecision || req?._preDispatchDecision) && settings) {
+  if (!isAdminDiagnostic && !isTrustedGateDecision(preDispatchDecision || req?._preDispatchDecision) && settings) {
     const riskState = await resolveRiskReposAsync({ settings, refusalGuards, refusalDevices, refusalSessions })
     const candidateAccounts = projectCandidateAccounts({
       projectRoot,

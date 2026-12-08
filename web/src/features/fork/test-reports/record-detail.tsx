@@ -15,24 +15,34 @@ import {
 
 export function ReportBody({ item }: { item: Report }) {
   const outcome = testOutcome({ ...item, rule_enabled: item.rule.enabled })
+  const isSkipped = Boolean(item.skipped || item.verdict === 'skipped')
   return (
     <div className='space-y-3 rounded-md border p-3 text-sm'>
       <p className='font-medium'>
         {item.vm_name} · {item.model} · {fmtExpiresAt(item.started_at)}
       </p>
       <p className='font-medium'>
-        {outcome.label} · {fmtMs(item.duration_ms)}
+        {outcome.label}
+        {isSkipped ? '' : ` · ${fmtMs(item.duration_ms)}`}
       </p>
       <p className='text-xs text-muted-foreground'>
-        调用{item.ok ? '成功' : '失败'}
-        {item.rule.enabled
-          ? ` · 内容${VERDICTS[item.verdict]} · ${REASONS[item.evaluation.reason]}`
-          : ' · 本次未启用匹配规则，仅判断调用是否成功'}
+        {isSkipped
+          ? `未发送请求 · ${item.skip_text || item.skip_reason || '槽位不满足测试准入条件'}`
+          : `发送${item.ok ? '成功' : '失败'}${
+              item.rule.enabled
+                ? ` · 测试${VERDICTS[item.verdict]} · ${REASONS[item.evaluation.reason] || item.evaluation.reason}`
+                : ' · 本次未启用匹配规则，仅判断发送是否成功'
+            }`}
       </p>
       {item.error ? (
         <p className='break-words text-destructive'>{item.error}</p>
       ) : null}
-      {item.text ? (
+      {isSkipped ? (
+        <p className='text-muted-foreground'>
+          本次未发起实际请求（{item.skip_reason || 'skipped'}
+          ），未消耗额度，也不计入自动停调计数。
+        </p>
+      ) : item.text ? (
         <pre className='max-h-64 overflow-auto rounded bg-muted p-3 font-sans break-words whitespace-pre-wrap'>
           {item.text}
         </pre>
