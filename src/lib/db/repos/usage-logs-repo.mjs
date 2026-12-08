@@ -9,9 +9,19 @@
  */
 
 import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { readAll, usagePoolEnabled } from '../sqlite-pool.mjs'
 import { sanitizePgParams, translateSqliteToPg } from '../pg/sql-compat.mjs'
-import { resetWatermarkBefore, runDashboardAggregation } from '../pg/dashboard-aggregator.mjs'
+import {
+  FABLE_PRED_SQL,
+  LIFETIME_ACCOUNT_SQL,
+  UNPRICED_PRED_SQL,
+  VALID_ISO_TS_SQL,
+  markDashboardUsageDirty,
+  readDashboardRollupStateAsync,
+  resetWatermarkBefore,
+  runDashboardAggregation,
+} from '../pg/dashboard-aggregator.mjs'
 import { USAGE_LOG_COLUMNS, usageLogToRow } from '../pg/pg-log-writer.mjs'
 import {
   archiveReferencedRefusalEvidence,
@@ -39,6 +49,7 @@ import {
   SLA_ERROR_PRED,
   SLA_SUCCESS_PRED,
   ownerPred,
+  ownerPredPg,
   PROMPT_TOKENS_SQL,
   TOTAL_TOKENS_SQL,
   totalTokens,
@@ -76,8 +87,209 @@ const DB_CREATED_AT_KEY = 'usage_logs_db_created_at'
 const PRUNED_THROUGH_KEY = 'usage_logs_pruned_through'
 const BILLING_STATS_CACHE_TTL_MS = 10_000
 const BILLING_BACKFILL_INTERVAL_MS = 60_000
-const LIFETIME_ACCOUNT_SQL = `COALESCE(NULLIF(usage_account_id, ''),
-  NULLIF(NULLIF(COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, '')), COALESCE(vm_id, '')), '—'))`
+const MAX_INLINE_ALIGNED_WINDOWS = 250
+const ROLLUP_HOUR_MS = 3_600_000
+
+function posSql(col) {
+  return `GREATEST(COALESCE(${col}, 0), 0)`
+}
+
+function buildAlignedWindowValuesCte(name, cols, rows, params, { pgNative = false } = {}) {
+  if (!rows.length) return null
+  const tuples = rows.map((row, idx) => {
+    const placeholders = row.map((val) => {
+      params.push(val)
+      const ph = pgNative ? `$${params.length}` : '?'
+      return idx === 0 ? `CAST(${ph} AS TEXT)` : ph
+    })
+    return `(${placeholders.join(', ')})`
+  })
+  return `${name}(${cols.join(', ')}) AS MATERIALIZED (VALUES ${tuples.join(', ')})`
+}
+
+function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now, pgNative = false, params = null }) {
+  const list = Array.isArray(accountWindows) ? accountWindows : []
+  const exactRules = []
+  const exactSeen = new Set()
+  const accRules = []
+  const accSeen = new Set()
+  const vmRules = []
+  const vmSeen = new Set()
+  const boundaryInstantsMs = []
+  const fiveHMs = Date.parse(fiveHStart)
+  const sevenDMs = Date.parse(sevenDStart)
+  let hasCustomW5 = false
+  let hasCustomW7 = false
+  let hasCustomFable = false
+
+  for (const w of list) {
+    const w5Ms = extraWindowSince(w?.reset_5h, WINDOW_5H_MS, now) ?? fiveHMs
+    const w7Ms = extraWindowSince(w?.reset_7d, WINDOW_7D_MS, now) ?? sevenDMs
+    const wfMs = w?.reset_7d_oi ? (extraWindowSince(w.reset_7d_oi, WINDOW_7D_MS, now) ?? sevenDMs) : null
+    const w5 = new Date(w5Ms).toISOString()
+    const w7 = new Date(w7Ms).toISOString()
+    const wf = wfMs != null ? new Date(wfMs).toISOString() : null
+    boundaryInstantsMs.push(w5Ms, w7Ms)
+    if (wfMs != null) boundaryInstantsMs.push(wfMs)
+    if (w5 !== fiveHStart) hasCustomW5 = true
+    if (w7 !== sevenDStart) hasCustomW7 = true
+    if (wf != null) hasCustomFable = true
+
+    const acc = w?.account_id || ''
+    const vm = w?.vm_id || ''
+    const exactKey = `${acc}\0${vm}`
+    if (!exactSeen.has(exactKey)) {
+      exactSeen.add(exactKey)
+      exactRules.push([acc, vm, w5, w7, wf])
+    }
+    if (acc && !accSeen.has(acc)) {
+      accSeen.add(acc)
+      accRules.push([acc, w5, w7, wf])
+    }
+    if (vm && !vmSeen.has(vm)) {
+      vmSeen.add(vm)
+      vmRules.push([vm, w5, w7, wf])
+    }
+  }
+
+  const pushTextParam = (target, val) => {
+    target.push(val)
+    return pgNative ? `CAST($${target.length} AS TEXT)` : 'CAST(? AS TEXT)'
+  }
+
+  if (!hasCustomW5 && !hasCustomW7 && !hasCustomFable) {
+    const w5Target = pgNative && params ? params : []
+    const w7Target = pgNative && params ? params : []
+    return {
+      ctes: [],
+      joins: [],
+      cteParams: [],
+      w5Expr: pushTextParam(w5Target, fiveHStart),
+      w5Params: pgNative && params ? [] : w5Target,
+      w7Expr: pushTextParam(w7Target, sevenDStart),
+      w7Params: pgNative && params ? [] : w7Target,
+      wfExpr: null,
+      wantFable: false,
+      boundaryInstantsMs,
+    }
+  }
+
+  const ctes = []
+  const joins = []
+  const cteParams = pgNative && params ? params : []
+  const exactCte = buildAlignedWindowValuesCte('win_exact', ['acc', 'vm', 'w5', 'w7', 'wf'], exactRules, cteParams, {
+    pgNative,
+  })
+  if (exactCte) {
+    ctes.push(exactCte)
+    joins.push("LEFT JOIN win_exact we ON we.acc = base.account_id AND we.vm = COALESCE(base.vm_id, '')")
+  }
+  const accCte = buildAlignedWindowValuesCte('win_acc', ['acc', 'w5', 'w7', 'wf'], accRules, cteParams, { pgNative })
+  if (accCte) {
+    ctes.push(accCte)
+    joins.push('LEFT JOIN win_acc wa ON wa.acc = base.account_id')
+  }
+  const vmCte = buildAlignedWindowValuesCte('win_vm', ['vm', 'w5', 'w7', 'wf'], vmRules, cteParams, { pgNative })
+  if (vmCte) {
+    ctes.push(vmCte)
+    joins.push('LEFT JOIN win_vm wv ON wv.vm = base.vm_id')
+  }
+
+  const w5Target = pgNative && params ? params : []
+  const w7Target = pgNative && params ? params : []
+  const w5Fallback = pushTextParam(w5Target, fiveHStart)
+  const w7Fallback = pushTextParam(w7Target, sevenDStart)
+  const w5Parts = [exactCte && 'we.w5', accCte && 'wa.w5', vmCte && 'wv.w5', w5Fallback].filter(Boolean)
+  const w7Parts = [exactCte && 'we.w7', accCte && 'wa.w7', vmCte && 'wv.w7', w7Fallback].filter(Boolean)
+  const wfBranches = [
+    exactCte && 'WHEN we.w5 IS NOT NULL THEN we.wf',
+    accCte && 'WHEN wa.w5 IS NOT NULL THEN wa.wf',
+    vmCte && 'WHEN wv.w5 IS NOT NULL THEN wv.wf',
+  ].filter(Boolean)
+
+  return {
+    ctes,
+    joins,
+    cteParams: pgNative && params ? [] : cteParams,
+    w5Expr: `COALESCE(${w5Parts.join(', ')})`,
+    w5Params: pgNative && params ? [] : w5Target,
+    w7Expr: `COALESCE(${w7Parts.join(', ')})`,
+    w7Params: pgNative && params ? [] : w7Target,
+    wfExpr: hasCustomFable ? `CASE ${wfBranches.join(' ')} ELSE CAST(NULL AS TEXT) END` : null,
+    wantFable: hasCustomFable,
+    boundaryInstantsMs,
+  }
+}
+
+function rollupBucketColumnsSql(prefix, filterExpr, { clampPositive = false, sumReqCount = false } = {}) {
+  const num = (col) => (clampPositive ? `GREATEST(${col}, 0)` : col)
+  const reqExpr = sumReqCount
+    ? `COALESCE(SUM(req_count) FILTER (WHERE ${filterExpr}), 0)`
+    : `COUNT(*) FILTER (WHERE ${filterExpr})`
+  return `
+      ${reqExpr} AS ${prefix}_requests,
+      COALESCE(SUM(is_success) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_success,
+      COALESCE(SUM(is_error) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_errors,
+      COALESCE(SUM(${num('input_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_input_tokens,
+      COALESCE(SUM(${num('output_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_output_tokens,
+      COALESCE(SUM(${num('cache_read_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_read_tokens,
+      COALESCE(SUM(${num('cache_creation_tokens')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_creation_tokens,
+      COALESCE(SUM(prompt_tokens) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_prompt_tokens,
+      COALESCE(SUM(${num('input_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_input_cost,
+      COALESCE(SUM(${num('output_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_output_cost,
+      COALESCE(SUM(${num('cache_read_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_read_cost,
+      COALESCE(SUM(${num('cache_creation_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_cache_creation_cost,
+      COALESCE(SUM(${num('total_cost')}) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_total_cost,
+      COALESCE(SUM(is_unpriced) FILTER (WHERE ${filterExpr}), 0) AS ${prefix}_unpriced`
+}
+
+function readRollupBucket(row, prefix, { roundCosts = false, emptyWithoutPrompt = false } = {}) {
+  const requests = Number(row?.[`${prefix}_requests`] || 0)
+  if (emptyWithoutPrompt && requests === 0) {
+    return { ...emptyCostBucket(), unpriced: 0 }
+  }
+  const costVal = (key) => {
+    const n = Number(row?.[`${prefix}_${key}`] || 0)
+    return roundCosts ? round8(n) : n
+  }
+  return {
+    requests,
+    success: Number(row?.[`${prefix}_success`] || 0),
+    errors: Number(row?.[`${prefix}_errors`] || 0),
+    input_tokens: Number(row?.[`${prefix}_input_tokens`] || 0),
+    output_tokens: Number(row?.[`${prefix}_output_tokens`] || 0),
+    cache_read_tokens: Number(row?.[`${prefix}_cache_read_tokens`] || 0),
+    cache_creation_tokens: Number(row?.[`${prefix}_cache_creation_tokens`] || 0),
+    prompt_tokens: Number(row?.[`${prefix}_prompt_tokens`] || 0),
+    input_cost: costVal('input_cost'),
+    output_cost: costVal('output_cost'),
+    cache_read_cost: costVal('cache_read_cost'),
+    cache_creation_cost: costVal('cache_creation_cost'),
+    total_cost: costVal('total_cost'),
+    unpriced: Number(row?.[`${prefix}_unpriced`] || 0),
+  }
+}
+
+function mergeCostBucketPair(a, b, { roundCosts = false, emptyWithoutPrompt = false } = {}) {
+  if (!a) return b
+  if (!b) return a
+  const requests = Number(a.requests || 0) + Number(b.requests || 0)
+  if (emptyWithoutPrompt && requests === 0) {
+    return { ...emptyCostBucket(), unpriced: 0 }
+  }
+  const merged = {
+    ...sumCostBuckets([a, b]),
+    unpriced: Number(a.unpriced || 0) + Number(b.unpriced || 0),
+  }
+  if (roundCosts) {
+    merged.input_cost = round8(merged.input_cost)
+    merged.output_cost = round8(merged.output_cost)
+    merged.cache_read_cost = round8(merged.cache_read_cost)
+    merged.cache_creation_cost = round8(merged.cache_creation_cost)
+    merged.total_cost = round8(merged.total_cost)
+  }
+  return merged
+}
 
 function billingStatsCacheKey(accountWindows) {
   if (!Array.isArray(accountWindows) || accountWindows.length === 0) return 'rolling'
@@ -277,13 +489,18 @@ function summarizeLatency(values) {
 }
 
 export class UsageLogsRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool
     // Panel endpoints request the same expensive billing snapshot several times
     // during one refresh. Keep this cache repository-local so it never affects
     // request accounting or persists across processes.
     this._billingStatsCache = new Map()
+    this._billingStatsInflight = new Map()
     this._billingBackfillAt = 0
+    this._billingBackfillInflight = null
+    this._coverageMetaCache = { schemaRow: undefined, originRow: null, prunedRow: null, fetchedAt: 0 }
+    this._coverageMetaGen = 0
     this._insert = db.prepare(`
       INSERT INTO usage_logs (${SUMMARY_COLUMNS.join(', ')})
       VALUES (${SUMMARY_COLUMNS.map(() => '?').join(', ')})
@@ -342,6 +559,22 @@ export class UsageLogsRepo {
       .prepare(`SELECT 1 AS ok FROM usage_logs WHERE status >= 200 AND status < 300 ${where} LIMIT 1`)
       .get(...own.params)
     return !!row
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
+  }
+
+  async hasSuccessfulRequestAsync({ owner_user_id = null } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.hasSuccessfulRequest({ owner_user_id })
+    const own = ownerPredPg(owner_user_id, 1)
+    const where = own.sql ? `AND ${own.sql}` : ''
+    const { rows } = await pgPool.query(
+      `SELECT 1 AS ok FROM usage_logs WHERE status >= 200 AND status < 300 ${where} LIMIT 1`,
+      own.params,
+    )
+    return rows.length > 0
   }
 
   belongsToOwner(requestId, ownerUserId) {
@@ -605,7 +838,7 @@ export class UsageLogsRepo {
    * Aggregate stats bucketed by day or hour (dashboard/usage charts).
    * @returns {Array<{bucket, requests, errors, input_tokens, output_tokens, avg_duration_ms}>}
    */
-  aggregate({ since = null, until = null, bucket = 'day', owner_user_id = null } = {}) {
+  _aggregateQueryParts({ since = null, until = null, bucket = 'day', owner_user_id = null } = {}) {
     const fmt = bucket === 'hour' ? '%Y-%m-%dT%H:00' : '%Y-%m-%d'
     const { cond, params } = timeCond(since, until)
     const own = ownerPred(owner_user_id)
@@ -615,8 +848,14 @@ export class UsageLogsRepo {
       where = where ? `${where} AND ${own.sql}` : `WHERE ${own.sql}`
       allParams.push(...own.params)
     }
-    return this.db
-      .prepare(`
+    const isPg = this.db?.engine === 'postgres'
+    const avgDurationSql = isPg
+      ? 'TRUNC(AVG(duration_ms))::bigint AS avg_duration_ms'
+      : 'CAST(AVG(duration_ms) AS INTEGER) AS avg_duration_ms'
+    const avgFirstTokenSql = isPg
+      ? 'TRUNC(AVG(first_token_ms))::bigint AS avg_first_token_ms'
+      : 'CAST(AVG(first_token_ms) AS INTEGER) AS avg_first_token_ms'
+    const sql = `
       SELECT strftime('${fmt}', created_at) AS bucket,
              COUNT(*) AS requests,
              SUM(CASE WHEN ${ERROR_PRED} THEN 1 ELSE 0 END) AS errors,
@@ -626,12 +865,42 @@ export class UsageLogsRepo {
              COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
              COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
              COALESCE(SUM(total_cost), 0) AS total_cost,
-             CAST(AVG(duration_ms) AS INTEGER) AS avg_duration_ms,
-             CAST(AVG(first_token_ms) AS INTEGER) AS avg_first_token_ms
+             ${avgDurationSql},
+             ${avgFirstTokenSql}
       FROM usage_logs ${where}
       GROUP BY bucket ORDER BY bucket
-    `)
-      .all(...allParams)
+    `
+    return { sql, params: allParams }
+  }
+
+  aggregate(opts = {}) {
+    const { sql, params } = this._aggregateQueryParts(opts)
+    return this.db.prepare(sql).all(...params)
+  }
+
+  async aggregateAsync(opts = {}, { pgPool = null } = {}) {
+    const { sql, params } = this._aggregateQueryParts(opts)
+    let rows
+    if (this.db?.engine === 'postgres' && pgPool && typeof pgPool.query === 'function') {
+      const translated = translateSqliteToPg(sql)
+      const res = await pgPool.query(translated.sql, sanitizePgParams(params))
+      rows = res?.rows || []
+    } else {
+      rows = await this._readRowsAsync(sql, params)
+    }
+    return (rows || []).map((r) => ({
+      bucket: r.bucket,
+      requests: Number(r.requests || 0),
+      errors: Number(r.errors || 0),
+      input_tokens: Number(r.input_tokens || 0),
+      output_tokens: Number(r.output_tokens || 0),
+      cache_read_tokens: Number(r.cache_read_tokens || 0),
+      cache_creation_tokens: Number(r.cache_creation_tokens || 0),
+      prompt_tokens: Number(r.prompt_tokens || 0),
+      total_cost: Number(r.total_cost || 0),
+      avg_duration_ms: r.avg_duration_ms == null ? null : Math.trunc(Number(r.avg_duration_ms)),
+      avg_first_token_ms: r.avg_first_token_ms == null ? null : Math.trunc(Number(r.avg_first_token_ms)),
+    }))
   }
 
   /** Grand totals (dashboard db_totals). */
@@ -829,6 +1098,255 @@ export class UsageLogsRepo {
     }
   }
 
+  async _applyPgRepriceUpdatesAsync(pool, updates, { writeActualCost = false, onlyNullPricing = false } = {}) {
+    if (!updates.length) return 0
+    // Sort by primary key `id` to keep lock acquisition order deterministic and prevent PG 40P01 deadlocks.
+    updates.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    const ids = []
+    const inputCosts = []
+    const outputCosts = []
+    const cacheReadCosts = []
+    const cacheCreationCosts = []
+    const webSearchCosts = []
+    const imageCosts = []
+    const advisorCosts = []
+    const totalCosts = []
+    const actualCosts = []
+    const pricingModels = []
+    const priceSources = []
+    const priceVersions = []
+    const longContexts = []
+    for (const u of updates) {
+      ids.push(u.id)
+      inputCosts.push(u.input_cost)
+      outputCosts.push(u.output_cost)
+      cacheReadCosts.push(u.cache_read_cost)
+      cacheCreationCosts.push(u.cache_creation_cost)
+      webSearchCosts.push(u.web_search_cost)
+      imageCosts.push(u.image_cost)
+      advisorCosts.push(u.advisor_cost)
+      totalCosts.push(u.total_cost)
+      if (writeActualCost) actualCosts.push(u.actual_cost ?? null)
+      pricingModels.push(u.pricing_model)
+      priceSources.push(u.price_source)
+      priceVersions.push(u.price_version)
+      longContexts.push(u.long_context)
+    }
+    const whereExtra = onlyNullPricing ? ' AND u.pricing_model IS NULL' : ''
+    if (writeActualCost) {
+      const res = await pool.query(
+        `
+          UPDATE usage_logs AS u
+             SET input_cost = v.input_cost,
+                 output_cost = v.output_cost,
+                 cache_read_cost = v.cache_read_cost,
+                 cache_creation_cost = v.cache_creation_cost,
+                 web_search_cost = v.web_search_cost,
+                 image_cost = v.image_cost,
+                 advisor_cost = v.advisor_cost,
+                 total_cost = v.total_cost,
+                 actual_cost = v.actual_cost,
+                 pricing_model = v.pricing_model,
+                 price_source = v.price_source,
+                 price_version = v.price_version,
+                 long_context = v.long_context
+            FROM UNNEST(
+              $1::text[],
+              $2::double precision[],
+              $3::double precision[],
+              $4::double precision[],
+              $5::double precision[],
+              $6::double precision[],
+              $7::double precision[],
+              $8::double precision[],
+              $9::double precision[],
+              $10::double precision[],
+              $11::text[],
+              $12::text[],
+              $13::text[],
+              $14::integer[]
+            ) AS v(
+              id,
+              input_cost,
+              output_cost,
+              cache_read_cost,
+              cache_creation_cost,
+              web_search_cost,
+              image_cost,
+              advisor_cost,
+              total_cost,
+              actual_cost,
+              pricing_model,
+              price_source,
+              price_version,
+              long_context
+            )
+           WHERE u.id = v.id${whereExtra}
+        `,
+        [
+          ids,
+          inputCosts,
+          outputCosts,
+          cacheReadCosts,
+          cacheCreationCosts,
+          webSearchCosts,
+          imageCosts,
+          advisorCosts,
+          totalCosts,
+          actualCosts,
+          pricingModels,
+          priceSources,
+          priceVersions,
+          longContexts,
+        ],
+      )
+      return Number(res?.rowCount || 0)
+    }
+    const res = await pool.query(
+      `
+          UPDATE usage_logs AS u
+             SET input_cost = v.input_cost,
+                 output_cost = v.output_cost,
+                 cache_read_cost = v.cache_read_cost,
+                 cache_creation_cost = v.cache_creation_cost,
+                 web_search_cost = v.web_search_cost,
+                 image_cost = v.image_cost,
+                 advisor_cost = v.advisor_cost,
+                 total_cost = v.total_cost,
+                 pricing_model = v.pricing_model,
+                 price_source = v.price_source,
+                 price_version = v.price_version,
+                 long_context = v.long_context
+            FROM UNNEST(
+              $1::text[],
+              $2::double precision[],
+              $3::double precision[],
+              $4::double precision[],
+              $5::double precision[],
+              $6::double precision[],
+              $7::double precision[],
+              $8::double precision[],
+              $9::double precision[],
+              $10::text[],
+              $11::text[],
+              $12::text[],
+              $13::integer[]
+            ) AS v(
+              id,
+              input_cost,
+              output_cost,
+              cache_read_cost,
+              cache_creation_cost,
+              web_search_cost,
+              image_cost,
+              advisor_cost,
+              total_cost,
+              pricing_model,
+              price_source,
+              price_version,
+              long_context
+            )
+           WHERE u.id = v.id${whereExtra}
+        `,
+      [
+        ids,
+        inputCosts,
+        outputCosts,
+        cacheReadCosts,
+        cacheCreationCosts,
+        webSearchCosts,
+        imageCosts,
+        advisorCosts,
+        totalCosts,
+        pricingModels,
+        priceSources,
+        priceVersions,
+        longContexts,
+      ],
+    )
+    return Number(res?.rowCount || 0)
+  }
+
+  /**
+   * Non-blocking singleflight cost backfill for `pricing_model IS NULL` rows on PostgreSQL.
+   * Uses native async `pgPool` + id-sorted `UNNEST` batch `UPDATE` (zero `Atomics.wait`),
+   * rewinds the dashboard aggregation watermark when rows change, and invalidates billing cache.
+   */
+  backfillMissingCostsAsync({ limit = 4000, pgPool = null, awaitAggregation = false, invalidateCache = false } = {}) {
+    if (this._billingBackfillInflight) return this._billingBackfillInflight
+    const promise = (async () => {
+      const isPg = this.db?.engine === 'postgres'
+      const pool = pgPool || (isPg ? this._resolvePgPool() : null)
+      if (!isPg || !pool || typeof pool.query !== 'function') {
+        return this.backfillMissingCosts({ limit })
+      }
+      const cap = Math.max(1, Math.min(20000, Number(limit) || 4000))
+      const res = await pool.query(
+        `
+        SELECT id, created_at, model, upstream_model, requested_model,
+               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+               cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
+               rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
+               advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
+               web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
+               price_source, price_version, long_context
+        FROM usage_logs
+        WHERE pricing_model IS NULL
+        LIMIT $1
+        `,
+        [cap],
+      )
+      const rows = res?.rows || []
+      if (!rows.length) return 0
+      const batch = this._computeRepriceBatch(rows, { writeActualCost: true })
+      if (batch.updates.length) {
+        const updatedIds = new Set(batch.updates.map((u) => u.id))
+        let minCreatedMs = Infinity
+        let hasInvalidTs = false
+        for (const r of rows) {
+          if (!updatedIds.has(String(r.id))) continue
+          const ms = Date.parse(String(r.created_at || ''))
+          if (!Number.isFinite(ms)) {
+            hasInvalidTs = true
+            break
+          }
+          if (ms < minCreatedMs) minCreatedMs = ms
+        }
+        const affected = await this._applyPgRepriceUpdatesAsync(pool, batch.updates, {
+          writeActualCost: true,
+          onlyNullPricing: true,
+        })
+        if (affected > 0) {
+          const rewindIso = hasInvalidTs || !Number.isFinite(minCreatedMs) ? null : new Date(minCreatedMs).toISOString()
+          await resetWatermarkBefore(pool, rewindIso).catch(() => {})
+          markDashboardUsageDirty()
+          if (invalidateCache) this.invalidateBillingCache()
+          if (awaitAggregation) {
+            await runDashboardAggregation(pool).catch(() => {})
+          }
+        }
+      }
+      return batch.rows
+    })().finally(() => {
+      if (this._billingBackfillInflight === promise) {
+        this._billingBackfillInflight = null
+      }
+    })
+    this._billingBackfillInflight = promise
+    return promise
+  }
+
+  _scheduleBillingBackfillAsync(cacheNow = Date.now()) {
+    if (cacheNow - this._billingBackfillAt < BILLING_BACKFILL_INTERVAL_MS) return null
+    if (this._billingBackfillInflight) return this._billingBackfillInflight
+    if (this.db?.engine !== 'postgres') return null
+    const pool = this._resolvePgPool()
+    if (!pool || typeof pool.query !== 'function') return null
+    this._billingBackfillAt = cacheNow
+    const task = this.backfillMissingCostsAsync({ pgPool: pool }).catch(() => 0)
+    return task
+  }
+
   /**
    * Fill official cost on rows that predate the billing columns, re-pricing with the
    * stored service_tier / speed. Rows the pricer cannot price are marked 'unpriced'
@@ -984,98 +1502,7 @@ export class UsageLogsRepo {
 
       const part = this._computeRepriceBatch(rows, { writeActualCost: false })
       if (part.updates.length) {
-        // Sort by primary key `id` to keep lock acquisition order deterministic and prevent PG 40P01 deadlocks.
-        part.updates.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-        const ids = []
-        const inputCosts = []
-        const outputCosts = []
-        const cacheReadCosts = []
-        const cacheCreationCosts = []
-        const webSearchCosts = []
-        const imageCosts = []
-        const advisorCosts = []
-        const totalCosts = []
-        const pricingModels = []
-        const priceSources = []
-        const priceVersions = []
-        const longContexts = []
-        for (const u of part.updates) {
-          ids.push(u.id)
-          inputCosts.push(u.input_cost)
-          outputCosts.push(u.output_cost)
-          cacheReadCosts.push(u.cache_read_cost)
-          cacheCreationCosts.push(u.cache_creation_cost)
-          webSearchCosts.push(u.web_search_cost)
-          imageCosts.push(u.image_cost)
-          advisorCosts.push(u.advisor_cost)
-          totalCosts.push(u.total_cost)
-          pricingModels.push(u.pricing_model)
-          priceSources.push(u.price_source)
-          priceVersions.push(u.price_version)
-          longContexts.push(u.long_context)
-        }
-        await pool.query(
-          `
-          UPDATE usage_logs AS u
-             SET input_cost = v.input_cost,
-                 output_cost = v.output_cost,
-                 cache_read_cost = v.cache_read_cost,
-                 cache_creation_cost = v.cache_creation_cost,
-                 web_search_cost = v.web_search_cost,
-                 image_cost = v.image_cost,
-                 advisor_cost = v.advisor_cost,
-                 total_cost = v.total_cost,
-                 pricing_model = v.pricing_model,
-                 price_source = v.price_source,
-                 price_version = v.price_version,
-                 long_context = v.long_context
-            FROM UNNEST(
-              $1::text[],
-              $2::double precision[],
-              $3::double precision[],
-              $4::double precision[],
-              $5::double precision[],
-              $6::double precision[],
-              $7::double precision[],
-              $8::double precision[],
-              $9::double precision[],
-              $10::text[],
-              $11::text[],
-              $12::text[],
-              $13::integer[]
-            ) AS v(
-              id,
-              input_cost,
-              output_cost,
-              cache_read_cost,
-              cache_creation_cost,
-              web_search_cost,
-              image_cost,
-              advisor_cost,
-              total_cost,
-              pricing_model,
-              price_source,
-              price_version,
-              long_context
-            )
-           WHERE u.id = v.id
-        `,
-          [
-            ids,
-            inputCosts,
-            outputCosts,
-            cacheReadCosts,
-            cacheCreationCosts,
-            webSearchCosts,
-            imageCosts,
-            advisorCosts,
-            totalCosts,
-            pricingModels,
-            priceSources,
-            priceVersions,
-            longContexts,
-          ],
-        )
+        await this._applyPgRepriceUpdatesAsync(pool, part.updates, { writeActualCost: false })
       }
 
       out.rows += part.rows
@@ -1389,6 +1816,90 @@ export class UsageLogsRepo {
     return { items: page, has_more: hasMore, next: hasMore ? { created_at: last.created_at, id: last.id } : null }
   }
 
+  async keyUsagePeriodsAsync({ apiKeyId, periods = [] } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.keyUsagePeriods({ apiKeyId, periods })
+    const list = periods
+      .map((p) => ({ name: String(p.name), since: new Date(p.since).toISOString() }))
+      .sort((a, b) => b.since.localeCompare(a.since))
+    if (!apiKeyId || !list.length) return {}
+    const params = []
+    const bands = list
+      .map((p, i) => {
+        params.push(p.since)
+        return `WHEN created_at >= $${params.length} THEN ${i}`
+      })
+      .join(' ')
+    params.push(apiKeyId)
+    const keyIdx = params.length
+    params.push(list[list.length - 1].since)
+    const earliestIdx = params.length
+    const { rows } = await pgPool.query(
+      `SELECT ${CLIENT_MODEL_SQL} AS model,
+              CASE ${bands} END AS band,
+              COUNT(*) AS requests,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+              COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+              COALESCE(SUM(actual_cost), 0) AS cost
+       FROM usage_logs
+       WHERE api_key_id = $${keyIdx} AND created_at >= $${earliestIdx}
+       GROUP BY 1, 2`,
+      params,
+    )
+    const out = {}
+    list.forEach((period, i) => {
+      const total = { since: period.since, ...emptyKeyUsage(), models: [] }
+      const byModel = new Map()
+      for (const row of rows) {
+        if (Number(row.band) > i) continue
+        addKeyUsage(total, row)
+        const name = row.model ?? null
+        if (!byModel.has(name)) byModel.set(name, { model: name, ...emptyKeyUsage() })
+        addKeyUsage(byModel.get(name), row)
+      }
+      total.models = [...byModel.values()]
+        .sort((a, b) => b.cost - a.cost || b.requests - a.requests)
+        .slice(0, KEY_SELF_MODELS)
+      out[period.name] = total
+    })
+    return out
+  }
+
+  async keyRecentRequestsAsync({ apiKeyId, limit = 20, before = null } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.keyRecentRequests({ apiKeyId, limit, before })
+    if (!apiKeyId) return { items: [], has_more: false, next: null }
+    const n = Math.max(1, Math.min(KEY_SELF_RECENT_MAX, Math.floor(Number(limit)) || 20))
+    const params = [apiKeyId]
+    const where = ['api_key_id = $1']
+    if (before?.created_at && before.id) {
+      params.push(before.created_at)
+      const tsIdx = params.length
+      params.push(before.id)
+      const idIdx = params.length
+      where.push(`created_at <= $${tsIdx}`, `(created_at < $${tsIdx} OR (created_at = $${tsIdx} AND id < $${idIdx}))`)
+    } else if (before?.created_at) {
+      params.push(before.created_at)
+      where.push(`created_at < $${params.length}`)
+    }
+    params.push(n + 1)
+    const { rows } = await pgPool.query(
+      `SELECT id, request_id, created_at, ${CLIENT_MODEL_SQL} AS model, status, error_code,
+              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, actual_cost, duration_ms
+       FROM usage_logs
+       WHERE ${where.join(' AND ')}
+       ORDER BY created_at DESC, id DESC
+       LIMIT $${params.length}`,
+      params,
+    )
+    const page = rows.slice(0, n)
+    const last = page[page.length - 1]
+    const hasMore = rows.length > n
+    return { items: page, has_more: hasMore, next: hasMore ? { created_at: last.created_at, id: last.id } : null }
+  }
+
   _usageWindow({ vmId = null, apiKeyId = null, days = 30, rankExpr, rankKey, rankLimit = 8 } = {}) {
     const empty = { days: 0, since: null, history: [], models: [], [rankKey]: [] }
     if (!vmId && !apiKeyId) return empty
@@ -1547,8 +2058,10 @@ export class UsageLogsRepo {
   /** Clear in-process billing snapshot cache and related DashboardCache namespaces. */
   invalidateBillingCache() {
     this._billingStatsCache.clear()
+    this._coverageMetaGen += 1
+    this._coverageMetaCache = { schemaRow: undefined, originRow: null, prunedRow: null, fetchedAt: 0 }
     getCacheRuntime()
-      .dashboard.invalidateNamespaces(['panel', 'stats', 'stats-filtered', 'overview', 'logs-summary'])
+      .dashboard.invalidateNamespaces(['billing-stats', 'panel', 'stats', 'stats-filtered', 'overview', 'logs-summary'])
       .catch(() => {})
   }
 
@@ -1560,21 +2073,19 @@ export class UsageLogsRepo {
   }
 
   async _readRowsAsync(sql, params = []) {
-    if (isDbOpen() && this.db === getDb()) {
-      if (this.db?.engine === 'postgres') {
-        const pgPool = getPgPool()
-        if (pgPool) {
-          const translated = translateSqliteToPg(sql)
-          if (translated.special?.kind === 'noop') return []
-          if (translated.special?.kind === 'static') return translated.special.rows
-          const res = await pgPool.query(translated.sql, sanitizePgParams(params))
-          return res.rows
-        }
-      } else if (usagePoolEnabled()) {
-        try {
-          return await readAll(sql, params)
-        } catch {}
+    if (this.db?.engine === 'postgres') {
+      const pgPool = this._resolvePgPool()
+      if (pgPool) {
+        const translated = translateSqliteToPg(sql)
+        if (translated.special?.kind === 'noop') return []
+        if (translated.special?.kind === 'static') return translated.special.rows
+        const res = await pgPool.query(translated.sql, sanitizePgParams(params))
+        return res.rows
       }
+    } else if (isDbOpen() && this.db === getDb() && usagePoolEnabled()) {
+      try {
+        return await readAll(sql, params)
+      } catch {}
     }
     return this.db.prepare(sql).all(...params)
   }
@@ -1619,41 +2130,481 @@ export class UsageLogsRepo {
 
   /**
    * Non-blocking async billingStats with DashboardCache SWR (15s fresh / 60s hard TTL)
-   * + singleflight coalescing. Runs heavy queries natively async on `pg.Pool` in PG mode
-   * or off-main-thread via `readAll` in pooled SQLite mode.
+   * in a dedicated `billing-stats` namespace (isolated from routine `panel` metadata
+   * invalidations like `accounts`/`settings`/`credential_lifecycles`) plus in-process
+   * singleflight coalescing (even under `bypass=true` refresh storms).
    */
   async billingStatsAsync(opts = {}) {
     const { accountWindows = null, now = Date.now(), bypass = false } = opts
     const cacheable = !Object.hasOwn(opts, 'now')
     const key = billingStatsCacheKey(accountWindows)
-    const load = async () => {
-      const cacheNow = Date.now()
-      if (cacheNow - this._billingBackfillAt >= BILLING_BACKFILL_INTERVAL_MS) {
-        this._billingBackfillAt = cacheNow
-        try {
-          const pending = await this._readRowAsync('SELECT 1 AS ok FROM usage_logs WHERE pricing_model IS NULL LIMIT 1')
-          if (pending) this.backfillMissingCosts()
-        } catch {}
-      }
-      const value = await this._computeBillingStatsAsync({ accountWindows, now: cacheable ? Date.now() : now })
-      if (cacheable) {
-        if (this._billingStatsCache.size > 32) {
-          const cleanNow = Date.now()
-          for (const [cacheKey, entry] of this._billingStatsCache) {
-            if (entry.expires_at <= cleanNow) this._billingStatsCache.delete(cacheKey)
+    const inflightKey = `${this._cacheScope()}:${key}`
+    const runSingleflightLoad = () => {
+      const existing = cacheable ? this._billingStatsInflight.get(inflightKey) : null
+      if (existing) return existing
+      const promise = (async () => {
+        // Trigger historical NULL-pricing repair off the synchronous GET path via detached
+        // singleflight async PG update (zero Atomics.wait / zero added GET latency).
+        void this._scheduleBillingBackfillAsync(Date.now())
+        const value = await this._computeBillingStatsAsync({
+          accountWindows,
+          now: cacheable ? Date.now() : now,
+          bypass,
+        })
+        if (cacheable) {
+          if (this._billingStatsCache.size > 32) {
+            const cleanNow = Date.now()
+            for (const [cacheKey, entry] of this._billingStatsCache) {
+              if (entry.expires_at <= cleanNow) this._billingStatsCache.delete(cacheKey)
+            }
           }
+          this._billingStatsCache.set(key, { value, expires_at: Date.now() + BILLING_STATS_CACHE_TTL_MS })
         }
-        this._billingStatsCache.set(key, { value, expires_at: Date.now() + BILLING_STATS_CACHE_TTL_MS })
-      }
-      return value
+        return value
+      })().finally(() => {
+        if (cacheable && this._billingStatsInflight.get(inflightKey) === promise) {
+          this._billingStatsInflight.delete(inflightKey)
+        }
+      })
+      if (cacheable) this._billingStatsInflight.set(inflightKey, promise)
+      return promise
     }
-    if (!cacheable) return load()
-    return getCacheRuntime().dashboard.getOrSetSWR(
-      'panel',
+    if (!cacheable) return runSingleflightLoad()
+    const dashboard = getCacheRuntime().dashboard
+    if (!dashboard?.cache?.enabled) {
+      if (!bypass) {
+        const cached = this._billingStatsCache.get(key)
+        if (cached && cached.expires_at > Date.now()) return cached.value
+      }
+      return runSingleflightLoad()
+    }
+    return dashboard.getOrSetSWR(
+      'billing-stats',
       { ep: 'billing-stats', scope: this._cacheScope(), winKey: key },
-      load,
+      runSingleflightLoad,
       { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
     )
+  }
+
+  _billingRollupQuery({ accountWindows = null, todayStart, fiveHStart, sevenDStart, now }) {
+    const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
+    const win = aligned
+      ? buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now })
+      : {
+          ctes: [],
+          joins: [],
+          cteParams: [],
+          w5Expr: 'CAST(? AS TEXT)',
+          w5Params: [fiveHStart],
+          w7Expr: 'CAST(? AS TEXT)',
+          w7Params: [sevenDStart],
+          wfExpr: null,
+          wantFable: false,
+        }
+    const wantFable = aligned && win.wantFable
+
+    const fableCols = wantFable
+      ? `,
+      COUNT(*) FILTER (WHERE in_wf) AS wf_requests,
+      COALESCE(SUM(GREATEST(input_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_input_tokens,
+      COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_output_tokens,
+      COALESCE(SUM(GREATEST(cache_read_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_read_tokens,
+      COALESCE(SUM(GREATEST(cache_creation_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_creation_tokens,
+      COALESCE(SUM(GREATEST(total_cost, 0)) FILTER (WHERE in_wf), 0) AS wf_total_cost,
+      COALESCE(SUM(is_unpriced) FILTER (WHERE in_wf), 0) AS wf_unpriced`
+      : ''
+
+    const winCteSql = win.ctes.length ? `${win.ctes.join(',\n      ')},\n      ` : ''
+    const winJoinSql = win.joins.length ? `\n        ${win.joins.join('\n        ')}` : ''
+
+    const sql = `
+      WITH ${winCteSql}base AS (
+        SELECT
+          COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
+          vm_id,
+          ${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,
+          created_at,
+          CASE WHEN ${VALID_ISO_TS_SQL} THEN 1 ELSE 0 END AS valid_ts,
+          CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END AS is_success,
+          CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END AS is_error,
+          CASE WHEN ${UNPRICED_PRED_SQL} THEN 1 ELSE 0 END AS is_unpriced,
+          ${wantFable ? `CASE WHEN ${FABLE_PRED_SQL} THEN 1 ELSE 0 END AS is_fable,` : ''}
+          COALESCE(input_tokens, 0) AS input_tokens,
+          COALESCE(output_tokens, 0) AS output_tokens,
+          COALESCE(cache_read_tokens, 0) AS cache_read_tokens,
+          COALESCE(cache_creation_tokens, 0) AS cache_creation_tokens,
+          (${PROMPT_TOKENS_SQL}) AS prompt_tokens,
+          COALESCE(input_cost, 0) AS input_cost,
+          COALESCE(output_cost, 0) AS output_cost,
+          COALESCE(cache_read_cost, 0) AS cache_read_cost,
+          COALESCE(cache_creation_cost, 0) AS cache_creation_cost,
+          COALESCE(total_cost, 0) AS total_cost
+        FROM usage_logs
+      ),
+      scoped AS MATERIALIZED (
+        SELECT
+          base.account_id,
+          base.vm_id,
+          base.lifetime_account_id,
+          base.is_success,
+          base.is_error,
+          base.is_unpriced,
+          base.input_tokens,
+          base.output_tokens,
+          base.cache_read_tokens,
+          base.cache_creation_tokens,
+          base.prompt_tokens,
+          base.input_cost,
+          base.output_cost,
+          base.cache_read_cost,
+          base.cache_creation_cost,
+          base.total_cost,
+          (base.valid_ts = 1 AND base.created_at >= CAST(? AS TEXT)) AS in_today,
+          (base.valid_ts = 1 AND base.created_at >= (${win.w5Expr})) AS in_w5,
+          (base.valid_ts = 1 AND base.created_at >= (${win.w7Expr})) AS in_w7${
+            wantFable
+              ? `,\n          (base.valid_ts = 1 AND base.is_fable = 1 AND (${win.wfExpr}) IS NOT NULL AND base.created_at >= (${win.wfExpr})) AS in_wf`
+              : ''
+          }
+        FROM base${winJoinSql}
+      )
+      SELECT
+        account_id,
+        vm_id,
+        lifetime_account_id,
+        COUNT(*) AS all_requests,
+        SUM(is_success) AS all_success,
+        SUM(is_error) AS all_errors,
+        COALESCE(SUM(input_tokens), 0) AS all_input_tokens,
+        COALESCE(SUM(output_tokens), 0) AS all_output_tokens,
+        COALESCE(SUM(cache_read_tokens), 0) AS all_cache_read_tokens,
+        COALESCE(SUM(cache_creation_tokens), 0) AS all_cache_creation_tokens,
+        COALESCE(SUM(prompt_tokens), 0) AS all_prompt_tokens,
+        COALESCE(SUM(input_cost), 0) AS all_input_cost,
+        COALESCE(SUM(output_cost), 0) AS all_output_cost,
+        COALESCE(SUM(cache_read_cost), 0) AS all_cache_read_cost,
+        COALESCE(SUM(cache_creation_cost), 0) AS all_cache_creation_cost,
+        COALESCE(SUM(total_cost), 0) AS all_total_cost,
+        COALESCE(SUM(is_unpriced), 0) AS all_unpriced,
+        ${rollupBucketColumnsSql('today', 'in_today')},
+        ${rollupBucketColumnsSql('w5', 'in_w5', { clampPositive: aligned })},
+        ${rollupBucketColumnsSql('w7', 'in_w7', { clampPositive: aligned })}${fableCols}
+      FROM scoped
+      GROUP BY account_id, vm_id, lifetime_account_id
+      ORDER BY all_total_cost DESC
+    `
+    const params = [...win.cteParams, todayStart, ...win.w5Params, ...win.w7Params]
+    return { sql, params, wantFable }
+  }
+
+  /**
+   * Native PostgreSQL 18 billing rollup backed by `usage_dashboard_hourly_accounts`
+   * for all sealed, unpruned, whole-hour UTC buckets, plus narrow `usage_logs` range
+   * scans ONLY for:
+   *   1. Tail slice `[floorHour(watermark), +inf)`.
+   *   2. Pruned-boundary head slice `(-inf, ceilHour(pruned_through))` when retention ran.
+   *   3. Partial UTC hours containing non-whole-hour window boundaries (`reset_5h`,
+   *      `reset_7d`, `reset_7d_oi`, rolling `5h`/`7d`, or `todayStart`), plus any sealed
+   *      hour with `has_negative = 1` when `aligned = true` (preserving exact per-row
+   *      `GREATEST(col, 0)` clamping).
+   *
+   * Preserves #3285 `VALUES ... AS MATERIALIZED` hash joins and `scoped AS MATERIALIZED`
+   * with `FILTER (WHERE ...)` so PG18 LLVM JIT never explodes at 120+ windows.
+   */
+  _billingRollupFromAccountAggQuery({
+    accountWindows = null,
+    todayStart,
+    fiveHStart,
+    sevenDStart,
+    now,
+    sealedHourMs,
+    prunedThroughMs = null,
+  }) {
+    if (!Number.isFinite(sealedHourMs)) return null
+    const unprunedHourMs = prunedThroughMs != null ? Math.ceil(prunedThroughMs / ROLLUP_HOUR_MS) * ROLLUP_HOUR_MS : null
+    if (unprunedHourMs != null && unprunedHourMs >= sealedHourMs) return null
+
+    const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
+    const params = []
+    const addParam = (val) => {
+      params.push(val)
+      return `$${params.length}`
+    }
+
+    const win = aligned
+      ? buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now, pgNative: true, params })
+      : {
+          ctes: [],
+          joins: [],
+          w5Expr: `CAST(${addParam(fiveHStart)} AS TEXT)`,
+          w7Expr: `CAST(${addParam(sevenDStart)} AS TEXT)`,
+          wfExpr: null,
+          wantFable: false,
+          boundaryInstantsMs: [],
+        }
+    const wantFable = aligned && win.wantFable
+
+    const minRollupMs = unprunedHourMs ?? -Infinity
+    const splitSet = new Set()
+    const candidateMs = [
+      Date.parse(todayStart),
+      Date.parse(fiveHStart),
+      Date.parse(sevenDStart),
+      ...win.boundaryInstantsMs,
+    ]
+    for (const ms of candidateMs) {
+      if (!Number.isFinite(ms)) continue
+      if (((ms % ROLLUP_HOUR_MS) + ROLLUP_HOUR_MS) % ROLLUP_HOUR_MS === 0) continue
+      const h = Math.floor(ms / ROLLUP_HOUR_MS) * ROLLUP_HOUR_MS
+      if (h >= minRollupMs && h < sealedHourMs) splitSet.add(h)
+    }
+    const splitHourIsos = [...splitSet].sort((a, b) => a - b).map((h) => new Date(h).toISOString())
+
+    const sealedHourIso = new Date(sealedHourMs).toISOString()
+    const unprunedHourIso = unprunedHourMs != null ? new Date(unprunedHourMs).toISOString() : null
+    // Separate text vs timestamptz parameters prevent PG 42P08 parameter type deduction conflicts.
+    const sealedTsPh = `${addParam(sealedHourIso)}::timestamptz`
+    const sealedTextPh = `${addParam(sealedHourIso)}::text`
+    const unprunedTsPh = unprunedHourIso ? `${addParam(unprunedHourIso)}::timestamptz` : null
+    const unprunedTextPh = unprunedHourIso ? `${addParam(unprunedHourIso)}::text` : null
+    const todayTextPh = `CAST(${addParam(todayStart)} AS TEXT)`
+
+    const needSplitCte = aligned || splitHourIsos.length > 0
+    const ctes = [...win.ctes]
+    if (needSplitCte) {
+      const splitParts = []
+      if (splitHourIsos.length > 0) {
+        splitParts.push(`SELECT unnest(${addParam(splitHourIsos)}::timestamptz[]) AS b`)
+      }
+      if (aligned) {
+        const negConds = ['has_negative = 1', `bucket_start < ${sealedTsPh}`]
+        if (unprunedTsPh) negConds.push(`bucket_start >= ${unprunedTsPh}`)
+        splitParts.push(
+          `SELECT DISTINCT bucket_start AS b FROM usage_dashboard_hourly_accounts WHERE ${negConds.join(' AND ')}`,
+        )
+      }
+      ctes.push(`split_hours(bucket_start, lo_iso, hi_iso) AS MATERIALIZED (
+        SELECT
+          b AS bucket_start,
+          to_char(b AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS lo_iso,
+          to_char((b + INTERVAL '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS hi_iso
+        FROM (
+          ${splitParts.join('\n          UNION\n          ')}
+        ) s(b)
+      )`)
+    }
+
+    const rollupConds = [`r.bucket_start < ${sealedTsPh}`]
+    if (unprunedTsPh) rollupConds.push(`r.bucket_start >= ${unprunedTsPh}`)
+    if (needSplitCte) {
+      rollupConds.push('NOT EXISTS (SELECT 1 FROM split_hours sh WHERE sh.bucket_start = r.bucket_start)')
+    }
+
+    const rawSelect = (whereSql) => `
+        SELECT
+          COALESCE(NULLIF(u.final_account_id, ''), NULLIF(u.account_id, ''), u.vm_id, '—') AS account_id,
+          NULLIF(u.vm_id, '') AS vm_id,
+          ${LIFETIME_ACCOUNT_SQL} AS lifetime_account_id,
+          u.created_at,
+          CASE WHEN ${VALID_ISO_TS_SQL} THEN 1 ELSE 0 END AS valid_ts,
+          1::bigint AS req_count,
+          CASE WHEN ${SLA_SUCCESS_PRED} THEN 1::bigint ELSE 0::bigint END AS is_success,
+          CASE WHEN ${SLA_ERROR_PRED} THEN 1::bigint ELSE 0::bigint END AS is_error,
+          CASE WHEN ${UNPRICED_PRED_SQL} THEN 1::bigint ELSE 0::bigint END AS is_unpriced,
+          ${wantFable ? `CASE WHEN ${FABLE_PRED_SQL} THEN 1 ELSE 0 END AS is_fable,` : ''}
+          COALESCE(u.input_tokens, 0)::bigint AS input_tokens,
+          COALESCE(u.output_tokens, 0)::bigint AS output_tokens,
+          COALESCE(u.cache_read_tokens, 0)::bigint AS cache_read_tokens,
+          COALESCE(u.cache_creation_tokens, 0)::bigint AS cache_creation_tokens,
+          (${PROMPT_TOKENS_SQL})::bigint AS prompt_tokens,
+          COALESCE(u.input_cost, 0)::double precision AS input_cost,
+          COALESCE(u.output_cost, 0)::double precision AS output_cost,
+          COALESCE(u.cache_read_cost, 0)::double precision AS cache_read_cost,
+          COALESCE(u.cache_creation_cost, 0)::double precision AS cache_creation_cost,
+          COALESCE(u.total_cost, 0)::double precision AS total_cost
+        FROM usage_logs u
+        WHERE ${whereSql}`
+
+    const baseBranches = [
+      `
+        SELECT
+          r.account_id,
+          NULLIF(r.vm_id, '') AS vm_id,
+          NULLIF(r.lifetime_account_id, '') AS lifetime_account_id,
+          to_char(r.bucket_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
+          1 AS valid_ts,
+          r.total_requests::bigint AS req_count,
+          r.sla_success::bigint AS is_success,
+          r.sla_errors::bigint AS is_error,
+          r.unpriced::bigint AS is_unpriced,
+          ${wantFable ? 'r.is_fable::int AS is_fable,' : ''}
+          r.input_tokens::bigint AS input_tokens,
+          r.output_tokens::bigint AS output_tokens,
+          r.cache_read_tokens::bigint AS cache_read_tokens,
+          r.cache_creation_tokens::bigint AS cache_creation_tokens,
+          r.prompt_tokens::bigint AS prompt_tokens,
+          r.input_cost::double precision AS input_cost,
+          r.output_cost::double precision AS output_cost,
+          r.cache_read_cost::double precision AS cache_read_cost,
+          r.cache_creation_cost::double precision AS cache_creation_cost,
+          r.total_cost::double precision AS total_cost
+        FROM usage_dashboard_hourly_accounts r
+        WHERE ${rollupConds.join(' AND ')}`,
+    ]
+    if (needSplitCte) {
+      baseBranches.push(`
+        SELECT s.*
+        FROM split_hours sh
+        CROSS JOIN LATERAL (${rawSelect('u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso')}
+        ) s`)
+    }
+    baseBranches.push(rawSelect(`u.created_at >= ${sealedTextPh}`))
+    if (unprunedTextPh) {
+      baseBranches.push(rawSelect(`u.created_at < ${unprunedTextPh}`))
+    }
+
+    const fableCols = wantFable
+      ? `,
+      COALESCE(SUM(req_count) FILTER (WHERE in_wf), 0) AS wf_requests,
+      COALESCE(SUM(GREATEST(input_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_input_tokens,
+      COALESCE(SUM(GREATEST(output_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_output_tokens,
+      COALESCE(SUM(GREATEST(cache_read_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_read_tokens,
+      COALESCE(SUM(GREATEST(cache_creation_tokens, 0)) FILTER (WHERE in_wf), 0) AS wf_cache_creation_tokens,
+      COALESCE(SUM(GREATEST(total_cost, 0)) FILTER (WHERE in_wf), 0) AS wf_total_cost,
+      COALESCE(SUM(is_unpriced) FILTER (WHERE in_wf), 0) AS wf_unpriced`
+      : ''
+
+    const ctePrefix = ctes.length ? `${ctes.join(',\n      ')},\n      ` : ''
+    const winJoinSql = win.joins.length ? `\n        ${win.joins.join('\n        ')}` : ''
+
+    const sql = `
+      WITH ${ctePrefix}base AS (${baseBranches.join('\n        UNION ALL')}
+      ),
+      scoped AS MATERIALIZED (
+        SELECT
+          base.account_id,
+          base.vm_id,
+          base.lifetime_account_id,
+          base.req_count,
+          base.is_success,
+          base.is_error,
+          base.is_unpriced,
+          base.input_tokens,
+          base.output_tokens,
+          base.cache_read_tokens,
+          base.cache_creation_tokens,
+          base.prompt_tokens,
+          base.input_cost,
+          base.output_cost,
+          base.cache_read_cost,
+          base.cache_creation_cost,
+          base.total_cost,
+          (base.valid_ts = 1 AND base.created_at >= ${todayTextPh}) AS in_today,
+          (base.valid_ts = 1 AND base.created_at >= (${win.w5Expr})) AS in_w5,
+          (base.valid_ts = 1 AND base.created_at >= (${win.w7Expr})) AS in_w7${
+            wantFable
+              ? `,\n          (base.valid_ts = 1 AND base.is_fable = 1 AND (${win.wfExpr}) IS NOT NULL AND base.created_at >= (${win.wfExpr})) AS in_wf`
+              : ''
+          }
+        FROM base${winJoinSql}
+      )
+      SELECT
+        account_id,
+        vm_id,
+        lifetime_account_id,
+        COALESCE(SUM(req_count), 0) AS all_requests,
+        COALESCE(SUM(is_success), 0) AS all_success,
+        COALESCE(SUM(is_error), 0) AS all_errors,
+        COALESCE(SUM(input_tokens), 0) AS all_input_tokens,
+        COALESCE(SUM(output_tokens), 0) AS all_output_tokens,
+        COALESCE(SUM(cache_read_tokens), 0) AS all_cache_read_tokens,
+        COALESCE(SUM(cache_creation_tokens), 0) AS all_cache_creation_tokens,
+        COALESCE(SUM(prompt_tokens), 0) AS all_prompt_tokens,
+        COALESCE(SUM(input_cost), 0) AS all_input_cost,
+        COALESCE(SUM(output_cost), 0) AS all_output_cost,
+        COALESCE(SUM(cache_read_cost), 0) AS all_cache_read_cost,
+        COALESCE(SUM(cache_creation_cost), 0) AS all_cache_creation_cost,
+        COALESCE(SUM(total_cost), 0) AS all_total_cost,
+        COALESCE(SUM(is_unpriced), 0) AS all_unpriced,
+        ${rollupBucketColumnsSql('today', 'in_today', { sumReqCount: true })},
+        ${rollupBucketColumnsSql('w5', 'in_w5', { clampPositive: aligned, sumReqCount: true })},
+        ${rollupBucketColumnsSql('w7', 'in_w7', { clampPositive: aligned, sumReqCount: true })}${fableCols}
+      FROM scoped
+      GROUP BY account_id, vm_id, lifetime_account_id
+      ORDER BY all_total_cost DESC
+    `
+    return { sql, params, wantFable, splitHours: splitHourIsos.length }
+  }
+
+  _unpackBillingRollupRows(rows, { aligned = false, wantFable = false } = {}) {
+    const keyOf = (a) => a.account_id + '\0' + (a.vm_id || '')
+    const allAccountRows = []
+    const todayById = new Map()
+    const fiveById = new Map()
+    const sevenById = new Map()
+    const fableById = wantFable ? new Map() : null
+
+    for (const r of rows || []) {
+      const baseId = {
+        account_id: r.account_id,
+        vm_id: r.vm_id || null,
+      }
+      const key = keyOf(baseId)
+      const allBucket = readRollupBucket(r, 'all')
+      allAccountRows.push({
+        ...baseId,
+        lifetime_account_id: r.lifetime_account_id,
+        ...allBucket,
+      })
+
+      const todayBucket = readRollupBucket(r, 'today')
+      if (todayBucket.requests > 0) {
+        const prevToday = todayById.get(key)
+        todayById.set(
+          key,
+          prevToday ? { ...baseId, ...mergeCostBucketPair(prevToday, todayBucket) } : { ...baseId, ...todayBucket },
+        )
+      }
+
+      const w5Bucket = readRollupBucket(r, 'w5', { roundCosts: aligned, emptyWithoutPrompt: aligned })
+      fiveById.set(
+        key,
+        mergeCostBucketPair(fiveById.get(key), w5Bucket, { roundCosts: aligned, emptyWithoutPrompt: aligned }),
+      )
+
+      const w7Bucket = readRollupBucket(r, 'w7', { roundCosts: aligned, emptyWithoutPrompt: aligned })
+      sevenById.set(
+        key,
+        mergeCostBucketPair(sevenById.get(key), w7Bucket, { roundCosts: aligned, emptyWithoutPrompt: aligned }),
+      )
+
+      if (fableById) {
+        const prevFable = fableById.get(key) || {
+          requests: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_cost: 0,
+          unpriced: 0,
+        }
+        prevFable.requests += Number(r.wf_requests || 0)
+        prevFable.input_tokens += Number(r.wf_input_tokens || 0)
+        prevFable.output_tokens += Number(r.wf_output_tokens || 0)
+        prevFable.cache_read_tokens += Number(r.wf_cache_read_tokens || 0)
+        prevFable.cache_creation_tokens += Number(r.wf_cache_creation_tokens || 0)
+        prevFable.total_cost = round8(prevFable.total_cost + Number(r.wf_total_cost || 0))
+        prevFable.unpriced += Number(r.wf_unpriced || 0)
+        fableById.set(key, prevFable)
+      }
+    }
+
+    const accountsToday = [...todayById.values()]
+    const w5Sum = sumCostBuckets([...fiveById.values()])
+    const w7Sum = sumCostBuckets([...sevenById.values()])
+    const window5hFallback = aligned ? null : { ...w5Sum, ...cacheHitStats(w5Sum) }
+    const window7dFallback = aligned ? null : { ...w7Sum, ...cacheHitStats(w7Sum) }
+    return { allAccountRows, accountsToday, fiveById, sevenById, fableById, window5hFallback, window7dFallback }
   }
 
   _assembleBillingStats({
@@ -1668,6 +2619,7 @@ export class UsageLogsRepo {
     events,
     fiveById,
     sevenById,
+    fableById = null,
     health,
     window5hFallback,
     window7dFallback,
@@ -1705,22 +2657,30 @@ export class UsageLogsRepo {
     const today = { ...todayBucket, ...cacheHitStats(todayBucket) }
     const todayById = new Map(accountsToday.map((a) => [keyOf(a), a]))
     const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
-    const eventsByKey = aligned ? groupCostEvents(events) : null
+    const useSqlAligned = aligned && events == null
+    const eventsByKey = aligned && !useSqlAligned ? groupCostEvents(events) : null
     const accounts = accountsTotal.map((a) => {
-      const t = todayById.get(keyOf(a)) || emptyCostBucket()
+      const k = keyOf(a)
+      const t = todayById.get(k) || emptyCostBucket()
       const win = aligned ? resolveAccountWindow(accountWindows, a) : null
       const since5 = aligned ? (extraWindowSince(win?.reset_5h, WINDOW_5H_MS, now) ?? Date.parse(fiveHStart)) : null
       const since7 = aligned ? (extraWindowSince(win?.reset_7d, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)) : null
-      const w = aligned
-        ? bucketEventsSince(eventsByKey.get(keyOf(a)) || [], since5)
-        : fiveById.get(keyOf(a)) || emptyCostBucket()
-      const w7 = aligned
-        ? bucketEventsSince(eventsByKey.get(keyOf(a)) || [], since7)
-        : sevenById.get(keyOf(a)) || emptyCostBucket()
+      const w = useSqlAligned
+        ? fiveById?.get(k) || { ...emptyCostBucket(), unpriced: 0 }
+        : aligned
+          ? bucketEventsSince(eventsByKey.get(k) || [], since5)
+          : fiveById.get(k) || emptyCostBucket()
+      const w7 = useSqlAligned
+        ? sevenById?.get(k) || { ...emptyCostBucket(), unpriced: 0 }
+        : aligned
+          ? bucketEventsSince(eventsByKey.get(k) || [], since7)
+          : sevenById.get(k) || emptyCostBucket()
       let window_fable = null
       if (aligned && win?.reset_7d_oi) {
         const sinceFable = extraWindowSince(win.reset_7d_oi, WINDOW_7D_MS, now) ?? Date.parse(sevenDStart)
-        const fable = bucketEventsSince(eventsByKey.get(keyOf(a)) || [], sinceFable, isFableRow)
+        const fable = useSqlAligned
+          ? fableById?.get(k) || { ...emptyCostBucket(), unpriced: 0 }
+          : bucketEventsSince(eventsByKey.get(k) || [], sinceFable, isFableRow)
         window_fable = {
           cost: Number(fable.total_cost || 0),
           tokens: totalTokens(fable),
@@ -1763,7 +2723,7 @@ export class UsageLogsRepo {
         window_7d_unpriced: Number(w7.unpriced || 0),
         window_7d_start: aligned ? new Date(since7).toISOString() : sevenDStart,
         window_fable,
-        health_24h: health.get(keyOf(a)) || null,
+        health_24h: health.get(k) || null,
       }
     })
     const window5h = aligned
@@ -1817,20 +2777,43 @@ export class UsageLogsRepo {
     const todayStart = shanghaiDayStartIso()
     const fiveHStart = new Date(now - WINDOW_5H_MS).toISOString()
     const sevenDStart = new Date(now - WINDOW_7D_MS).toISOString()
-    const keyOf = (a) => a.account_id + '\0' + (a.vm_id || '')
+    const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
+    const useSqlRollup = !aligned || accountWindows.length <= MAX_INLINE_ALIGNED_WINDOWS
     const lifetimeRows = this.db
       .prepare('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive')
       .all()
-    const allAccountRows = this.costByAccount({ withLifetime: true })
-    const accountsToday = this.costByAccount({ since: todayStart })
-    const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
-    const eventsSince = aligned ? this._eventsSinceForWindows(accountWindows, sevenDStart, now) : sevenDStart
-    const events = aligned ? this._costEventsSince(eventsSince) : null
-    const fiveById = aligned ? null : new Map(this.costByAccount({ since: fiveHStart }).map((a) => [keyOf(a), a]))
-    const sevenById = aligned ? null : new Map(this.costByAccount({ since: sevenDStart }).map((a) => [keyOf(a), a]))
+
+    let allAccountRows
+    let accountsToday
+    let events = null
+    let fiveById = null
+    let sevenById = null
+    let fableById = null
+    let window5hFallback = null
+    let window7dFallback = null
+
+    if (useSqlRollup) {
+      const rollup = this._billingRollupQuery({ accountWindows, todayStart, fiveHStart, sevenDStart, now })
+      const rawRollupRows = this.db.prepare(rollup.sql).all(...rollup.params)
+      const unpacked = this._unpackBillingRollupRows(rawRollupRows, { aligned, wantFable: rollup.wantFable })
+      allAccountRows = unpacked.allAccountRows
+      accountsToday = unpacked.accountsToday
+      fiveById = unpacked.fiveById
+      sevenById = unpacked.sevenById
+      fableById = unpacked.fableById
+      window5hFallback = unpacked.window5hFallback
+      window7dFallback = unpacked.window7dFallback
+    } else {
+      const keyOf = (a) => a.account_id + '\0' + (a.vm_id || '')
+      allAccountRows = this.costByAccount({ withLifetime: true })
+      accountsToday = this.costByAccount({ since: todayStart })
+      const eventsSince = this._eventsSinceForWindows(accountWindows, sevenDStart, now)
+      events = this._costEventsSince(eventsSince)
+      fiveById = aligned ? null : new Map(this.costByAccount({ since: fiveHStart }).map((a) => [keyOf(a), a]))
+      sevenById = aligned ? null : new Map(this.costByAccount({ since: sevenDStart }).map((a) => [keyOf(a), a]))
+    }
+
     const health = this.healthBuckets({ now })
-    const window5hFallback = aligned ? null : this._costSelect('WHERE created_at >= ?', [fiveHStart])
-    const window7dFallback = aligned ? null : this._costSelect('WHERE created_at >= ?', [sevenDStart])
     const coverage = this.logCoverageStart()
     return this._assembleBillingStats({
       accountWindows,
@@ -1844,6 +2827,7 @@ export class UsageLogsRepo {
       events,
       fiveById,
       sevenById,
+      fableById,
       health,
       window5hFallback,
       window7dFallback,
@@ -1851,62 +2835,118 @@ export class UsageLogsRepo {
     })
   }
 
-  async _computeBillingStatsAsync({ accountWindows = null, now = Date.now() } = {}) {
+  async _computeBillingStatsAsync({ accountWindows = null, now = Date.now(), bypass = false } = {}) {
     const todayStart = shanghaiDayStartIso()
     const fiveHStart = new Date(now - WINDOW_5H_MS).toISOString()
     const sevenDStart = new Date(now - WINDOW_7D_MS).toISOString()
-    const keyOf = (a) => a.account_id + '\0' + (a.vm_id || '')
     const aligned = Array.isArray(accountWindows) && accountWindows.length > 0
-    const eventsSince = aligned ? this._eventsSinceForWindows(accountWindows, sevenDStart, now) : sevenDStart
-    const todayCond = timeCond(todayStart, null)
-    const fiveCond = timeCond(fiveHStart, null)
-    const sevenCond = timeCond(sevenDStart, null)
-    const slotMs = 30 * 60_000
-    const healthStart = now - 48 * slotMs
-    const healthSinceIso = new Date(healthStart).toISOString()
+    const useSqlRollup = !aligned || accountWindows.length <= MAX_INLINE_ALIGNED_WINDOWS
+    const slots = 48
+    const slotMin = 30
+    const slotMs = slotMin * 60_000
+    const healthStart = now - slots * slotMs
+    const healthQuery = this._healthBucketsGroupedQuery({ now, slots, slotMin, vmId: null })
+    const metaNow = Date.now()
+    const metaGen = this._coverageMetaGen
+    const metaFresh =
+      !bypass && this._coverageMetaCache.fetchedAt > 0 && metaNow - this._coverageMetaCache.fetchedAt < 60_000
+    const needSchema =
+      bypass || this._coverageMetaCache.schemaRow === undefined || !this._coverageMetaCache.schemaRow?.t
+    const readOriginRow = () =>
+      metaFresh
+        ? Promise.resolve(this._coverageMetaCache.originRow)
+        : this._readRowAsync('SELECT value FROM settings WHERE key = ?', [DB_CREATED_AT_KEY])
+    const readSchemaRow = () =>
+      !needSchema
+        ? Promise.resolve(this._coverageMetaCache.schemaRow)
+        : this._readRowAsync("SELECT MIN(applied_at) AS t FROM schema_migrations WHERE version = '001'")
+    const readPrunedRow = () =>
+      metaFresh
+        ? Promise.resolve(this._coverageMetaCache.prunedRow)
+        : this._readRowAsync('SELECT value FROM settings WHERE key = ?', [PRUNED_THROUGH_KEY])
 
-    const [lifetimeRows, allRawRows, todayRawRows, eventsOrWindowRows, healthRows, originRow, schemaRow, prunedRow] =
-      await Promise.all([
-        this._readRowsAsync('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'),
-        this._readRowsAsync(this._costByAccountSql({ cond: '', withLifetime: true })),
-        this._readRowsAsync(this._costByAccountSql({ cond: todayCond.cond, withLifetime: false }), todayCond.params),
-        aligned
-          ? this._readRowsAsync(this._costEventsSinceSql(), [eventsSince])
-          : Promise.all([
-              this._readRowsAsync(
-                this._costByAccountSql({ cond: fiveCond.cond, withLifetime: false }),
-                fiveCond.params,
-              ),
-              this._readRowsAsync(
-                this._costByAccountSql({ cond: sevenCond.cond, withLifetime: false }),
-                sevenCond.params,
-              ),
-              this._readRowAsync(this._costSelectSql('WHERE created_at >= ?'), [fiveHStart]),
-              this._readRowAsync(this._costSelectSql('WHERE created_at >= ?'), [sevenDStart]),
-            ]),
-        this._readRowsAsync(this._healthBucketsSql(false), [healthSinceIso]),
-        this._readRowAsync('SELECT value FROM settings WHERE key = ?', [DB_CREATED_AT_KEY]),
-        this._readRowAsync("SELECT MIN(applied_at) AS t FROM schema_migrations WHERE version = '001'"),
-        this._readRowAsync('SELECT value FROM settings WHERE key = ?', [PRUNED_THROUGH_KEY]),
-      ])
-
-    const allAccountRows = this._formatCostByAccountRows(allRawRows, { withLifetime: true })
-    const accountsToday = this._formatCostByAccountRows(todayRawRows, { withLifetime: false })
+    let lifetimeRows
+    let allAccountRows
+    let accountsToday
     let events = null
     let fiveById = null
     let sevenById = null
+    let fableById = null
     let window5hFallback = null
     let window7dFallback = null
-    if (aligned) {
-      events = eventsOrWindowRows
+    let healthRows
+    let originRow
+    let schemaRow
+    let prunedRow
+
+    if (useSqlRollup) {
+      const pgPool = this.db?.engine === 'postgres' ? this._resolvePgPool() : null
+      const rollupState = pgPool ? await readDashboardRollupStateAsync(pgPool) : null
+      const aggRollup =
+        pgPool && rollupState?.ready
+          ? this._billingRollupFromAccountAggQuery({
+              accountWindows,
+              todayStart,
+              fiveHStart,
+              sevenDStart,
+              now,
+              sealedHourMs: rollupState.sealedHourMs,
+              prunedThroughMs: rollupState.prunedThroughMs,
+            })
+          : null
+      const rollup = aggRollup || this._billingRollupQuery({ accountWindows, todayStart, fiveHStart, sevenDStart, now })
+      let rawRollupRows
+      ;[lifetimeRows, rawRollupRows, healthRows, originRow, schemaRow, prunedRow] = await Promise.all([
+        this._readRowsAsync('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'),
+        aggRollup
+          ? pgPool.query(aggRollup.sql, aggRollup.params).then((r) => r.rows)
+          : this._readRowsAsync(rollup.sql, rollup.params),
+        this._readRowsAsync(healthQuery.sql, healthQuery.params),
+        readOriginRow(),
+        readSchemaRow(),
+        readPrunedRow(),
+      ])
+      const unpacked = this._unpackBillingRollupRows(rawRollupRows, { aligned, wantFable: rollup.wantFable })
+      allAccountRows = unpacked.allAccountRows
+      accountsToday = unpacked.accountsToday
+      fiveById = unpacked.fiveById
+      sevenById = unpacked.sevenById
+      fableById = unpacked.fableById
+      window5hFallback = unpacked.window5hFallback
+      window7dFallback = unpacked.window7dFallback
     } else {
-      const [fiveRaw, sevenRaw, w5Row, w7Row] = eventsOrWindowRows
-      fiveById = new Map(this._formatCostByAccountRows(fiveRaw, { withLifetime: false }).map((a) => [keyOf(a), a]))
-      sevenById = new Map(this._formatCostByAccountRows(sevenRaw, { withLifetime: false }).map((a) => [keyOf(a), a]))
-      window5hFallback = this._formatCostSelectRow(w5Row)
-      window7dFallback = this._formatCostSelectRow(w7Row)
+      const eventsSince = this._eventsSinceForWindows(accountWindows, sevenDStart, now)
+      const todayCond = timeCond(todayStart, null)
+      let allRawRows
+      let todayRawRows
+      ;[lifetimeRows, allRawRows, todayRawRows, events, healthRows, originRow, schemaRow, prunedRow] =
+        await Promise.all([
+          this._readRowsAsync('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'),
+          this._readRowsAsync(this._costByAccountSql({ cond: '', withLifetime: true })),
+          this._readRowsAsync(this._costByAccountSql({ cond: todayCond.cond, withLifetime: false }), todayCond.params),
+          this._readRowsAsync(this._costEventsSinceSql(), [eventsSince]),
+          this._readRowsAsync(healthQuery.sql, healthQuery.params),
+          readOriginRow(),
+          readSchemaRow(),
+          readPrunedRow(),
+        ])
+      allAccountRows = this._formatCostByAccountRows(allRawRows, { withLifetime: true })
+      accountsToday = this._formatCostByAccountRows(todayRawRows, { withLifetime: false })
     }
-    const health = this._formatHealthBuckets(healthRows, { now, slots: 48, slotMs, start: healthStart, vmId: null })
+    if ((!metaFresh || needSchema) && metaGen === this._coverageMetaGen) {
+      this._coverageMetaCache = {
+        schemaRow: schemaRow?.t
+          ? schemaRow
+          : this._coverageMetaCache.schemaRow?.t
+            ? this._coverageMetaCache.schemaRow
+            : schemaRow,
+        originRow,
+        prunedRow,
+        fetchedAt: metaFresh ? this._coverageMetaCache.fetchedAt : metaNow,
+      }
+    }
+
+    const health = this._formatHealthBuckets(healthRows, { now, slots, slotMs, start: healthStart, vmId: null })
     const parseSetting = (row) => {
       try {
         return row ? JSON.parse(row.value) : null
@@ -1936,6 +2976,7 @@ export class UsageLogsRepo {
       events,
       fiveById,
       sevenById,
+      fableById,
       health,
       window5hFallback,
       window7dFallback,
@@ -1984,6 +3025,31 @@ export class UsageLogsRepo {
    * skipped. Keyed like billingStats accounts (`account_id\0vm_id`), or by
    * vm_id when `vmId` is given.
    */
+  _healthBucketsGroupedQuery({ now = Date.now(), slots = 48, slotMin = 30, vmId = null } = {}) {
+    const slotMs = slotMin * 60_000
+    const start = now - slots * slotMs
+    const sinceIso = new Date(start).toISOString()
+    const nowIso = new Date(now).toISOString()
+    const isPg = this.db?.engine === 'postgres'
+    const slotExpr = isPg
+      ? 'LEAST(CAST(? AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM created_at::timestamptz) * 1000.0) - CAST(? AS DOUBLE PRECISION)) / CAST(? AS DOUBLE PRECISION))::int))'
+      : 'MIN(? - 1, MAX(0, CAST((ROUND((julianday(created_at) - 2440587.5) * 86400000.0) - ?) / ? AS INTEGER)))'
+    const sql = `
+      SELECT
+        COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
+        vm_id,
+        ${slotExpr} AS slot_idx,
+        SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END) AS success,
+        SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors
+      FROM usage_logs
+      WHERE created_at >= ? AND created_at <= ? AND ${VALID_ISO_TS_SQL}
+        AND ((${SLA_SUCCESS_PRED}) OR (${SLA_ERROR_PRED}))${vmId ? ' AND vm_id = ?' : ''}
+      GROUP BY 1, 2, 3
+    `
+    const params = [slots, start, slotMs, sinceIso, nowIso, ...(vmId ? [String(vmId)] : [])]
+    return { sql, params, slotMs, start }
+  }
+
   _healthBucketsSql(hasVmId = false) {
     return `
       SELECT
@@ -2000,29 +3066,33 @@ export class UsageLogsRepo {
   _formatHealthBuckets(rows, { now, slots, slotMs, start, vmId = null }) {
     const out = new Map()
     for (const row of rows || []) {
-      if (!row.success && !row.errors) continue
-      const at = Date.parse(row.created_at)
-      if (!Number.isFinite(at) || at < start || at > now) continue
-      const i = Math.min(slots - 1, Math.floor((at - start) / slotMs))
+      const ok = Number(row.success || 0)
+      const err = Number(row.errors || 0)
+      if (!ok && !err) continue
+      let i
+      if (row.slot_idx != null && row.slot_idx !== '') {
+        i = Number(row.slot_idx)
+        if (!Number.isInteger(i) || i < 0 || i >= slots) continue
+      } else {
+        const at = Date.parse(row.created_at)
+        if (!Number.isFinite(at) || at < start || at > now) continue
+        i = Math.min(slots - 1, Math.floor((at - start) / slotMs))
+      }
       const key = vmId ? String(vmId) : row.account_id + '\0' + (row.vm_id || '')
       let buckets = out.get(key)
       if (!buckets) {
         buckets = Array.from({ length: slots }, () => [0, 0])
         out.set(key, buckets)
       }
-      buckets[i][0] += row.success ? 1 : 0
-      buckets[i][1] += row.errors ? 1 : 0
+      buckets[i][0] += ok
+      buckets[i][1] += err
     }
     return out
   }
 
   healthBuckets({ now = Date.now(), slots = 48, slotMin = 30, vmId = null } = {}) {
-    const slotMs = slotMin * 60_000
-    const start = now - slots * slotMs
-    const sinceIso = new Date(start).toISOString()
-    const rows = this.db
-      .prepare(this._healthBucketsSql(Boolean(vmId)))
-      .all(...(vmId ? [sinceIso, String(vmId)] : [sinceIso]))
+    const { sql, params, slotMs, start } = this._healthBucketsGroupedQuery({ now, slots, slotMin, vmId })
+    const rows = this.db.prepare(sql).all(...params)
     return this._formatHealthBuckets(rows, { now, slots, slotMs, start, vmId })
   }
 
@@ -2177,7 +3247,14 @@ export class UsageLogsRepo {
     return this._formatOwnerBilling({ items, grouped, sinceIso, untilIso })
   }
 
-  async ownerBillingAsync({ ownerUserId = null, since = null, until = null, groupBy = 'vm', bypass = false } = {}) {
+  async ownerBillingAsync({
+    ownerUserId = null,
+    since = null,
+    until = null,
+    groupBy = 'vm',
+    bypass = false,
+    withMeta = false,
+  } = {}) {
     const { grouped, sinceIso, untilIso, params, itemsSql } = this._ownerBillingQueryParts({
       ownerUserId,
       since,
@@ -2199,7 +3276,7 @@ export class UsageLogsRepo {
         groupBy: grouped,
       },
       load,
-      { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
+      { freshTtlMs: 15_000, ttlMs: 60_000, bypass, withMeta },
     )
   }
 
@@ -2471,6 +3548,8 @@ export class UsageLogsRepo {
 
   /** Delete summaries before `cutoff` in bounded transactional batches and advance the prune boundary. */
   _pruneUsage(cutoff, { batchSize = 500 } = {}) {
+    this._coverageMetaGen += 1
+    this._coverageMetaCache.fetchedAt = 0
     const size = Math.max(1, Math.min(2000, Number(batchSize) || 500))
     const upsertPruned = this.db.prepare(`
       INSERT INTO settings (key, value, updated_at) VALUES ('${PRUNED_THROUGH_KEY}', ?, ?)

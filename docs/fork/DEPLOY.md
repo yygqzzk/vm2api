@@ -44,7 +44,7 @@ Codex HTTP 流式 Responses 收到输出事件或完成、未完成终态时释�
 
 ## 标准化切换（GHCR + cutover.py）
 
-`main` 合入后 CI 的 `ghcr-push` 自动推送 `ghcr.io/yygqzzk/vm2api:fork-<完整SHA>` 与 `vm2api-slot-browser`（离线包另保留 7 天兜底）。`deploy/fork/cutover.py` 固化切换流程：**瘦身一致性备份（~0.8G，排除 `cli-home/.kin` 下可再生内核二进制与 socket，保留最近 `--keep-backups 3` 套）→ `/api/panel/vms/schedule/hold` 暂停调度排空 → 仅替换控制面 → `fleet-update`/`warm` 预热运行中槽位内核 → 逐项验收（失败自动回退，不覆写业务数据库）**。
+`main` 合入后 CI 的 `ghcr-push` 自动推送 `ghcr.io/yygqzzk/vm2api:fork-<完整SHA>` 与 `vm2api-slot-browser`（离线包另保留 7 天兜底）。`deploy/fork/cutover.py` 固化切换流程：**一致性备份（含当前版本的 CRAG、共享 store 中的 CRAG 与 Claude 目录及协议规范，大小取决于本机保留的版本数。排除 `cli-home/.kin` 下可再生内核二进制与 socket，保留最近 `--keep-backups 3` 套）→ `/api/panel/vms/schedule/hold` 暂停调度排空 → 仅替换控制面 → `fleet-update`/`warm` 预热运行中槽位内核 → 逐项验收（失败自动回退，不覆写业务数据库）**。
 
 - **只读与生产切换统一入口（全局技能 `dasixda-ops`，部署须显式指定 `--node`）：**
   ```bash
@@ -65,4 +65,4 @@ Codex HTTP 流式 Responses 收到输出事件或完成、未完成终态时释�
 ## 生产布局与回滚
 
 - **禁止运行面板官方一键升级或 `install.sh`：** 会将 fork 镜像覆盖回官方版本。保留现网 `/opt/vm2api/.env`、`/opt/vm2api/src/config/`、`/opt/vm2api/data/`、`/root/.vm2api/vms/` 与原 `docker-compose.yml`，仅通过 `compose.fork.yml` 覆盖镜像与 `VM2API_BROWSER_IMAGE`。
-- **备份与回滚：** 严禁直接复制正在使用 WAL 的 `kin.db`，须走在线 backup API 或 `vm2api-cutover`；切换失败或回滚可执行备份目录内的 `rollback.sh`（或不加载 `compose.fork.yml` 重建 `vm2api`），仅回退程序而不覆盖数据库、凭证、指纹或已有账号槽；跨版本回滚前须核对迁移脚本与 payload 兼容性。
+- **备份与回滚：** 严禁直接复制正在使用 WAL 的 `kin.db`，须走在线 backup API 或 `vm2api-cutover`；切换失败或回滚可执行备份目录内的 `rollback.sh`，脚本校验版本归档，停止控制面，恢复并核验已挂载的载荷目录与协议文件，再启动旧镜像。业务数据库、凭证和账号槽保留在原处；跨版本回滚前须核对迁移脚本与 payload 兼容性。

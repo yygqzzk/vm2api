@@ -34,7 +34,7 @@ import {
   codexCreditsFromHeaders,
   codexQuotaPark,
   parseCodexBodyResetMs,
-  CODEX_DEFAULT_PARK_MS,
+  codexFailureParkFallbackMs,
 } from './codex-usage.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import {
@@ -85,7 +85,7 @@ import { getCacheRuntime } from '../cache/index.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
-import { isImageToolModelEnabled, resolveGptFastAlias } from './gpt-model-policy.mjs'
+import { isImageToolModelEnabled } from './gpt-model-policy.mjs'
 import { sessionIdForLog } from './log-fields.mjs'
 import { redactHeaders } from '../admin/request-log.mjs'
 import {
@@ -98,7 +98,6 @@ import {
 } from '../identity/identity-rewrite.mjs'
 import { clientIp } from '../pool/sticky-router.mjs'
 import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
-import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '../transport/proto-front-client.mjs'
 import { queueAllowedByHeaders } from './queue-hint.mjs'
 import {
   SchedulerApiError,
@@ -467,7 +466,11 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
     (result?.accountQuotaRejected ||
       (isCodexFailoverError(result) && (Number(result?.status) === 429 || isUsageLimitFailure)))
   ) {
-    limitedUntil = resetAt || now + CODEX_DEFAULT_PARK_MS
+    // A usage_limit_reached body carries no rate-limit headers, so the generic
+    // 60s fallback would bounce a spent slot back into the eligible pool every
+    // minute; quota failures park on the longer bounded window instead.
+    const fallbackParkMs = codexFailureParkFallbackMs({ usageLimitReached: isUsageLimitFailure })
+    limitedUntil = resetAt || now + fallbackParkMs
     quotaExceeded = isUsageLimitFailure
   }
   if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) {
@@ -930,6 +933,71 @@ export function reasoningHistoryFallback(args, result) {
   }
 }
 
+/**
+ * Reactive single-hop recovery when a replayed reasoning item or rs_* reference
+ * from another upstream fails statelessly (404 missing rs_* or 400/404 invalid_encrypted_content).
+ */
+export function foreignReasoningItemFallback(args, result) {
+  if (result?.ok || result?.committed || result?.transportError || args.signal?.aborted) return null
+  const body = args.body
+  if (!Array.isArray(body?.input) || body.previous_response_id || args.envelope?.session?.previous_response_id) {
+    return null
+  }
+  const err = result?.body?.error || result?.body?.response?.error || {}
+  const upstreamErr = result?.upstreamError || {}
+  const status = Number(result?.status)
+  const code = String(err?.code || upstreamErr?.code || '')
+    .trim()
+    .toLowerCase()
+  const msg = String(err?.message || upstreamErr?.message || result?.error || '')
+  const isMissingReasoningItem = status === 404 && /item with id ['"]?rs_[^'"]+['"]? not found/i.test(msg)
+  const isInvalidEncrypted =
+    (status === 400 || status === 404) &&
+    (code === 'invalid_encrypted_content' ||
+      /encrypted_content.*(?:could not be verified|invalid|organization_id|decrypt)|could not decrypt.*encrypted_content/i.test(
+        msg,
+      ))
+  if (!isMissingReasoningItem && !isInvalidEncrypted) return null
+
+  let droppedItems = 0
+  let strippedItems = 0
+  const nextInput = []
+  for (const item of body.input) {
+    if (!item || typeof item !== 'object') {
+      nextInput.push(item)
+      continue
+    }
+    if (item.type === 'item_reference' && typeof item.id === 'string' && item.id.trim().startsWith('rs_')) {
+      droppedItems++
+      continue
+    }
+    if (item.type === 'reasoning') {
+      if (Array.isArray(item.summary) && item.summary.length > 0) {
+        if ('id' in item || 'call_id' in item || 'encrypted_content' in item) {
+          const cleaned = { ...item }
+          delete cleaned.id
+          delete cleaned.call_id
+          delete cleaned.encrypted_content
+          nextInput.push(cleaned)
+          strippedItems++
+        } else {
+          nextInput.push(item)
+        }
+      } else {
+        droppedItems++
+      }
+      continue
+    }
+    nextInput.push(item)
+  }
+  if (droppedItems === 0 && strippedItems === 0) return null
+  const nextBody = { ...body, input: nextInput }
+  return {
+    args: { ...args, body: nextBody, envelope: { ...args.envelope, body: nextBody } },
+    info: { dropped_items: droppedItems, stripped_items: strippedItems },
+  }
+}
+
 const REPLAY_BODY_ERROR_CATEGORIES = new Set([
   'state_reference_invalid',
   'message_structure_invalid',
@@ -1013,6 +1081,17 @@ export async function runCodexKernelHop({
       ...(await invoke(fallback.args, true)),
       reasoning_history_retried: true,
       reasoning_history_fallback: fallback.info,
+    }
+  }
+  if (!result?.ok && !emitted && !result?.transport_retried && !result?.reasoning_history_retried) {
+    const foreignFallback = foreignReasoningItemFallback(cleanArgs, result)
+    if (foreignFallback) {
+      if (args.signal?.aborted || !reserveRetry()) return result
+      result = {
+        ...(await invoke(foreignFallback.args, true)),
+        foreign_reasoning_retried: true,
+        foreign_reasoning_fallback: foreignFallback.info,
+      }
     }
   }
   return result
@@ -1123,10 +1202,8 @@ export async function handleCodexProtocol({
   const effectiveLifecycleTracker = lifecycleTracker || deps?.lifecycleTracker || null
   const effectiveSlotRegistry = slotRegistry || deps?.slotRegistry || null
   const effectiveRequestLog = requestLog || deps?.requestLog || null
-  const pfMode = protoFrontMode()
   const codex = normalizeCodexRouting(routing.codex)
-  const allowed =
-    pfMode === 'go' && protocol === 'google.gemini' ? { ok: true } : isCodexProtocolAllowed(protocol, { codex })
+  const allowed = isCodexProtocolAllowed(protocol, { codex })
   if (!allowed.ok) {
     stats.errors++
     logBag.via = 'codex-kernel'
@@ -1152,89 +1229,7 @@ export async function handleCodexProtocol({
     const replay = codexViewOfResponsesHistory(ctx.body)
     if (replay !== ctx.body) ctx = { ...ctx, body: replay }
   }
-  let pfCompile = null
-  if (pfMode === 'go') {
-    try {
-      pfCompile = await compileWithProtoFront({
-        cfg: cfg || { paths: { project: projectRoot } },
-        inboundProtocol: protocol,
-        targetFamily: 'codex_kernel',
-        reqPath: ctx.path,
-        headers: req.headers,
-        body: ctx.body,
-        routing,
-        routeModel: ctx.body?.model || '',
-        routeStream:
-          protocol === 'google.gemini' ? String(ctx?.path || '').includes(':streamGenerateContent') : undefined,
-      })
-      if (pfCompile) {
-        logBag.hop_meta = {
-          ...logBag.hop_meta,
-          proto_front: {
-            mode: pfCompile.mode || null,
-            decision: pfCompile.decision || null,
-            stripped_fields: pfCompile.stripped_fields || [],
-          },
-        }
-      }
-    } catch (err) {
-      logBag.hop_meta = { ...logBag.hop_meta, proto_front_error: err?.code || err?.message || 'error' }
-    }
-  } else if (pfMode === 'shadow') {
-    void compileWithProtoFront({
-      cfg: cfg || { paths: { project: projectRoot } },
-      inboundProtocol: protocol,
-      targetFamily: 'codex_kernel',
-      reqPath: ctx.path,
-      headers: req.headers,
-      body: ctx.body,
-      routing,
-      routeModel: ctx.body?.model || '',
-    })
-      .then((shadowRes) => {
-        logBag.hop_meta = {
-          ...logBag.hop_meta,
-          proto_front_shadow: { ok: shadowRes?.ok === true, mode: shadowRes?.mode, decision: shadowRes?.decision },
-        }
-      })
-      .catch(() => {})
-  }
-  let converted
-  if (pfMode === 'go' && pfCompile) {
-    const fast = resolveGptFastAlias(ctx.body?.model)
-    if (fast.kind === 'unavailable') {
-      converted = { ok: false, code: fast.reason === 'base_disabled' ? 'model_disabled' : 'model_fast_unavailable' }
-    } else if (!pfCompile.ok) {
-      stats.errors++
-      logBag.via = 'codex-kernel'
-      logBag.error_code = pfCompile.code || 'codex_convert_failed'
-      return json(
-        res,
-        pfCompile.status || 400,
-        pfCompile.error_body || {
-          error: {
-            type: 'invalid_request_error',
-            code: logBag.error_code,
-            message: 'request could not be converted to Codex Responses',
-          },
-        },
-      )
-    } else {
-      const goBody = pfCompile.outbound_body
-      if (fast.kind === 'fast') {
-        const parts = String(goBody.model || '')
-          .trim()
-          .split('/')
-          .filter(Boolean)
-        if (parts.length) parts[parts.length - 1] = fast.base
-        goBody.model = parts.join('/')
-        goBody.service_tier = fast.service_tier
-      }
-      converted = { ok: true, converted: pfCompile.mode !== 'passthrough', body: goBody }
-    }
-  } else {
-    converted = toCodexResponses(protocol, ctx.body, codex.convert)
-  }
+  const converted = toCodexResponses(protocol, ctx.body, codex.convert)
   if (!converted.ok) {
     stats.errors++
     logBag.via = 'codex-kernel'
@@ -1362,9 +1357,6 @@ export async function handleCodexProtocol({
     protocol === 'google.gemini'
       ? String(ctx?.path || '').includes(':streamGenerateContent')
       : isClientStream(inbound || ctx.body, req.headers) && ctx.body?.stream !== false
-  const useGoEgress =
-    pfMode === 'go' &&
-    (protocol === 'anthropic.messages' || protocol === 'google.gemini' || (protocol === 'openai.completions' && stream))
   const inboundSession = sessionFrom(req, converted.body)
   const stateBound = Boolean(inboundSession.previous_response_id || preCheck.pin)
   const sessionMode = outboundSessionMode(routing)
@@ -1948,7 +1940,7 @@ export async function handleCodexProtocol({
             if (seen) streamedUsage = mergeUsage(streamedUsage, seen)
             const imageGen = imageGenUsageFromSseLine(line)
             if (imageGen) streamedImageUsage = imageGen
-            if (!stream || useGoEgress) {
+            if (!stream) {
               chunks.push(line)
               return
             }
@@ -2133,6 +2125,7 @@ export async function handleCodexProtocol({
       }
       if (result?.transport_retried) logBag.transport_retried = true
       if (result?.reasoning_history_retried) logBag.reasoning_history_retried = true
+      if (result?.foreign_reasoning_retried) logBag.foreign_reasoning_retried = true
       last = result
       const hopUsage = result.usage || result.body?.usage || result.body?.response?.usage || null
       const preferredUsage = preferUsage(hopUsage, streamedUsage)
@@ -2146,6 +2139,7 @@ export async function handleCodexProtocol({
           attempts === 1 &&
           !result.transport_retried &&
           !result.reasoning_history_retried &&
+          !result.foreign_reasoning_retried &&
           result.turnTiming?.transport === 'websocket' &&
           result.terminalState === 'verified' &&
           !gone.signal.aborted
@@ -2180,17 +2174,6 @@ export async function handleCodexProtocol({
         })
 
         if (!stream) {
-          if (useGoEgress) {
-            const tc = await transcodeWithProtoFront({
-              cfg: cfg || { paths: { project: projectRoot } },
-              upstreamProtocol: 'openai.responses',
-              inboundProtocol: protocol,
-              model: converted.body.model,
-              stream: false,
-              payload: chunks.join(''),
-            })
-            if (tc?.ok && tc.body) return json(res, 200, JSON.parse(tc.body))
-          }
           if (protocol === 'openai.responses' && result.body?.status === 'incomplete')
             return json(res, 200, result.body)
           let assembledOut
@@ -2216,19 +2199,6 @@ export async function handleCodexProtocol({
             })
           }
           return json(res, 200, assembledOut)
-        }
-        if (useGoEgress) {
-          const tc = await transcodeWithProtoFront({
-            cfg: cfg || { paths: { project: projectRoot } },
-            upstreamProtocol: 'openai.responses',
-            inboundProtocol: protocol,
-            model: converted.body.model,
-            stream: true,
-            payload: chunks.join(''),
-          })
-          if (!res.headersSent) writeSSEHeaders(res)
-          if (tc?.ok && tc.body) res.write(tc.body)
-          return res.end()
         }
         if (!res.headersSent) writeSSEHeaders(res)
         return res.end()

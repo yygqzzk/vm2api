@@ -1,3 +1,4 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import '../fixtures/kin-computer-test-env.mjs'
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -24,7 +25,7 @@ const { parseAllowedVms } = await import('../../src/lib/admin/key-scope.mjs')
 const { parseKeyAllowedModels } = await import('../../src/lib/admin/key-models.mjs')
 const { createVmPool } = await import('../../src/lib/admin/vm-pools.mjs')
 const { VmPoolsRepo } = await import('../../src/lib/db/repos/vm-pools-repo.mjs')
-const { openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
+const { closeDatabase } = await import('../../src/lib/db/database.mjs')
 const { createPanelSession, verifyPanelSession } = await import('../../src/lib/core/security.mjs')
 const { beginTwoFactorSetup, clearAttempts, confirmTwoFactorSetup, isTwoFactorEnabled, twoFactorStatus } = await import(
   '../../src/lib/core/panel-2fa.mjs'
@@ -103,10 +104,14 @@ test('tenant cannot import credentials into any slot', async (t) => {
 test('admin import still reaches any slot', async (t) => {
   const root = makeProject(t)
   codexVm(root, 'vm-other', 'u-2')
-  const out = await makeHandler(root, ADMIN, { vm_id: 'vm-other', mode: 'access_token', raw: 'admin-at' }).call(
-    'POST',
-    '/api/panel/vms/import',
-  )
+  const out = await makeHandler(
+    root,
+    ADMIN,
+    { vm_id: 'vm-other', mode: 'access_token', raw: 'admin-at' },
+    {
+      codexKernelOps: { getCodexKernelMode: () => 'per-slot' },
+    },
+  ).call('POST', '/api/panel/vms/import')
   assert.equal(out.status, 200, JSON.stringify(out.body))
   assert.equal(readCodexAccounts(root, 'vm-other')[0].access_token, 'admin-at')
 })
@@ -143,18 +148,18 @@ test('tenant proxy import cannot bind a slot it does not own', async (t) => {
   )
 })
 
-function keyFixture(t) {
+async function keyFixture(t) {
   const root = makeProject(t)
   claudeVm(root, 'vm-mine', 'u-1')
   claudeVm(root, 'vm-other', 'u-2')
-  const store = new ApiKeyStore({ dataDir: fs.mkdtempSync(path.join(root, 'keys-')) })
+  const store = new ApiKeyStore({ db: await useTestDatabase(t) })
   const key = store.create({ name: 'mine', user_id: 'u-1', group_id: 1 })
   return { root, store, key }
 }
 
 for (const role of ['user', 'admin']) {
   test(`${role} personal key endpoints isolate ownership and ignore forged owners`, async (t) => {
-    const { root, store, key } = keyFixture(t)
+    const { root, store, key } = await keyFixture(t)
     const who = { panelUser: 'owner', panelRole: role, panelUserId: 'u-1' }
     const foreign = store.create({ name: 'foreign', user_id: 'u-2' })
     const unowned = store.create({ name: 'platform' })
@@ -214,7 +219,7 @@ for (const role of ['user', 'admin']) {
 }
 
 test('super retains its existing denial of personal key management', async (t) => {
-  const { root, store, key } = keyFixture(t)
+  const { root, store, key } = await keyFixture(t)
   const who = { panelUser: 'super', panelRole: 'super', panelUserId: 'u-1' }
   for (const [method, path] of [
     ['GET', '/api/panel/api-keys'],
@@ -227,7 +232,7 @@ test('super retains its existing denial of personal key management', async (t) =
 })
 
 test('master manages only unowned platform keys; a session without a user id owns nothing', async (t) => {
-  const { root, store, key } = keyFixture(t)
+  const { root, store, key } = await keyFixture(t)
   const platform = store.create({ name: 'platform' })
   const master = { apiKeyKind: 'master', panelRole: 'admin' }
   const list = await makeHandler(root, master, null, { apiKeyStore: store }).call('GET', '/api/panel/api-keys')
@@ -269,7 +274,7 @@ test('master manages only unowned platform keys; a session without a user id own
 })
 
 test('tenant key PATCH drops user_id and group_id', async (t) => {
-  const { root, store, key } = keyFixture(t)
+  const { root, store, key } = await keyFixture(t)
   const out = await makeHandler(
     root,
     TENANT,
@@ -291,7 +296,7 @@ test('tenant key PATCH drops user_id and group_id', async (t) => {
 })
 
 test('tenant key scope only accepts its own slots, on PATCH and create', async (t) => {
-  const { root, store, key } = keyFixture(t)
+  const { root, store, key } = await keyFixture(t)
   const foreign = { group_type: 'anthropic', allowed_vms: ['vm-other'] }
   const missing = { group_type: 'anthropic', allowed_vms: ['vm-nope'] }
 
@@ -358,7 +363,7 @@ test('tenant cannot delete a self-created slot; admin still can', async (t) => {
 })
 
 test('only admins can create or switch keys to the API category', async (t) => {
-  const { root, store, key } = keyFixture(t)
+  const { root, store, key } = await keyFixture(t)
   const before = store.list().length
   const create = await makeHandler(root, TENANT, { name: 'direct', category: 'api' }, { apiKeyStore: store }).call(
     'POST',
@@ -384,7 +389,7 @@ test('only admins can create or switch keys to the API category', async (t) => {
 })
 
 test('admin key edits keep their own user_id while retaining group and slot controls', async (t) => {
-  const { root, store, key } = keyFixture(t)
+  const { root, store, key } = await keyFixture(t)
   const out = await makeHandler(
     root,
     ADMIN,
@@ -411,7 +416,7 @@ test('admin key edits keep their own user_id while retaining group and slot cont
 
 for (const who of [TENANT, ADMIN]) {
   test(`${who.panelRole} can limit their own key to listed models`, async (t) => {
-    const { root, store, key } = keyFixture(t)
+    const { root, store, key } = await keyFixture(t)
     const call = (body, method, url) => makeHandler(root, who, body, { apiKeyStore: store }).call(method, url)
     const created = await call(
       { name: 'limited', allowed_models: [' claude-haiku-4-5 ', 'CLAUDE-HAIKU-4-5', ''] },
@@ -449,7 +454,7 @@ for (const who of [TENANT, ADMIN]) {
 }
 
 test('tenant key create/patch vm_pool_id guard; admin can set pool', async (t) => {
-  const { root, store, key } = keyFixture(t)
+  const { root, store, key } = await keyFixture(t)
   const poolRepo = new VmPoolsRepo(store.db)
   const pool = createVmPool(poolRepo, { name: 'Shared Pool', vm_ids: [] })
 
@@ -543,12 +548,12 @@ test('tenant key create/patch vm_pool_id guard; admin can set pool', async (t) =
   assert.equal(store.getById(key.id).vm_pool_id, pool.id)
 })
 
-function usersFixture(t) {
+async function usersFixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tenant-guards-users-'))
   // The user routes read the 2FA flag through a bare `SettingsRepo()`, which
   // resolves the process-wide handle, so a detached `createDatabase()` is not
   // enough here. Close it afterwards so the handle does not outlive the test.
-  const db = openDatabase({ dataDir: dir })
+  const db = await useTestDatabase(t, { global: true })
   t.after(() => {
     closeDatabase()
     fs.rmSync(dir, { recursive: true, force: true })
@@ -559,7 +564,7 @@ function usersFixture(t) {
 }
 
 test('changing a user role or disabling it ends that user panel sessions', async (t) => {
-  const panelUsers = usersFixture(t)
+  const panelUsers = await usersFixture(t)
   const root = makeProject(t)
   for (const [i, patch] of [{ role: 'super' }, { enabled: false }].entries()) {
     const user = panelUsers.create({ username: `tenant${i}`, password: 'tenant-pass', role: 'user' })
@@ -573,7 +578,7 @@ test('changing a user role or disabling it ends that user panel sessions', async
 })
 
 test('unrelated user edits keep sessions alive', async (t) => {
-  const panelUsers = usersFixture(t)
+  const panelUsers = await usersFixture(t)
   const root = makeProject(t)
   const user = panelUsers.create({ username: 'quota', password: 'tenant-pass', role: 'user' })
   const token = createPanelSession(user.username, { role: 'user' })
@@ -586,7 +591,7 @@ test('unrelated user edits keep sessions alive', async (t) => {
 })
 
 test('deleting a user via route clears its 2FA enrollment and sessions', async (t) => {
-  const panelUsers = usersFixture(t)
+  const panelUsers = await usersFixture(t)
   const root = makeProject(t)
   const call = (who, body, method, url) => makeHandler(root, who, body, { panelUsers }).call(method, url)
 
@@ -628,7 +633,7 @@ test('deleting a user via route clears its 2FA enrollment and sessions', async (
 })
 
 test('admin user routes show, set and validate user concurrency', async (t) => {
-  const panelUsers = usersFixture(t)
+  const panelUsers = await usersFixture(t)
   const root = makeProject(t)
   const call = (who, body, method, url) => makeHandler(root, who, body, { panelUsers }).call(method, url)
 

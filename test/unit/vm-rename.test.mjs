@@ -1,9 +1,10 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { closeDatabase, getDb, openDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase, getDb } from '../../src/lib/db/database.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
 import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
 import { ApiKeysRepo } from '../../src/lib/db/repos/api-keys-repo.mjs'
@@ -78,13 +79,13 @@ test('renameVmId refuses an invalid id without writing', () => {
   }
 })
 
-test('renameVmId and retargetVmId update all SQLite tables atomically when DB is open', () => {
+test('renameVmId and retargetVmId update all SQLite tables atomically when DB is open', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-rename-db-'))
   const dataDir = path.join(root, 'data')
   fs.mkdirSync(dataDir, { recursive: true })
   const now = new Date().toISOString()
   try {
-    openDatabase({ dataDir })
+    await useTestDatabase(t, { global: true })
     const db = getDb()
     new VmsRepo(db).upsertFromVmJson({ id: 'slot-a', name: 'Slot A', status: 'stopped', created_at: now })
     new AccountsRepo(db).insert({ account_id: 'acc-1', vm_id: 'slot-a', created_at: now, updated_at: now })

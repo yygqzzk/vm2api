@@ -1,7 +1,8 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 
 /**
  * A freshly booted control plane restores kernels, dials cluster links, and
@@ -13,8 +14,8 @@ import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 const FAIL = { ok: false, scope: 'socks', error: 'egress_tls_timeout', latency_ms: null }
 const OK = { ok: true, scope: 'socks', latency_ms: 20 }
 
-function makePool(t, { onDisableVm, onEnableVm } = {}) {
-  const pool = new ProxyPool({ db: openDatabase({ dbPath: ':memory:' }), onDisableVm, onEnableVm })
+async function makePool(t, { onDisableVm, onEnableVm } = {}) {
+  const pool = new ProxyPool({ db: await useTestDatabase(t, { global: true }), onDisableVm, onEnableVm })
   pool.updateConfig({ enabled: false })
   t.after(() => {
     pool.stopScheduler()
@@ -34,9 +35,9 @@ function fail(pool, p, times = 1) {
   for (let i = 0; i < times; i++) pool._applyProbeResult(p, FAIL)
 }
 
-test('boot-grace: failures right after boot surface as fail but never dead or cascade', (t) => {
+test('boot-grace: failures right after boot surface as fail but never dead or cascade', async (t) => {
   const disabled = []
-  const pool = makePool(t, { onDisableVm: (vmId) => disabled.push(vmId) })
+  const pool = await makePool(t, { onDisableVm: (vmId) => disabled.push(vmId) })
   const p = addProxy(pool)
   pool.bind(p.id, 'vm-02')
 
@@ -50,9 +51,9 @@ test('boot-grace: failures right after boot surface as fail but never dead or ca
   assert.deepEqual(disabled, [])
 })
 
-test('boot-grace: a half-streak persisted by the previous process rides the same clamp', (t) => {
+test('boot-grace: a half-streak persisted by the previous process rides the same clamp', async (t) => {
   const disabled = []
-  const pool = makePool(t, { onDisableVm: (vmId) => disabled.push(vmId) })
+  const pool = await makePool(t, { onDisableVm: (vmId) => disabled.push(vmId) })
   const p = addProxy(pool)
   pool.bind(p.id, 'vm-02')
   // Restored from disk: the pre-restart process already counted one failure.
@@ -66,9 +67,9 @@ test('boot-grace: a half-streak persisted by the previous process rides the same
   assert.deepEqual(disabled, [])
 })
 
-test('boot-grace: a hard refusal right after boot keeps the dead + cascade verdict', (t) => {
+test('boot-grace: a hard refusal right after boot keeps the dead + cascade verdict', async (t) => {
   const disabled = []
-  const pool = makePool(t, { onDisableVm: (vmId) => disabled.push(vmId) })
+  const pool = await makePool(t, { onDisableVm: (vmId) => disabled.push(vmId) })
   const p = addProxy(pool)
   pool.bind(p.id, 'vm-02')
   const refused = { ok: false, scope: 'socks', error: 'connection_refused', latency_ms: null }
@@ -81,8 +82,8 @@ test('boot-grace: a hard refusal right after boot keeps the dead + cascade verdi
   assert.deepEqual(disabled, ['vm-02'])
 })
 
-test('boot-grace covers every timeout shape the probes report', (t) => {
-  const pool = makePool(t)
+test('boot-grace covers every timeout shape the probes report', async (t) => {
+  const pool = await makePool(t)
   for (const error of [
     'timeout',
     'egress_timeout：经代理连接检测目标超时',
@@ -97,9 +98,9 @@ test('boot-grace covers every timeout shape the probes report', (t) => {
   }
 })
 
-test('after the grace window the old verdict is intact: dead + cascade', (t) => {
+test('after the grace window the old verdict is intact: dead + cascade', async (t) => {
   const disabled = []
-  const pool = makePool(t, { onDisableVm: (vmId, reason) => disabled.push([vmId, reason]) })
+  const pool = await makePool(t, { onDisableVm: (vmId, reason) => disabled.push([vmId, reason]) })
   const p = addProxy(pool)
   pool.bind(p.id, 'vm-02')
   pool._bootAt = Date.now() - 11 * 60_000
@@ -111,9 +112,9 @@ test('after the grace window the old verdict is intact: dead + cascade', (t) => 
   assert.deepEqual(disabled, [['vm-02', `proxy_probe_failed:${FAIL.error}`]])
 })
 
-test('boot_grace_min=0 restores the pre-grace behavior for operators who want it', (t) => {
+test('boot_grace_min=0 restores the pre-grace behavior for operators who want it', async (t) => {
   const disabled = []
-  const pool = makePool(t, { onDisableVm: (vmId) => disabled.push(vmId) })
+  const pool = await makePool(t, { onDisableVm: (vmId) => disabled.push(vmId) })
   const p = addProxy(pool)
   pool.bind(p.id, 'vm-02')
   pool.updateConfig({ boot_grace_min: 0 })
@@ -125,9 +126,9 @@ test('boot_grace_min=0 restores the pre-grace behavior for operators who want it
   assert.deepEqual(disabled, ['vm-02'])
 })
 
-test('boot-grace does not touch the success path: a recovered proxy resumes its slots', (t) => {
+test('boot-grace does not touch the success path: a recovered proxy resumes its slots', async (t) => {
   const enabled = []
-  const pool = makePool(t, { onEnableVm: (vmId) => enabled.push(vmId) })
+  const pool = await makePool(t, { onEnableVm: (vmId) => enabled.push(vmId) })
   const p = addProxy(pool)
   pool.bind(p.id, 'vm-02')
   fail(pool, p, 1)
@@ -139,8 +140,8 @@ test('boot-grace does not touch the success path: a recovered proxy resumes its 
   assert.deepEqual(enabled, ['vm-02'])
 })
 
-test('updateConfig validates boot_grace_min bounds', (t) => {
-  const pool = makePool(t)
+test('updateConfig validates boot_grace_min bounds', async (t) => {
+  const pool = await makePool(t)
   assert.equal(pool.updateConfig({ boot_grace_min: 15 }).ok, true)
   assert.equal(pool.state.config.boot_grace_min, 15)
   assert.equal(pool.updateConfig({ boot_grace_min: 0 }).ok, true)

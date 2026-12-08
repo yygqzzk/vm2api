@@ -40,6 +40,8 @@ import {
   cacheWriteSplit,
   copyText,
   clientSessionLabel,
+  displayInputTokens,
+  displayTotalTokens,
   effectiveMultiplier,
   finalProviderName,
   hasFastMode,
@@ -85,17 +87,17 @@ function MetricCard({
   value: string
 }) {
   return (
-    <div className='flex items-center gap-3 rounded-lg border bg-card p-3'>
+    <div className='flex min-w-0 items-center gap-2.5 rounded-lg border bg-card p-2.5 sm:gap-3 sm:p-3'>
       <div
         className={cn(
-          'flex h-9 w-9 items-center justify-center rounded-lg',
+          'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg sm:h-9 sm:w-9',
           bgClass
         )}
       >
         <Icon className={cn('h-4 w-4', iconClass)} />
       </div>
-      <div>
-        <div className='text-xs text-muted-foreground'>{label}</div>
+      <div className='min-w-0 overflow-hidden'>
+        <div className='truncate text-xs text-muted-foreground'>{label}</div>
         <div className='font-mono text-sm font-semibold'>{value}</div>
       </div>
     </div>
@@ -112,9 +114,14 @@ function BillingRow({
   className?: string
 }) {
   return (
-    <div className={cn('flex justify-between gap-3', className)}>
-      <span className='text-muted-foreground'>{label}:</span>
-      <span className='text-right font-mono'>{children}</span>
+    <div
+      className={cn(
+        'flex items-baseline justify-between gap-2 sm:gap-3',
+        className
+      )}
+    >
+      <span className='min-w-0 text-muted-foreground'>{label}:</span>
+      <span className='min-w-0 text-right font-mono break-all'>{children}</span>
     </div>
   )
 }
@@ -359,7 +366,12 @@ export function SummaryTab({
     row.vmId && !String(row.vmId).toLowerCase().startsWith('gemini:')
   )
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
-  const totalTokens = row.totalTokens
+  const effectiveInputTokens = displayInputTokens(row)
+  const billedInputTotal =
+    row.inputTokens +
+    (row.cacheCreationInputTokens ?? 0) +
+    row.cacheReadInputTokens
+  const totalTokens = displayTotalTokens(row)
   const breakdown = row.costBreakdown
   const tokenSplit = cacheWriteSplit({
     total: row.cacheCreationInputTokens,
@@ -398,10 +410,10 @@ export function SummaryTab({
   }, [scrollToRedirect])
 
   return (
-    <div className='space-y-6'>
+    <div className='space-y-4 sm:space-y-6'>
       <div
         className={cn(
-          'flex items-center gap-4 rounded-lg border p-4',
+          'flex items-start gap-3 rounded-lg border p-3 sm:items-center sm:gap-4 sm:p-4',
           inFlight
             ? 'border-sky-200 bg-sky-50 dark:border-sky-800 dark:bg-sky-950/20'
             : committedFailure
@@ -495,7 +507,10 @@ export function SummaryTab({
                 </span>
               ) : null}
               {slotEmail && slotEmail !== slotCode ? (
-                <span className='truncate' title={slotEmail}>
+                <span
+                  className='max-w-full min-w-0 break-all sm:truncate'
+                  title={slotEmail}
+                >
                   账号：
                   <span className='font-medium text-foreground'>
                     {slotEmail}
@@ -515,7 +530,7 @@ export function SummaryTab({
           <h4 className='text-sm font-semibold text-muted-foreground'>
             关键指标
           </h4>
-          <div className='grid grid-cols-2 gap-3'>
+          <div className='grid grid-cols-2 gap-2.5 sm:gap-3'>
             {totalCost != null ? (
               <MetricCard
                 icon={DollarSign}
@@ -546,7 +561,7 @@ export function SummaryTab({
             {rate != null ? (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <div>
+                  <div className='min-w-0'>
                     <MetricCard
                       icon={Zap}
                       iconClass='text-amber-600'
@@ -612,61 +627,61 @@ export function SummaryTab({
           <h4 className='text-sm font-semibold'>会话信息</h4>
           <div className='divide-y rounded-lg border bg-card'>
             {row.sessionId ? (
-              <div className='flex items-center gap-2 p-4'>
+              <div className='flex flex-col gap-1 p-3 sm:flex-row sm:items-center sm:gap-2 sm:p-4'>
                 <span className='shrink-0 text-xs text-muted-foreground'>
                   出站 Session
                 </span>
                 <Link
                   to='/logs'
                   search={{ sessionId: row.sessionId }}
-                  className='min-w-0 truncate font-mono text-xs underline-offset-2 hover:underline'
+                  className='min-w-0 font-mono text-xs break-all underline-offset-2 hover:underline sm:truncate'
                 >
                   {row.sessionId}
                 </Link>
               </div>
             ) : null}
             {row.clientSessionId && row.clientSessionId !== row.sessionId ? (
-              <div className='flex items-center gap-2 p-4'>
+              <div className='flex flex-col gap-1 p-3 sm:flex-row sm:items-center sm:gap-2 sm:p-4'>
                 <span className='shrink-0 text-xs text-muted-foreground'>
                   客户端 Session
                 </span>
                 <Link
                   to='/logs'
                   search={{ sessionId: row.clientSessionId }}
-                  className='min-w-0 truncate font-mono text-xs text-muted-foreground underline-offset-2 hover:underline'
+                  className='min-w-0 font-mono text-xs break-all text-muted-foreground underline-offset-2 hover:underline sm:truncate'
                 >
                   {row.clientSessionId}
                 </Link>
               </div>
             ) : !row.clientSessionId && clientSession ? (
-              <div className='flex items-center gap-2 p-4'>
+              <div className='flex flex-col gap-1 p-3 sm:flex-row sm:items-center sm:gap-2 sm:p-4'>
                 <span className='shrink-0 text-xs text-muted-foreground'>
                   客户端 Session
                 </span>
-                <span className='min-w-0 truncate font-mono text-xs text-muted-foreground'>
+                <span className='min-w-0 font-mono text-xs break-all text-muted-foreground sm:truncate'>
                   {clientSession}
                 </span>
               </div>
             ) : null}
             {row.inboundDeviceId ? (
-              <div className='flex items-center gap-2 p-4'>
+              <div className='flex flex-col gap-1 p-3 sm:flex-row sm:items-center sm:gap-2 sm:p-4'>
                 <span className='shrink-0 text-xs text-muted-foreground'>
                   Device ID
                 </span>
-                <span className='min-w-0 truncate font-mono text-xs'>
+                <span className='min-w-0 font-mono text-xs break-all sm:truncate'>
                   {row.inboundDeviceId}
                 </span>
               </div>
             ) : null}
             {row.requestId ? (
-              <div className='flex items-center gap-2 p-4'>
+              <div className='flex flex-col gap-1 p-3 sm:flex-row sm:items-center sm:gap-2 sm:p-4'>
                 <span className='shrink-0 text-xs text-muted-foreground'>
                   Request ID
                 </span>
                 <button
                   type='button'
                   title='点击复制执行请求 ID'
-                  className='min-w-0 text-left font-mono text-xs break-all hover:underline'
+                  className='min-w-0 text-left font-mono text-xs break-all hover:underline sm:truncate'
                   onClick={() => row.requestId && void copyText(row.requestId)}
                 >
                   {row.requestId}
@@ -702,7 +717,7 @@ export function SummaryTab({
               </div>
             ) : null}
             {row.reasoningEffort ? (
-              <div className='flex items-center gap-2 p-4'>
+              <div className='flex items-center gap-2 p-3 sm:p-4'>
                 <span className='shrink-0 text-xs text-muted-foreground'>
                   思考强度
                 </span>
@@ -720,9 +735,13 @@ export function SummaryTab({
           </SectionTitle>
           <div className='divide-y rounded-lg border bg-card'>
             {row.clientIp ? (
-              <div className='flex items-center justify-between gap-3 p-3'>
-                <span className='text-xs text-muted-foreground'>IP</span>
-                <code className='font-mono text-xs'>{row.clientIp}</code>
+              <div className='flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 p-3'>
+                <span className='shrink-0 text-xs text-muted-foreground'>
+                  IP
+                </span>
+                <code className='min-w-0 font-mono text-xs break-all'>
+                  {row.clientIp}
+                </code>
               </div>
             ) : null}
             {row.userAgent ? (
@@ -736,21 +755,25 @@ export function SummaryTab({
               </div>
             ) : null}
             {row.endpoint ? (
-              <div className='flex items-center justify-between gap-3 p-3'>
-                <span className='flex items-center gap-1 text-xs text-muted-foreground'>
+              <div className='flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 p-3'>
+                <span className='flex shrink-0 items-center gap-1 text-xs text-muted-foreground'>
                   <Globe className='h-3 w-3' />
                   Endpoint
                 </span>
-                <code className='font-mono text-xs'>
+                <code className='min-w-0 font-mono text-xs break-all'>
                   {row.method ? `${row.method} ` : ''}
                   {row.endpoint}
                 </code>
               </div>
             ) : null}
             {row.protocol ? (
-              <div className='flex items-center justify-between gap-3 p-3'>
-                <span className='text-xs text-muted-foreground'>协议</span>
-                <code className='font-mono text-xs'>{row.protocol}</code>
+              <div className='flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 p-3'>
+                <span className='shrink-0 text-xs text-muted-foreground'>
+                  协议
+                </span>
+                <code className='min-w-0 font-mono text-xs break-all'>
+                  {row.protocol}
+                </code>
               </div>
             ) : null}
           </div>
@@ -768,6 +791,14 @@ export function SummaryTab({
                 {formatTokenAmount(row.inputTokens)} tokens
                 <Cost value={breakdown?.input} />
               </BillingRow>
+              {effectiveInputTokens > billedInputTotal ? (
+                <BillingRow
+                  label='实际加载输入（含注入提示词，不计费）'
+                  className='text-xs text-muted-foreground'
+                >
+                  {formatTokenAmount(effectiveInputTokens)} tokens
+                </BillingRow>
+              ) : null}
               <BillingRow label='输出'>
                 {formatTokenAmount(row.outputTokens)} tokens
                 <Cost value={breakdown?.output} />
@@ -863,7 +894,7 @@ export function SummaryTab({
               <Badge
                 key={setting.key}
                 variant='outline'
-                className='text-xs'
+                className='max-w-full text-xs break-all whitespace-normal'
                 title={setting.value ?? undefined}
               >
                 {setting.label}
@@ -894,25 +925,25 @@ export function SummaryTab({
         <div className='space-y-2 rounded-lg border bg-card p-3'>
           {audit.hasActualMismatch ? (
             <>
-              <div className='flex items-center gap-2'>
+              <div className='flex flex-wrap items-center gap-2'>
                 <span className='min-w-[6rem] text-xs text-muted-foreground'>
                   请求模型
                 </span>
-                <code className='rounded bg-slate-100 px-1.5 py-0.5 text-xs dark:bg-slate-800'>
+                <code className='min-w-0 rounded bg-slate-100 px-1.5 py-0.5 text-xs break-all dark:bg-slate-800'>
                   {audit.effectiveRequestModel}
                 </code>
               </div>
-              <div className='flex items-center gap-2'>
+              <div className='flex flex-wrap items-center gap-2'>
                 <span className='min-w-[6rem] text-xs text-muted-foreground'>
                   实际响应模型
                 </span>
-                <code className='rounded bg-slate-100 px-1.5 py-0.5 text-xs dark:bg-slate-800'>
+                <code className='min-w-0 rounded bg-slate-100 px-1.5 py-0.5 text-xs break-all dark:bg-slate-800'>
                   {audit.secondaryActualModel}
                 </code>
               </div>
             </>
           ) : (
-            <code className='rounded bg-slate-100 px-1.5 py-0.5 text-xs dark:bg-slate-800'>
+            <code className='inline-block max-w-full rounded bg-slate-100 px-1.5 py-0.5 text-xs break-all dark:bg-slate-800'>
               {audit.effectiveRequestModel ?? '-'}
             </code>
           )}
@@ -926,11 +957,11 @@ export function SummaryTab({
           </SectionTitle>
           <div className='rounded-lg border bg-blue-50 p-3 dark:bg-blue-950/20'>
             <div className='flex flex-wrap items-center gap-2'>
-              <code className='rounded bg-blue-100 px-1.5 py-0.5 text-xs text-blue-800 dark:bg-blue-900/50 dark:text-blue-200'>
+              <code className='min-w-0 rounded bg-blue-100 px-1.5 py-0.5 text-xs break-all text-blue-800 dark:bg-blue-900/50 dark:text-blue-200'>
                 {row.originalModel}
               </code>
-              <ArrowRight className='h-3.5 w-3.5 text-blue-500' />
-              <code className='rounded bg-emerald-100 px-1.5 py-0.5 text-xs text-emerald-800 ring-1 ring-emerald-300 dark:bg-emerald-900/50 dark:text-emerald-200 dark:ring-emerald-700'>
+              <ArrowRight className='h-3.5 w-3.5 shrink-0 text-blue-500' />
+              <code className='min-w-0 rounded bg-emerald-100 px-1.5 py-0.5 text-xs break-all text-emerald-800 ring-1 ring-emerald-300 dark:bg-emerald-900/50 dark:text-emerald-200 dark:ring-emerald-700'>
                 {row.model}
               </code>
             </div>
@@ -978,7 +1009,7 @@ export function SummaryTab({
                   <Badge
                     key={key}
                     variant='outline'
-                    className='font-mono text-[10px]'
+                    className='max-w-full font-mono text-[10px] break-all whitespace-normal'
                   >
                     {key}=
                     {typeof value === 'object' && value !== null

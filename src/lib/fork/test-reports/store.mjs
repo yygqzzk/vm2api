@@ -1,6 +1,8 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { applyMigrations, withTransaction } from '../../db/database.mjs'
+import { withTransaction } from '../../db/database.mjs'
 import { SettingsRepo } from '../../db/repos/settings-repo.mjs'
 import { getVm } from '../../vm/vm-registry.mjs'
 import { isCodexVm } from '../../vm/vm-kind.mjs'
@@ -30,6 +32,49 @@ function summary(record) {
   return { ...rest, rule_enabled: rule.enabled, reason: evaluation.reason, text_preview: text?.slice(0, 160) || null }
 }
 
+function sha256Hex(s) {
+  return createHash('sha256').update(s).digest('hex')
+}
+
+function applyForkMigrations(db, migrationsDir) {
+  db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    name TEXT,
+    checksum TEXT,
+    applied_at TEXT
+  )`)
+  const files = fs.existsSync(migrationsDir)
+    ? fs
+        .readdirSync(migrationsDir)
+        .filter((f) => /^\d+.*\.sql$/.test(f))
+        .sort()
+    : []
+  const appliedRows = db.prepare('SELECT version, checksum FROM schema_migrations').all()
+  const applied = new Map(appliedRows.map((r) => [String(r.version), String(r.checksum || '')]))
+  const insert = db.prepare('INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)')
+  for (const file of files) {
+    const version = file.split('_')[0]
+    const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8')
+    const lf = sql.replace(/\r\n/g, '\n')
+    const canonical = sha256Hex(lf)
+    const variants = new Set([sha256Hex(sql), canonical, sha256Hex(lf.replace(/\n/g, '\r\n'))])
+    if (applied.has(version)) {
+      const stored = applied.get(version)
+      if (stored && !variants.has(stored)) {
+        throw new Error(`migration checksum mismatch for ${file}: applied=${stored} current=${canonical}`)
+      }
+      if (stored !== canonical) {
+        db.prepare('UPDATE schema_migrations SET checksum = ? WHERE version = ?').run(canonical, version)
+      }
+      continue
+    }
+    withTransaction(db, () => {
+      db.exec(sql)
+      insert.run(version, file, canonical, new Date().toISOString())
+    })
+  }
+}
+
 export class TestReports {
   constructor({
     db,
@@ -42,7 +87,7 @@ export class TestReports {
     const migrationsDir = fileURLToPath(
       new URL(db?.engine === 'postgres' ? './pg-migrations/' : './migrations/', import.meta.url),
     )
-    applyMigrations(db, { migrationsDir })
+    applyForkMigrations(db, migrationsDir)
     this.db = db
     this.settings = new SettingsRepo(db)
     this.vm = vm

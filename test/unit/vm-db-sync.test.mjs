@@ -1,9 +1,10 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDatabase, closeDatabase, getDb } from '../../src/lib/db/database.mjs'
+import { closeDatabase, getDb } from '../../src/lib/db/database.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
 import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
@@ -49,13 +50,14 @@ function seedVmFile(id = 'vm-t1', extra = {}) {
   return vm
 }
 
-beforeEach(() => {
+beforeEach(async (t) => {
   project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vmsync-'))
-  openDatabase({ dataDir: path.join(project, 'data') })
+  await useTestDatabase(t, { global: true })
 })
 
-afterEach(() => {
+afterEach(async () => {
   stopVmWatch()
+  await flushVmDbSyncAsync()
   setVmWriteHook(null)
   setVmDbSyncPgPool(null)
   resetVmDbSyncState()
@@ -81,7 +83,7 @@ test('initVmDbSync reconciles existing vm files into DB (credentials included)',
   assert.equal(repo.getActiveVmId(), 'vm-t1')
 })
 
-test('startup reclaims deleted users assigned VMs, including DB-only restored records', () => {
+test('startup reclaims deleted users assigned VMs, including DB-only restored records', async () => {
   process.env.KIN_DB_SECRET = 'reclaim-test-secret'
   const users = new UsersRepo(getDb())
   for (const id of ['deleted-owner', 'live-owner', 'disabled-owner']) {
@@ -100,6 +102,7 @@ test('startup reclaims deleted users assigned VMs, including DB-only restored re
   fs.rmSync(path.join(project, 'vms', 'restored.json'))
 
   const result = initVmDbSync(project, { watch: false })
+  await flushVmDbSyncAsync()
   assert.deepEqual(result.reclaimed_vm_ids.sort(), ['assigned', 'legacy', 'restored'])
   for (const id of result.reclaimed_vm_ids) {
     const vm = JSON.parse(fs.readFileSync(path.join(project, 'vms', `${id}.json`), 'utf8'))
@@ -126,7 +129,7 @@ test('startup reclaims deleted users assigned VMs, including DB-only restored re
   assert.equal(fs.readFileSync(path.join(project, 'vms', 'assigned.json'), 'utf8'), before)
 })
 
-test('startup ownership recovery skips an unreadable slot and continues with valid assignments', (t) => {
+test('startup ownership recovery skips an unreadable slot and continues with valid assignments', async (t) => {
   const users = new UsersRepo(getDb())
   users.insert({ id: 'deleted-owner', username: 'deleted', password_hash: 'unused', role: 'user' })
   users.remove('deleted-owner')
@@ -136,6 +139,7 @@ test('startup ownership recovery skips an unreadable slot and continues with val
   t.mock.method(console, 'warn', (message) => warnings.push(message))
 
   const result = initVmDbSync(project, { watch: false })
+  await flushVmDbSyncAsync()
   assert.deepEqual(result.reclaimed_vm_ids, ['assigned'])
   assert.ok(warnings.some((message) => /ownership recovery skipped broken.json/.test(message)))
   assert.equal(new VmsRepo(getDb()).get('assigned').vm.owner_user_id, null)
@@ -159,10 +163,11 @@ test('write-through hook mirrors persistOauthToVm into DB', () => {
   assert.equal(row.vm.claude.access_token, undefined)
 })
 
-test('vm-registry writes are mirrored (setVmSchedulable)', () => {
+test('vm-registry writes are mirrored (setVmSchedulable)', async () => {
   seedVmFile('vm-t3')
   initVmDbSync(project, { watch: false })
   setVmSchedulable(project, 'vm-t3', false, 'proxy_desynced')
+  await flushVmDbSyncAsync()
   const row = new VmsRepo(getDb()).get('vm-t3')
   assert.equal(row.schedulable, false)
   assert.equal(row.vm.schedule_disabled_reason, 'proxy_desynced')
@@ -233,10 +238,11 @@ test('reconcile prunes pool members whose slot vanished outside the panel', () =
   assert.deepEqual(pools.get(pool.id).vm_ids, ['vm-p7'])
 })
 
-test('removeVmFromDb drops the row', () => {
+test('removeVmFromDb drops the row', async () => {
   seedVmFile('vm-t5')
   initVmDbSync(project, { watch: false })
   assert.equal(removeVmFromDb('vm-t5'), true)
+  await flushVmDbSyncAsync()
   assert.equal(new VmsRepo(getDb()).get('vm-t5'), null)
 })
 
@@ -454,6 +460,7 @@ test('atomicWriteJson hook passes object to syncVmFile without re-reading disk a
     return origReadFileSync.call(this, p, ...rest)
   })
   atomicWriteJson(targetFile, { id: 'vm-bulk-1', name: 'direct-pass', status: 'running', claude: { has_access: true } })
+  await flushVmDbSyncAsync()
   assert.equal(readTargetCount, 0, 'write-through syncVmFile must skip re-reading vm.json when object is passed')
   assert.equal(new VmsRepo(getDb()).get('vm-bulk-1').name, 'direct-pass')
 

@@ -108,6 +108,7 @@ import {
   createSchedulerClient,
 } from '../transport/scheduler-client.mjs'
 import { isCragDebian13Kernel, isCustomKvmMode, isCustomOsSlot } from '../vm/custom-os-runtime.mjs'
+import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { effectiveSlotCount, isHeadlessBridgeSlot } from '../vm/slot-capacity.mjs'
@@ -222,12 +223,78 @@ async function saveResetWatermarksPgAsync(executor, incoming, now = Date.now()) 
 }
 
 export const DEFAULT_TELEMETRY_INTERVAL_MS = 2_000
+export const DEFAULT_TELEMETRY_FULL_HEARTBEAT_MS = 45_000
+export const DEFAULT_AUTO_TIER_CHECK_INTERVAL_MS = 30_000
 const PERMANENT_PENALTY_THRESHOLD_MS = 8e15
 const DEFAULT_AUX_CACHE_TTL_MS = 10_000
 const DEFAULT_GEMINI_ENVS_TTL_MS = 5_000
 const AUX_CACHE_PREFIX = 'sched:aux:'
 const AUX_ENDPOINTS_KEY = `${AUX_CACHE_PREFIX}api_endpoints`
 const AUX_GEMINI_OWNERS_KEY = `${AUX_CACHE_PREFIX}gemini_owners`
+
+/**
+ * Mirror of Rust `DataplanePlatforms::parse_env` (`gateway-bin/src/config.rs`):
+ * resolves which node platforms have dynamic quota/busy state owned by the
+ * embedded Rust dataplane so Node's control-plane telemetry omits those fields.
+ */
+function isEmbeddedRustGateway(env = process.env) {
+  return String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
+}
+
+export function resolveRustDataplaneOwnedPlatforms(env = process.env) {
+  const off = { anthropic: false, codex: false, gemini: false, api: false }
+  if (!isEmbeddedRustGateway(env)) return off
+  const platformsRaw = String(env?.KIN_RUST_DATAPLANE_PLATFORMS || '')
+    .trim()
+    .toLowerCase()
+  if (platformsRaw) {
+    if (platformsRaw === 'off' || platformsRaw === 'none' || platformsRaw === '0' || platformsRaw === 'false') {
+      return off
+    }
+    if (platformsRaw === 'all' || platformsRaw === '*') {
+      return { anthropic: true, codex: true, gemini: true, api: true }
+    }
+    const out = { ...off }
+    for (const tok of platformsRaw.split(',')) {
+      switch (tok.trim()) {
+        case 'all':
+        case '*':
+          return { anthropic: true, codex: true, gemini: true, api: true }
+        case 'anthropic':
+        case 'claude':
+        case 'cc':
+          out.anthropic = true
+          break
+        case 'codex':
+        case 'openai':
+          out.codex = true
+          break
+        case 'gemini':
+        case 'google':
+          out.gemini = true
+          break
+        case 'api':
+        case 'api_direct':
+        case 'direct':
+          out.api = true
+          break
+        default:
+          break
+      }
+    }
+    return out
+  }
+  const mode = String(env?.KIN_RUST_DATAPLANE_MODE || '')
+    .trim()
+    .toLowerCase()
+  if (mode === 'all' || mode === '*') {
+    return { anthropic: true, codex: true, gemini: true, api: true }
+  }
+  if (mode === 'anthropic') {
+    return { anthropic: true, codex: false, gemini: false, api: true }
+  }
+  return off
+}
 
 const VIRTUAL_POOL_SET = new Set(Object.values(VIRTUAL_POOL_IDS))
 
@@ -339,20 +406,122 @@ export function resolveVirtualPoolId({ modelFamily = null, nodeTypes = null, pro
   return VIRTUAL_POOL_IDS.all
 }
 
+export const VALID_SCHEDULER_ERROR_CLASSES = Object.freeze(
+  new Set([
+    'rate_limit429',
+    'overloaded529',
+    'kernel_busy',
+    'quota_exhausted',
+    'auth_error',
+    'server5xx',
+    'client4xx',
+    'context_too_long',
+    'request_protocol',
+    'jev_blocked',
+    'refusal',
+    'permanent_ban',
+    'transport',
+    'timeout',
+    'unknown',
+  ]),
+)
+
+const SCHEDULER_ERROR_CLASS_ALIASES = Object.freeze({
+  rate_limit_429: 'rate_limit429',
+  overloaded_529: 'overloaded529',
+})
+
+export function normalizeSchedulerErrorClass(rawErrorClass, fallback = null) {
+  const trimmed = typeof rawErrorClass === 'string' ? rawErrorClass.trim().toLowerCase() : ''
+  if (trimmed) {
+    if (VALID_SCHEDULER_ERROR_CLASSES.has(trimmed)) return trimmed
+    if (Object.hasOwn(SCHEDULER_ERROR_CLASS_ALIASES, trimmed)) {
+      return SCHEDULER_ERROR_CLASS_ALIASES[trimmed]
+    }
+  }
+  if (!fallback) return trimmed ? classifyErrorClass({ errorCode: trimmed }) : undefined
+  return classifyErrorClass({
+    ...fallback,
+    errorCode: fallback.errorCode || trimmed,
+  })
+}
+
+export function vmProxyReady(vm, proxyPool, blockedProxy = proxyBlockedReason(vm?.proxy)) {
+  if (blockedProxy) return false
+  if (!proxyPool) return true
+  const proxyId = vm?.proxy?.id || vm?.proxy_id
+  let hit = null
+  if (proxyId && typeof proxyPool.getById === 'function') {
+    hit = proxyPool.getById(proxyId)
+  }
+  if (!hit && vm?.id && typeof proxyPool.findByVmId === 'function') {
+    hit = proxyPool.findByVmId(vm.id)
+  }
+  if (!hit) return true
+  if (hit.blocked_reason) return false
+  if (isLocalEgressProxy(hit)) return hit.enabled !== false
+  // Keep a single transient 'fail' eligible so boot_grace_min and max_failures stay authoritative.
+  return hit.enabled !== false && hit.status !== 'dead'
+}
+
+/**
+ * Resolve a credential-free egress exit identifier for shared-IP `poison_tracker`.
+ * Prefers managed `proxy_id`; falls back to O(1) `proxyPool.findByVmId(vm.id)` or
+ * normalized `scheme://host:port` with any `userinfo@`, path, query, and fragment stripped.
+ */
+export function resolveExitId({ vm = null, proxy = null, proxyPool = null, proxyUrl = null } = {}) {
+  const p = proxy || vm?.proxy || null
+  const directId = p?.id ?? vm?.proxy_id ?? null
+  if (typeof directId === 'string' && directId.trim()) return directId.trim()
+  if (vm?.id && typeof proxyPool?.findByVmId === 'function') {
+    const hit = proxyPool.findByVmId(vm.id)
+    if (typeof hit?.id === 'string' && hit.id.trim()) return hit.id.trim()
+  }
+  const host = typeof p?.host === 'string' ? p.host.trim() : ''
+  const port = Number(p?.port)
+  if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+    const scheme = String(p?.protocol || p?.scheme || 'socks5')
+      .trim()
+      .toLowerCase()
+    const fmtHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+    return `${scheme}://${fmtHost.toLowerCase()}:${port}`
+  }
+  const rawUrl =
+    (typeof proxyUrl === 'string' && proxyUrl.trim()) ||
+    (typeof p?.url === 'string' && p.url.trim()) ||
+    (typeof p?.raw === 'string' && p.raw.trim()) ||
+    ''
+  if (!rawUrl) return null
+  const sep = rawUrl.indexOf('://')
+  const scheme = sep >= 0 ? rawUrl.slice(0, sep).trim().toLowerCase() : 'socks5'
+  const rest = sep >= 0 ? rawUrl.slice(sep + 3) : rawUrl
+  const authority = rest.split(/[/?#]/, 1)[0].trim()
+  const atIdx = authority.lastIndexOf('@')
+  const hostPort = (atIdx >= 0 ? authority.slice(atIdx + 1) : authority).trim()
+  return hostPort ? `${scheme}://${hostPort.toLowerCase()}` : null
+}
+
 export function classifyErrorClass({
   status = 0,
   errorCode = '',
   reason = '',
+  scope = '',
   upstreamType = '',
   isTimeout = false,
   isTransport = false,
 } = {}) {
   const st = Number(status) || 0
   const sig = `${errorCode || ''} ${reason || ''} ${upstreamType || ''}`.toLowerCase()
+  const normScope = String(scope || '')
+    .trim()
+    .toLowerCase()
   if (isTimeout || st === 504 || st === 408 || /timeout|timed_out/.test(sig)) return 'timeout'
   if (
     isTransport ||
-    /econnrefused|econnreset|epipe|enotfound|etimedout|socket|transport|network|fetch failed/.test(sig)
+    normScope === 'proxy' ||
+    /econnrefused|econnreset|epipe|enotfound|etimedout|socket|transport|network|fetch failed|proxy_or_edge_forbidden|proxy_edge_403|proxy_transport_failure/.test(
+      sig,
+    )
   ) {
     return 'transport'
   }
@@ -366,6 +535,12 @@ export function classifyErrorClass({
   if (/jev_block|jev_intercept|intercept_block/.test(sig)) return 'jev_blocked'
   if (/refusal/.test(sig)) return 'refusal'
   if (/context_length|context_too_long|prompt_too_long|too_many_tokens/.test(sig)) return 'context_too_long'
+  if (sig.includes('runtime_queue_full')) return 'kernel_busy'
+  // CRAG host admission answers before dispatch (an entitlement republish holding the host lock, or the host
+  // subscription's running slots being full). They say nothing about the slot's credential, and the failover
+  // policy already moves on without a cooldown; reported as 403 auth_error they cooled every local slot for the
+  // retry-after window and showed it as auth_dead (不可调度) on the panel.
+  if (/license_crag_host_(?:usage_unverified|over_quota)/.test(sig)) return 'kernel_busy'
   if (
     st === 529 ||
     (/overload/.test(sig) &&
@@ -377,7 +552,13 @@ export function classifyErrorClass({
   }
   if (/quota_exhausted|account_quota_exhausted|insufficient_quota|usage_limit/.test(sig)) return 'quota_exhausted'
   if (st === 429 || /rate_limit/.test(sig)) return 'rate_limit429'
-  if (st === 401 || st === 403 || /auth_error|authentication|unauthorized|permission_denied|oauth_required/.test(sig)) {
+  if (
+    st === 401 ||
+    st === 403 ||
+    /auth_error|authentication|unauthorized|permission_denied|oauth_required|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required/.test(
+      sig,
+    )
+  ) {
     return 'auth_error'
   }
   if (/principal_identity_drift|drifted from locked principal/.test(sig)) return 'server5xx'
@@ -1314,6 +1495,7 @@ function geminiQuotaExhaustedError(explain, retryAfterSec = null) {
   })
   if (retryAfterSec != null) err.retryAfter = retryAfterSec
   err.upstreamReason = 'quota_exhausted'
+  err.localError = true
   return err
 }
 
@@ -1587,6 +1769,8 @@ export class SchedulerRuntime {
   #hostMemoryPressure
   #externalLoadProvider
   #telemetryIntervalMs
+  #telemetryFullHeartbeatMs
+  #autoTierCheckIntervalMs
   #drainIntervalMs
   #onError
   #pgPool
@@ -1604,6 +1788,9 @@ export class SchedulerRuntime {
   #hasCodexNodes = false
   #lastRuntimeRepo = null
   #telemetryTimer = null
+  #telemetryInFlight = false
+  #lastPushedTelemetryByKey = new Map()
+  #lastFullTelemetryPushAt = 0
   #syncInFlight = null
   #syncPending = false
   #penaltyRepo = null
@@ -1612,6 +1799,7 @@ export class SchedulerRuntime {
   #activePenaltiesInflight = null
   #activePenaltiesObserved = false
   #liveStickyBindings = new Map()
+  #leaseExitIds = new Map()
   #started = false
   #apiEndpointsCache = null
   #geminiOwnerMapCache = null
@@ -1624,6 +1812,7 @@ export class SchedulerRuntime {
   #unsubLocalClearer = null
   #dailySessionLeases = new Map()
   #lastAutoTierSignature = ''
+  #lastAutoTierCheckedAt = 0
   #stickyCleanupHooks = new Set()
   #resetSlotKernel = null
 
@@ -1682,6 +1871,14 @@ export class SchedulerRuntime {
       options.telemetryIntervalMs != null
         ? Math.max(0, Number(options.telemetryIntervalMs))
         : DEFAULT_TELEMETRY_INTERVAL_MS
+    this.#telemetryFullHeartbeatMs =
+      options.telemetryFullHeartbeatMs != null
+        ? Math.max(0, Number(options.telemetryFullHeartbeatMs))
+        : DEFAULT_TELEMETRY_FULL_HEARTBEAT_MS
+    this.#autoTierCheckIntervalMs =
+      options.autoTierCheckIntervalMs != null
+        ? Math.max(0, Number(options.autoTierCheckIntervalMs))
+        : DEFAULT_AUTO_TIER_CHECK_INTERVAL_MS
     this.#drainIntervalMs =
       options.drainIntervalMs != null ? Math.max(50, Number(options.drainIntervalMs)) : DEFAULT_DRAIN_INTERVAL_MS
     this.#onError = typeof options.onError === 'function' ? options.onError : null
@@ -1702,7 +1899,7 @@ export class SchedulerRuntime {
         isStandby,
         drainIntervalMs: this.#drainIntervalMs,
         onBootstrap: (ctx) => this.#buildBootstrapPayload(ctx),
-        onDrain: (batch) => this.#persistDrainBatch(batch),
+        onDrain: isEmbeddedRustGateway() ? null : (batch) => this.#persistDrainBatch(batch),
         onError: (err, info) => {
           this.#onError?.(err, info)
         },
@@ -2107,6 +2304,7 @@ export class SchedulerRuntime {
 
   #pushDailySessionsUsedTelemetry(vm, nodeKey, now = Date.now()) {
     if (!nodeKey || this.#client?.stopped) return
+    if (resolveRustDataplaneOwnedPlatforms().anthropic) return
     const dailyGate = this.#resolveDailySessionGate()
     if (!dailyGate) return
     const targets = this.#resolveClaudeSiblingVms(vm, nodeKey)
@@ -2120,6 +2318,9 @@ export class SchedulerRuntime {
       })
     }
     if (!updates.length) return
+    for (const u of updates) {
+      if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+    }
     if (typeof this.#client?.enqueueTelemetry === 'function') {
       try {
         this.#client.enqueueTelemetry(updates)
@@ -2132,6 +2333,7 @@ export class SchedulerRuntime {
   }
 
   #trackDailySessionLease(res, req) {
+    if (resolveRustDataplaneOwnedPlatforms().anthropic) return
     const dailyGate = this.#resolveDailySessionGate()
     if (!dailyGate || !res?.lease_id) return
     if (!shouldGateSchedulerLease(req, res)) return
@@ -3187,6 +3389,7 @@ export class SchedulerRuntime {
       anthropic_quota: anthropicQuota,
     }
     this.#lastAutoTierSignature = `${resetPriority ? '1' : '0'}|${autoTierParts.join(',')}`
+    this.#lastAutoTierCheckedAt = Date.now()
     this.#lastSnapshot = snapshot
     this.#poolsById = poolsById
     this.#nodesByKey = nodesByKey
@@ -3232,6 +3435,7 @@ export class SchedulerRuntime {
       dailyGate.maybeRetryHydration?.(now)
     }
     const dailyGateFailClosed = Boolean(dailyGateCfg?.enabled && (dailyGate?.isHydrating || dailyGate?.hydrationError))
+    const ownedDataplane = resolveRustDataplaneOwnedPlatforms()
 
     for (const rawVm of vms) {
       if (!rawVm?.id) continue
@@ -3319,6 +3523,8 @@ export class SchedulerRuntime {
       const quotaOverride = !codex ? vmQuotaOverrideOf(vm) : null
       const modelAllowlist = normalizeModelAllowlist(vm)
       const extCount = Number(externalVms?.[vm.id] ?? externalVms?.[node_key] ?? 0)
+      const omitDynamicQuota = codex ? ownedDataplane.codex : ownedDataplane.anthropic
+      const proxyPool = this.#resolveProxyPool()
       const update = {
         node_key,
         schedulable,
@@ -3326,24 +3532,28 @@ export class SchedulerRuntime {
         active_hours_ok: Boolean(activeHoursRes.active),
         active_hours_window: activeHoursWindow,
         host_memory_pressure: Boolean(hostMemoryPressure),
-        new_sessions_blocked: newSessionsBlocked,
-        proxy_ready: !blockedProxy,
+        proxy_ready: vmProxyReady(vm, proxyPool, blockedProxy),
         crag_license_ok: cragLicenseOk,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
         plan_tier: planTier,
         model_allowlist: modelAllowlist,
-        quota_reset_5h_at_ms: reset5hMs,
-        quota_reset_7d_at_ms: reset7dMs,
+      }
+      if (!omitDynamicQuota) {
+        update.new_sessions_blocked = newSessionsBlocked
+        update.quota_reset_5h_at_ms = reset5hMs
+        update.quota_reset_7d_at_ms = reset7dMs
       }
       if (!codex) {
         update.quota_override = quotaOverride
-        if (dailySessionsUsed != null) update.daily_sessions_used = dailySessionsUsed
+        if (!omitDynamicQuota && dailySessionsUsed != null) update.daily_sessions_used = dailySessionsUsed
       }
-      if (u5 != null) update.quota_util_5h_pct = u5
-      if (u7 != null) update.quota_util_7d_pct = u7
-      if (uFable7d != null) update.quota_fable_util_7d_pct = uFable7d
+      if (!omitDynamicQuota) {
+        if (u5 != null) update.quota_util_5h_pct = u5
+        if (u7 != null) update.quota_util_7d_pct = u7
+        if (uFable7d != null) update.quota_fable_util_7d_pct = uFable7d
+      }
       Object.assign(update, tempUnschedulableTelemetryFields(vm, now))
-      if (!codex) {
+      if (!codex && !omitDynamicQuota) {
         const cachedHealth =
           gateCtx.poolScheduler?.healthCache?.get?.(vm.id)?.value ??
           (gateCtx.projectRoot
@@ -3365,48 +3575,67 @@ export class SchedulerRuntime {
     }
 
     const geminiEnvs = this.#loadGeminiEnvs()
+    const omitGeminiDynamic = ownedDataplane.gemini
     for (const env of geminiEnvs) {
       const node_id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
       if (!node_id) continue
       const node_key = formatNodeKey('gemini_env', node_id)
       const unschedReason = geminiUnschedulableReason(env)
       const extCount = Number(externalVms?.[node_key] ?? externalVms?.[node_id] ?? 0)
-      const quotaUtil = geminiSharedQuotaUtilPcts(env?.account, now)
-      const runtimeMaxConc =
-        Number.isFinite(Number(env?.runtime_max_concurrency)) && Number(env.runtime_max_concurrency) >= 1
-          ? Math.floor(Number(env.runtime_max_concurrency))
-          : null
-      const kernelBusy =
-        typeof env?.kernel_busy === 'boolean'
-          ? env.kernel_busy
-          : Boolean(
-              env?.circuit_open === true ||
-                (Number(env?.queued_turns) > 0 &&
-                  Number(env?.active_turns) >= Number(runtimeMaxConc || env?.max_concurrency || 1)),
-            )
       const memPressure = env?.memory_pressure === true || env?.host_memory_pressure === true
-      const modelGroupQuotas = buildGeminiModelGroupQuotas(env?.account, now, { models: env?.models || [] })
-      updates.push({
+      const update = {
         node_key,
         schedulable: !unschedReason,
         unschedulable_reason: unschedReason,
         active_hours_ok: true,
         host_memory_pressure: memPressure,
-        kernel_busy: kernelBusy,
-        ...(runtimeMaxConc != null ? { runtime_max_concurrency: runtimeMaxConc } : {}),
         proxy_ready: env?.proxy_ready !== false,
         crag_license_ok: env?.license_ok !== false,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
-        model_group_quotas: modelGroupQuotas,
-        ...(quotaUtil.u5 != null ? { quota_util_5h_pct: quotaUtil.u5 } : {}),
-        ...(quotaUtil.u7 != null ? { quota_util_7d_pct: quotaUtil.u7 } : {}),
-      })
+      }
+      if (!omitGeminiDynamic) {
+        const quotaUtil = geminiSharedQuotaUtilPcts(env?.account, now)
+        const runtimeMaxConc =
+          Number.isFinite(Number(env?.runtime_max_concurrency)) && Number(env.runtime_max_concurrency) >= 1
+            ? Math.floor(Number(env.runtime_max_concurrency))
+            : null
+        const kernelBusy =
+          typeof env?.kernel_busy === 'boolean'
+            ? env.kernel_busy
+            : Boolean(
+                env?.circuit_open === true ||
+                  (Number(env?.queued_turns) > 0 &&
+                    Number(env?.active_turns) >= Number(runtimeMaxConc || env?.max_concurrency || 1)),
+              )
+        const modelGroupQuotas = buildGeminiModelGroupQuotas(env?.account, now, { models: env?.models || [] })
+        update.kernel_busy = kernelBusy
+        if (runtimeMaxConc != null) update.runtime_max_concurrency = runtimeMaxConc
+        update.model_group_quotas = modelGroupQuotas
+        if (quotaUtil.u5 != null) update.quota_util_5h_pct = quotaUtil.u5
+        if (quotaUtil.u7 != null) update.quota_util_7d_pct = quotaUtil.u7
+      }
+      updates.push(update)
     }
 
+    const omitApiDynamic = ownedDataplane.api
     const endpoints = this.#loadApiEndpoints()
     for (const ep of endpoints) {
       const upd = buildApiEndpointTelemetryUpdate(ep, now)
-      if (upd) updates.push(upd)
+      if (upd) {
+        if (omitApiDynamic) {
+          delete upd.quota_util_5h_pct
+          delete upd.quota_util_7d_pct
+          delete upd.quota_fable_util_7d_pct
+          delete upd.quota_reset_5h_at_ms
+          delete upd.quota_reset_7d_at_ms
+          delete upd.new_sessions_blocked
+          delete upd.daily_sessions_used
+          delete upd.kernel_busy
+          delete upd.runtime_max_concurrency
+          delete upd.model_group_quotas
+        }
+        updates.push(upd)
+      }
     }
 
     return updates
@@ -3614,6 +3843,7 @@ export class SchedulerRuntime {
         const ack = Number(res?.config_version)
         const committed = Number.isFinite(ack) && ack > 0 ? ack : nextVersion
         this.#configVersion = Math.max(this.#configVersion, committed)
+        this.#resetTelemetryTracking()
       },
     }
   }
@@ -3690,14 +3920,25 @@ export class SchedulerRuntime {
     })
   }
 
+  #resetTelemetryTracking() {
+    this.#lastPushedTelemetryByKey.clear()
+    this.#lastFullTelemetryPushAt = 0
+    this.#lastAutoTierCheckedAt = 0
+  }
+
   #startTelemetryLoop() {
     this.#stopTelemetryLoop()
     if (this.#telemetryIntervalMs <= 0) return
     this.#telemetryTimer = setInterval(() => {
-      if (this.#client.stopped) return
-      this.pushTelemetryNow().catch((err) => {
-        this.#onError?.(err, { phase: 'telemetry_loop' })
-      })
+      if (this.#client.stopped || this.#telemetryInFlight) return
+      this.#telemetryInFlight = true
+      this.pushTelemetryNow(null, { diff: true })
+        .catch((err) => {
+          this.#onError?.(err, { phase: 'telemetry_loop' })
+        })
+        .finally(() => {
+          this.#telemetryInFlight = false
+        })
     }, this.#telemetryIntervalMs)
     this.#telemetryTimer.unref?.()
   }
@@ -3711,6 +3952,7 @@ export class SchedulerRuntime {
   async start({ waitMs = 5_000, startLoops = true } = {}) {
     const res = await this.#client.start({ waitMs, startLoops })
     this.#started = true
+    this.#resetTelemetryTracking()
     if (startLoops) {
       this.#startTelemetryLoop()
       void this.fetchLiveSnapshot({ force: true }).catch(() => {})
@@ -3719,18 +3961,22 @@ export class SchedulerRuntime {
   }
 
   async promoteToLeader({ rebootstrap = true, startDrain = true } = {}) {
-    await this.#client.promoteToLeader({ rebootstrap, startDrain })
+    await this.#client.promoteToLeader({ rebootstrap, startDrain: startDrain && !isEmbeddedRustGateway() })
+    this.#resetTelemetryTracking()
     if (this.#started) {
       this.#startTelemetryLoop()
     }
   }
 
   demoteToStandby() {
+    this.#stopTelemetryLoop()
+    this.#resetTelemetryTracking()
     this.#client.demoteToStandby()
   }
 
   async shutdown({ drain = true, stopProcess = true, timeoutMs = 2_000 } = {}) {
     this.#stopTelemetryLoop()
+    this.#resetTelemetryTracking()
     this.#clearTrackedDailySessionLeases()
     this.#started = false
     try {
@@ -3742,9 +3988,13 @@ export class SchedulerRuntime {
     } catch {}
     this.#unsubLocalClearer = null
     if (this.#ownsClient) {
-      return this.#client.shutdown({ drain: drain && !this.isStandby, stopProcess, timeoutMs })
+      return this.#client.shutdown({
+        drain: drain && !this.isStandby && !isEmbeddedRustGateway(),
+        stopProcess,
+        timeoutMs,
+      })
     }
-    if (drain && !this.isStandby) {
+    if (drain && !this.isStandby && !isEmbeddedRustGateway()) {
       await this.drainPersistenceNow().catch((err) => {
         this.#onError?.(err, { phase: 'shutdown_drain' })
       })
@@ -3803,6 +4053,8 @@ export class SchedulerRuntime {
           const committed = Number.isFinite(ackVersion) && ackVersion > 0 ? ackVersion : nextVersion
           this.#configVersion = Math.max(this.#configVersion, committed)
           driftRetries = 0
+          this.#lastPushedTelemetryByKey.clear()
+          this.#lastFullTelemetryPushAt = 0
         }
         this.invalidateLiveSnapshot()
         if (this.#started && !this.#client.stopped) {
@@ -3829,6 +4081,11 @@ export class SchedulerRuntime {
   }
 
   enqueueTelemetry(updates) {
+    if (Array.isArray(updates)) {
+      for (const u of updates) {
+        if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+      }
+    }
     this.#client.enqueueTelemetry(updates)
   }
 
@@ -3864,6 +4121,7 @@ export class SchedulerRuntime {
     const activeHoursRes = evaluateActiveHours(activeHoursOf(vm), now, vm.timezone)
     const activeHoursWindow = buildActiveHoursWindow(vm, now)
     const memLevel = this.#hostMemoryPressure?.levelForVm?.(vm) ?? hostMemoryLevelForVm(vm)
+    const omitDynamicQuota = resolveRustDataplaneOwnedPlatforms().codex
     const update = {
       node_key: formatNodeKey('codex_vm', vm.id),
       schedulable,
@@ -3871,17 +4129,22 @@ export class SchedulerRuntime {
       active_hours_ok: Boolean(activeHoursRes.active),
       active_hours_window: activeHoursWindow,
       host_memory_pressure: memLevel === HOST_PRESSURE_CRITICAL,
-      new_sessions_blocked: false,
-      proxy_ready: !blockedProxy,
+      proxy_ready: vmProxyReady(vm, this.#resolveProxyPool(), blockedProxy),
       crag_license_ok: true,
       external_in_flight: 0,
       model_allowlist: normalizeModelAllowlist(vm),
-      quota_reset_5h_at_ms: reset5hMs,
-      quota_reset_7d_at_ms: reset7dMs,
-      ...(u5 != null ? { quota_util_5h_pct: u5 } : {}),
-      ...(u7 != null ? { quota_util_7d_pct: u7 } : {}),
+      ...(!omitDynamicQuota
+        ? {
+            new_sessions_blocked: false,
+            quota_reset_5h_at_ms: reset5hMs,
+            quota_reset_7d_at_ms: reset7dMs,
+            ...(u5 != null ? { quota_util_5h_pct: u5 } : {}),
+            ...(u7 != null ? { quota_util_7d_pct: u7 } : {}),
+          }
+        : {}),
       ...tempUnschedulableTelemetryFields(vm, now),
     }
+    this.#lastPushedTelemetryByKey.delete(update.node_key)
     this.#client.enqueueTelemetry?.([update])
     return update
   }
@@ -3918,11 +4181,13 @@ export class SchedulerRuntime {
     return `${resetPriority ? '1' : '0'}|${parts.join(',')}`
   }
 
-  async pushTelemetryNow(updates = null) {
+  async pushTelemetryNow(updates = null, { diff = false } = {}) {
     if (this.#client.stopped) return { ok: false, updated: 0 }
+    const now = Date.now()
+    const isExplicitArray = Array.isArray(updates)
     let batch = updates
     let snapshot = null
-    if (!Array.isArray(batch)) {
+    if (!isExplicitArray) {
       const db = this.#resolveDb()
       const pgPool = this.#resolvePgPool(db)
       if (pgPool && typeof pgPool.query === 'function') {
@@ -3935,7 +4200,7 @@ export class SchedulerRuntime {
         }
         ;[snapshot] = await Promise.all(tasks)
       }
-      batch = this.buildTelemetryBatch({ snapshot })
+      batch = this.buildTelemetryBatch({ now, snapshot })
       // Auto-resync ConfigSnapshot when 7d reset / day boundary shifts any auto_weight_tier
       // or when dailySessionGate config was hot-reloaded.
       if (this.#lastSnapshot && !this.#syncInFlight) {
@@ -3947,17 +4212,87 @@ export class SchedulerRuntime {
             JSON.stringify(normalizeDailySessionGate(prevDailyGate || {}))
         if (dailyGateChanged) {
           await this.syncConfigNow('daily_session_gate_changed').catch(() => {})
-        } else {
-          const nextSig = this.#computeAutoTierSignature(Date.now(), snapshot)
-          if (this.#lastAutoTierSignature && nextSig !== this.#lastAutoTierSignature) {
+        } else if (
+          this.#lastAutoTierSignature &&
+          (!diff ||
+            this.#autoTierCheckIntervalMs <= 0 ||
+            now - this.#lastAutoTierCheckedAt >= this.#autoTierCheckIntervalMs)
+        ) {
+          this.#lastAutoTierCheckedAt = now
+          const nextSig = this.#computeAutoTierSignature(now, snapshot)
+          if (nextSig !== this.#lastAutoTierSignature) {
             void this.syncConfigNow('auto_weight_tier_rollover').catch(() => {})
           }
         }
       }
     }
-    if (!batch.length) return { ok: true, updated: 0 }
-    const res = await this.#client.pushTelemetry(batch)
-    this.invalidateLiveSnapshot()
+    if (!batch.length) {
+      if (!isExplicitArray && this.#lastPushedTelemetryByKey.size > 0) {
+        this.#lastPushedTelemetryByKey.clear()
+      }
+      return { ok: true, updated: 0 }
+    }
+
+    let toPush = batch
+    let serialized = null
+    let isFullPush = !isExplicitArray
+    if (!isExplicitArray) {
+      serialized = batch.map((u) => [u.node_key, JSON.stringify(u), u])
+      if (diff) {
+        const fullHeartbeatDue =
+          this.#telemetryFullHeartbeatMs <= 0 ||
+          this.#lastFullTelemetryPushAt === 0 ||
+          now - this.#lastFullTelemetryPushAt >= this.#telemetryFullHeartbeatMs
+        let hasRemovedNodes = false
+        if (!fullHeartbeatDue && this.#lastPushedTelemetryByKey.size > 0) {
+          const currentKeys = new Set(serialized.map(([k]) => k))
+          for (const prevKey of this.#lastPushedTelemetryByKey.keys()) {
+            if (!currentKeys.has(prevKey)) {
+              hasRemovedNodes = true
+              break
+            }
+          }
+        }
+        if (fullHeartbeatDue || hasRemovedNodes) {
+          toPush = batch
+          isFullPush = true
+        } else {
+          const changed = []
+          for (const [key, json, u] of serialized) {
+            if (this.#lastPushedTelemetryByKey.get(key) !== json) {
+              changed.push([key, json, u])
+            }
+          }
+          if (!changed.length) {
+            return { ok: true, updated: 0, skipped: 'unchanged' }
+          }
+          toPush = changed.map(([, , u]) => u)
+          serialized = changed
+          isFullPush = false
+        }
+      }
+    }
+
+    const payload = process.env.KIN_GATEWAY_EMBEDDED === '1' ? { source: 'control_plane', nodes: toPush } : toPush
+    const res = await this.#client.pushTelemetry(payload)
+    if (res?.ok !== false) {
+      if (isExplicitArray) {
+        for (const u of toPush) {
+          if (u?.node_key) this.#lastPushedTelemetryByKey.delete(u.node_key)
+        }
+      } else if (isFullPush) {
+        this.#lastPushedTelemetryByKey.clear()
+        for (const [key, json] of serialized) {
+          this.#lastPushedTelemetryByKey.set(key, json)
+        }
+        this.#lastFullTelemetryPushAt = now
+      } else {
+        for (const [key, json] of serialized) {
+          this.#lastPushedTelemetryByKey.set(key, json)
+        }
+      }
+      this.invalidateLiveSnapshot()
+    }
     return res
   }
 
@@ -3967,6 +4302,7 @@ export class SchedulerRuntime {
 
   async drainPersistenceNow() {
     if (this.isStandby) return { skipped: 'standby', batches: 0, remaining: 0 }
+    if (isEmbeddedRustGateway()) return { skipped: 'embedded_rust_gateway', batches: 0, remaining: 0 }
     return this.#client.drainAll({ onDrain: (batch) => this.#persistDrainBatch(batch) })
   }
 
@@ -4694,6 +5030,57 @@ export class SchedulerRuntime {
     return geminiUnschedulableReason(env) || (env?.proxy_ready === false ? 'proxy_not_ready' : entry.reason)
   }
 
+  #resolveExitIdForSelectedNode(selected) {
+    if (!selected?.node_id) return null
+    const nodeId = String(selected.node_id)
+    const nodeType = String(selected.node_type || '')
+    const proxyPool = this.#resolveProxyPool()
+    if (nodeType === 'api_endpoint') {
+      const cached = Array.isArray(this.#apiEndpointsCache)
+        ? this.#apiEndpointsCache.find((e) => String(e?.id || '') === nodeId)
+        : null
+      const ep =
+        cached || (typeof this.#apiEndpointStore?.get === 'function' ? this.#apiEndpointStore.get(nodeId) : null)
+      return resolveExitId({ proxyUrl: ep?.proxy_url || ep?.proxyUrl || null })
+    }
+    if (typeof proxyPool?.findByVmId === 'function') {
+      const hit = proxyPool.findByVmId(nodeId)
+      if (typeof hit?.id === 'string' && hit.id.trim()) return hit.id.trim()
+    }
+    if (nodeType === 'gemini_env') {
+      const env = this.#loadGeminiEnvs().find((e) => String(e?.id ?? e?.env_id ?? e?.name ?? '') === nodeId)
+      if (!env) return null
+      return resolveExitId({
+        vm: { id: nodeId, proxy_id: env.proxy_id, proxy: env.proxy },
+        proxyUrl: env.proxy_url || env.proxyUrl || null,
+      })
+    }
+    const vm = (this.#getVms() || []).find((v) => String(v?.id || '') === nodeId) || null
+    return vm ? resolveExitId({ vm, proxyPool }) : null
+  }
+
+  #trackLeaseExitId(res) {
+    const leaseId = String(res?.lease_id || '').trim()
+    if (!leaseId) return
+    const exitId = this.#resolveExitIdForSelectedNode(res?.selected_node)
+    if (!exitId) {
+      this.#leaseExitIds.delete(leaseId)
+      return
+    }
+    if (this.#leaseExitIds.size >= 16384) {
+      const oldest = this.#leaseExitIds.keys().next().value
+      if (oldest !== undefined) this.#leaseExitIds.delete(oldest)
+    }
+    this.#leaseExitIds.set(leaseId, exitId)
+  }
+
+  #takeLeaseExitId(leaseId) {
+    if (!leaseId) return null
+    const hit = this.#leaseExitIds.get(leaseId) ?? null
+    if (hit !== null) this.#leaseExitIds.delete(leaseId)
+    return hit
+  }
+
   async acquireNode(params = {}, opts = {}) {
     const snapOrPromise = this.#getOrWarmSnapshotForRequest(params)
     const snapshot = snapOrPromise && typeof snapOrPromise.then === 'function' ? await snapOrPromise : snapOrPromise
@@ -4708,6 +5095,7 @@ export class SchedulerRuntime {
     }
     this.invalidateLiveSnapshot()
     this.#trackDailySessionLease(res, req)
+    this.#trackLeaseExitId(res)
     return { ...this.#annotateSessionMove(res, req), _request: req }
   }
 
@@ -4716,21 +5104,23 @@ export class SchedulerRuntime {
     this.#clearDailySessionLease(release_lease_id)
     const rawFailure = params.failure || {}
     const http_status = Number(rawFailure.http_status ?? rawFailure.httpStatus ?? 0) || 0
-    const error_class =
-      rawFailure.error_class ||
-      rawFailure.errorClass ||
-      classifyErrorClass({
-        status: http_status,
-        errorCode: rawFailure.error_code || rawFailure.errorCode,
-        reason: rawFailure.reason,
-        upstreamType: rawFailure.upstream_type || rawFailure.upstreamType,
-        isTimeout: Boolean(rawFailure.is_timeout || rawFailure.isTimeout),
-        isTransport: Boolean(rawFailure.is_transport || rawFailure.isTransport),
-      })
+    const rawErrorClass = rawFailure.error_class ?? rawFailure.errorClass
+    const error_class = normalizeSchedulerErrorClass(rawErrorClass, {
+      status: http_status,
+      errorCode: rawFailure.error_code || rawFailure.errorCode,
+      reason: rawFailure.reason,
+      scope: rawFailure.scope,
+      upstreamType: rawFailure.upstream_type || rawFailure.upstreamType,
+      isTimeout: Boolean(rawFailure.is_timeout || rawFailure.isTimeout),
+      isTransport: Boolean(rawFailure.is_transport || rawFailure.isTransport),
+    })
 
     const rawCooldownScope = rawFailure.cooldown_scope ?? rawFailure.cooldownScope
     const cooldownScope =
       typeof rawCooldownScope === 'string' && rawCooldownScope.trim() ? rawCooldownScope.trim() : null
+    const trackedExitId = this.#takeLeaseExitId(release_lease_id)
+    const rawExitId = rawFailure.exit_id ?? rawFailure.exitId ?? trackedExitId
+    const exitId = typeof rawExitId === 'string' && rawExitId.trim() ? rawExitId.trim() : null
     const failure = {
       http_status,
       error_class,
@@ -4740,6 +5130,7 @@ export class SchedulerRuntime {
         ? { retry_after_sec: Math.max(0, Math.round(Number(rawFailure.retry_after_sec))) }
         : {}),
       ...(cooldownScope ? { cooldown_scope: cooldownScope } : {}),
+      ...(exitId ? { exit_id: exitId } : {}),
       ...(rawFailure.quota_headers ? { quota_headers: rawFailure.quota_headers } : {}),
     }
 
@@ -4762,6 +5153,7 @@ export class SchedulerRuntime {
     }
     this.invalidateLiveSnapshot()
     this.#trackDailySessionLease(res, next_attempt)
+    this.#trackLeaseExitId(res)
     return { ...this.#annotateSessionMove(res, next_attempt), _request: next_attempt }
   }
 
@@ -4778,7 +5170,7 @@ export class SchedulerRuntime {
       this.#dailySessionLeases.delete(id)
     }
     const commitRes = await this.#client.commit(id, opts)
-    if (entry) {
+    if (entry && !resolveRustDataplaneOwnedPlatforms().anthropic) {
       const dailyGate = this.#resolveDailySessionGate()
       if (dailyGate) {
         const now = Date.now()
@@ -4828,13 +5220,25 @@ export class SchedulerRuntime {
       httpStatus != null && Number.isFinite(Number(httpStatus))
         ? Math.max(0, Math.round(Number(httpStatus)))
         : undefined
-    let errorClass = raw.error_class ?? raw.errorClass ?? undefined
-    if (!errorClass && (outcome === 'error' || outcome === 'timeout')) {
+    const rawErrorClass = raw.error_class ?? raw.errorClass ?? undefined
+    let errorClass
+    if (rawErrorClass != null && String(rawErrorClass).trim() !== '') {
+      errorClass = normalizeSchedulerErrorClass(rawErrorClass, {
+        status: parsedStatus || 0,
+        errorCode: raw.error_code || raw.errorCode,
+        reason: raw.reason,
+        scope: raw.scope,
+        upstreamType: raw.upstream_type || raw.upstreamType,
+        isTimeout: outcome === 'timeout' || Boolean(raw.is_timeout || raw.isTimeout),
+        isTransport: Boolean(raw.is_transport || raw.isTransport),
+      })
+    } else if (outcome === 'error' || outcome === 'timeout') {
       if (parsedStatus || raw.error_code || raw.errorCode || raw.reason || outcome === 'timeout') {
         errorClass = classifyErrorClass({
           status: parsedStatus || 0,
           errorCode: raw.error_code || raw.errorCode,
           reason: raw.reason,
+          scope: raw.scope,
           upstreamType: raw.upstream_type || raw.upstreamType,
           isTimeout: outcome === 'timeout' || Boolean(raw.is_timeout || raw.isTimeout),
           isTransport: Boolean(raw.is_transport || raw.isTransport),
@@ -4849,6 +5253,9 @@ export class SchedulerRuntime {
     const rawCooldownScope = raw.cooldown_scope ?? raw.cooldownScope
     const cooldownScope =
       typeof rawCooldownScope === 'string' && rawCooldownScope.trim() ? rawCooldownScope.trim() : null
+    const trackedExitId = this.#takeLeaseExitId(leaseIdToRelease)
+    const rawExitId = raw.exit_id ?? raw.exitId ?? (outcome === 'error' || outcome === 'timeout' ? trackedExitId : null)
+    const exitId = typeof rawExitId === 'string' && rawExitId.trim() ? rawExitId.trim() : null
     const payload = {
       lease_id: leaseIdToRelease,
       outcome,
@@ -4860,6 +5267,7 @@ export class SchedulerRuntime {
         ? { retry_after_sec: Math.max(0, Math.round(Number(retryAfter))) }
         : {}),
       ...(cooldownScope ? { cooldown_scope: cooldownScope } : {}),
+      ...(exitId ? { exit_id: exitId } : {}),
       ...(ttftMs != null && Number.isFinite(Number(ttftMs))
         ? { ttft_ms: Math.max(0, Math.round(Number(ttftMs))) }
         : {}),

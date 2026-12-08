@@ -19,7 +19,7 @@ const MAX_RESPONSE_BYTES = 8 << 20
  * @returns {DockerConnector}
  */
 export function sshDocker(client, opts = {}) {
-  return () => connectUnixSocket(client, DOCKER_SOCKET_PATH, { ...opts, docker: true })
+  return (callOpts) => connectUnixSocket(client, DOCKER_SOCKET_PATH, { ...opts, ...callOpts, docker: true })
 }
 
 /** @returns {DockerConnector} */
@@ -283,7 +283,7 @@ export async function execCapture(connect, id, cmd, { user, timeoutMs = 10_000, 
         )
       }
       const output = captureDockerOutput(res.body, maxOutputBytes)
-      const inspected = await inspectExec(scopedConnect, created.Id)
+      const inspected = await inspectExec(scopedConnect, created.Id, { timeoutMs })
       if (inspected?.Running !== false || !Number.isInteger(inspected.ExitCode) || inspected.ExitCode < 0) {
         throw new ClusterError(502, 'docker_exec_unverified', '无法确认 Docker exec 已结束及退出码')
       }
@@ -416,8 +416,10 @@ export async function dockerPing(connect) {
 }
 
 export async function dockerInfo(connect) {
-  const v = await dockerJson(connect, { path: '/version', timeoutMs: 10_000 })
-  const info = await dockerJson(connect, { path: '/info', timeoutMs: 15_000 })
+  const [v, info] = await Promise.all([
+    dockerJson(connect, { path: '/version', timeoutMs: 10_000 }),
+    dockerJson(connect, { path: '/info', timeoutMs: 15_000 }),
+  ])
   return {
     version: v?.Version || null,
     api_version: v?.ApiVersion || null,
@@ -526,17 +528,16 @@ export async function renameContainer(connect, id, name) {
   )
 }
 
-export async function containerLogs(connect, id, { tail = 200 } = {}) {
+export async function containerLogs(connect, id, { tail = 200, tty = null } = {}) {
   const n = Math.min(5000, Math.max(1, Number.parseInt(tail, 10) || 200))
-  const inspect = await dockerJson(connect, { path: `${containerPath(id)}/json` })
+  const isTty =
+    typeof tty === 'boolean' ? tty : !!(await dockerJson(connect, { path: `${containerPath(id)}/json` }))?.Config?.Tty
   const res = await dockerRequest(connect, {
     path: `${containerPath(id)}/logs?stdout=1&stderr=1&timestamps=1&tail=${n}`,
   })
   if (res.status !== 200) throw new ClusterError(502, 'docker_api_error', dockerMessage(res))
-  const lines = inspect?.Config?.Tty
-    ? [{ stream: 'stdout', text: res.body.toString('utf8') }]
-    : demuxDockerLog(res.body)
-  return { tty: !!inspect?.Config?.Tty, lines }
+  const lines = isTty ? [{ stream: 'stdout', text: res.body.toString('utf8') }] : demuxDockerLog(res.body)
+  return { tty: isTty, lines }
 }
 
 /** Container JSON or null when it does not exist. */
@@ -585,7 +586,7 @@ function execPath(execId) {
 /** POST /exec/:id/start with an HTTP upgrade; resolves the raw hijacked stream. */
 async function hijackExecStart(connect, execId, startBody) {
   const start = `${execPath(execId)}/start`
-  const socket = await connect()
+  const socket = await connect({ long: true })
   const payload = Buffer.from(JSON.stringify(startBody))
   const agent = new http.Agent({ keepAlive: false })
   agent.createConnection = () => socket
@@ -740,8 +741,8 @@ export async function resizeExec(connect, execId, { cols, rows }) {
   await dockerJson(connect, { method: 'POST', path: `${execPath(execId)}/resize?h=${rows}&w=${cols}` }, [200, 201])
 }
 
-export async function inspectExec(connect, execId) {
-  return dockerJson(connect, { path: `${execPath(execId)}/json`, timeoutMs: 10_000 })
+export async function inspectExec(connect, execId, { timeoutMs = 10_000 } = {}) {
+  return dockerJson(connect, { path: `${execPath(execId)}/json`, timeoutMs })
 }
 
 export async function imagePresent(connect, ref) {

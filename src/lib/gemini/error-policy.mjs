@@ -10,7 +10,11 @@
 import {
   GEMINI_CONTEXT_OVERFLOW_REASON,
   LOCAL_WORKER_VALIDATION_CODES,
+  MAX_QUOTA_RETRY_AFTER_MS,
   isGeminiContextOverflowMessage,
+  isGeminiCooldownFastFailMessage,
+  isIndividualQuotaReachedMessage,
+  parseRetryDurationMs,
 } from './direct-client.mjs'
 import { quotaGroupForModel } from './model-catalog.mjs'
 import { attachFailureDecision } from '../pool/unit-decision.mjs'
@@ -81,7 +85,6 @@ export const NON_RETRYABLE_GEMINI_CODES = new Set([
 ])
 
 export const FAILOVER_ERRORS = new Set([
-  'gemini_quota_exhausted',
   'gemini_upstream_unavailable',
   'gemini_account_verification_required',
   'gemini_location_unsupported',
@@ -143,8 +146,9 @@ const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
 
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
 const ACCOUNT_WIDE_QUOTA_RE =
-  /account_quota_exhausted|insufficient_g1_credits_balance|plan limit|hit your limit|daily limit|weekly limit|subscription quota/i
-const TOS_DISABLED_TEXT_RE = /terms of service|service has been disabled in this account/i
+  /account_quota_exhausted|insufficient_g1_credits_balance|individual\s+quota\s+reached|plan limit|hit your limit|daily limit|weekly limit|subscription quota/i
+const TOS_DISABLED_TEXT_RE =
+  /terms of service|service has been disabled in this account|违反服务条款|因违反服务条款已停用/i
 const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b/i
 const ORG_DISABLED_TEXT_RE = /organization has been disabled/i
 
@@ -154,13 +158,13 @@ const TRANSIENT_SERVER_5XX_RETRY_AFTER_SEC = 5
 const PROVIDER_OVERLOADED_RETRY_AFTER_SEC = 5
 export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC = 60
 export const QUOTA_EXHAUSTED_MIN_COOLDOWN_MS = QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC * 1000
-export const QUOTA_EXHAUSTED_MAX_COOLDOWN_SEC = 7200
+export const QUOTA_EXHAUSTED_MAX_COOLDOWN_SEC = 30 * 86_400
 export const QUOTA_EXHAUSTED_MAX_COOLDOWN_MS = QUOTA_EXHAUSTED_MAX_COOLDOWN_SEC * 1000
 export const RATE_LIMIT_MAX_COOLDOWN_SEC = 300
 export const RATE_LIMIT_MAX_COOLDOWN_MS = RATE_LIMIT_MAX_COOLDOWN_SEC * 1000
 export const TARGETED_QUOTA_PAUSE_MIN_SEC = QUOTA_EXHAUSTED_MIN_COOLDOWN_SEC
 export const TARGETED_QUOTA_PAUSE_MIN_MS = QUOTA_EXHAUSTED_MIN_COOLDOWN_MS
-const TARGETED_QUOTA_PAUSE_MAX_MS = 24 * 60 * 60 * 1000
+const TARGETED_QUOTA_PAUSE_MAX_MS = MAX_QUOTA_RETRY_AFTER_MS
 const RETRY_WAIT_MS_RE = /\b(?:retry\s+requires|provider\s+requested)\s+(\d{1,9})\s*ms\s+wait\b/i
 const RETRY_AFTER_MS_KV_RE = /\bretry-after-ms\s*=\s*(\d{1,9})\b/i
 const RETRY_EXCEEDS_MAX_DELAY_RE = /exceeds\s+retry\.maxDelayMs/i
@@ -182,13 +186,8 @@ function parseFailureRetryAfterMs(failure) {
   }
   const msg = String(failure?.message || '')
   if (msg) {
-    const match = RETRY_WAIT_MS_RE.exec(msg) || RETRY_AFTER_MS_KV_RE.exec(msg)
-    if (match) {
-      const parsed = Number(match[1])
-      if (Number.isFinite(parsed) && parsed > 0) {
-        return Math.min(TARGETED_QUOTA_PAUSE_MAX_MS, Math.round(parsed))
-      }
-    }
+    const parsed = parseRetryDurationMs(msg)
+    if (parsed != null) return parsed
   }
   return null
 }
@@ -250,11 +249,17 @@ export function resolveTargetedGeminiQuotaPauseMs(failure, { defaultMs = QUOTA_E
     : QUOTA_EXHAUSTED_MIN_COOLDOWN_MS
 }
 
+/**
+ * Gemini, Argon and third-party (Claude/GPT) models draw on separate Antigravity quota groups, so a quota 429 —
+ * including account-level wording such as "Individual quota reached" or a weekly limit — only proves that the
+ * request's own group is depleted. Cool that group and keep the account routable for the other groups; fall back
+ * to the whole account (`*`) only when the request's group is unknown.
+ */
 export function resolveGeminiCooldownScope(model = null, { accountWide = false, quotaGroup = null } = {}) {
-  if (accountWide) return '*'
   const explicitGroup = typeof quotaGroup === 'string' && quotaGroup.trim() ? quotaGroup.trim() : null
   const group = explicitGroup || (typeof model === 'string' && model.trim() ? quotaGroupForModel(model) : null)
-  return group ? `group:${group}` : null
+  if (group) return `group:${group}`
+  return accountWide ? '*' : null
 }
 
 const HARD_QUOTA_UPSTREAM_REASONS = new Set([
@@ -366,6 +371,11 @@ export function isGeminiContextOverflowFailure(failure) {
 export function isAccountWideGeminiQuota(failure) {
   const hay = `${failure?.upstreamReason || ''} ${failure?.message || ''}`
   return ACCOUNT_WIDE_QUOTA_RE.test(hay)
+}
+
+export function isIndividualQuotaReachedFailure(failure) {
+  if (!failure || typeof failure !== 'object') return false
+  return isIndividualQuotaReachedMessage(failure.message) || isIndividualQuotaReachedMessage(failure.upstreamReason)
 }
 
 /**
@@ -530,13 +540,17 @@ function classifyGeminiFailureRaw(
   }
 
   // 6. Local request / model unavailable / explicit non-failover errors (zero circuit, zero failover)
+  //    Let 429 / gemini_quota_exhausted fall through to §10 so quota vs transient rate_limit429
+  //    classification, cooldownScope, cooldownMs, and breakSessionStickiness remain intact.
+  const isQuotaOr429 = code === 'gemini_quota_exhausted' || upstreamStatus === 429
   if (
-    failure?.failoverable === false ||
-    (failure?.failoverable !== true &&
-      (NON_RETRYABLE_GEMINI_CODES.has(code) ||
-        upstreamStatus === 400 ||
-        upstreamStatus === 413 ||
-        upstreamStatus === 422))
+    !isQuotaOr429 &&
+    (failure?.failoverable === false ||
+      (failure?.failoverable !== true &&
+        (NON_RETRYABLE_GEMINI_CODES.has(code) ||
+          upstreamStatus === 400 ||
+          upstreamStatus === 413 ||
+          upstreamStatus === 422)))
   ) {
     return {
       scope: 'request',
@@ -618,12 +632,19 @@ function classifyGeminiFailureRaw(
   }
 
   // 10. Quota / rate limit (429 / gemini_quota_exhausted):
-  //     Never force-disconnect (unschedule) accounts on 429; distinguish hard quota exhaustion
-  //     (family/group-scoped `quota_exhausted`, or `"*"` for account-wide exhaustion, honoring real
-  //     upstream `retryAfterMs`) from transient rate limits (`rate_limit429`, bounded short backoff
-  //     eligible for half-open `probeOne`).
+  //     Never force-disconnect (unschedule) accounts on 429, and NEVER failover to a second
+  //     account within the same request (`action: 'stop'`, `failoverable: false`) so one
+  //     poisoned/NSFW prompt cannot burn multiple accounts or trigger cascading 403 verification.
+  //     Still report the account's cooldown scope and break session stickiness.
   if (code === 'gemini_quota_exhausted' || upstreamStatus === 429) {
-    const accountWide = isAccountWideGeminiQuota(failure)
+    const individualQuota = isIndividualQuotaReachedFailure(failure)
+    const isCooldownCode = [failure?.code, failure?.workerCode, failure?.upstreamCode].some(
+      (c) => typeof c === 'string' && c.trim().toLowerCase() === 'cooldown_fast_fail',
+    )
+    const cooldownFastFail =
+      failure?.cooldownFastFail === true || isCooldownCode || isGeminiCooldownFastFailMessage(failure?.message)
+    const allowQuotaFailover = individualQuota || cooldownFastFail
+    const accountWide = individualQuota || isAccountWideGeminiQuota(failure)
     const hardQuota = accountWide || isHardGeminiQuotaExhausted(failure, upstreamStatus, retryAfterMs)
     const targetModel = model || failure?.upstreamModel || null
     const cooldownScope = resolveGeminiCooldownScope(targetModel, { accountWide, quotaGroup })
@@ -633,11 +654,17 @@ function classifyGeminiFailureRaw(
       })
       return {
         scope: accountWide ? 'account' : 'model',
-        action: 'continue-and-cooldown',
-        reason: accountWide ? 'account_quota_exhausted' : 'quota_exhausted_cooldown',
+        action: allowQuotaFailover ? 'continue' : 'stop',
+        failoverable: allowQuotaFailover,
+        reason: individualQuota
+          ? 'individual_quota_reached'
+          : accountWide
+            ? 'account_quota_exhausted'
+            : 'quota_exhausted_cooldown',
         cooldownUntil: now + cooldownMs,
         retrySameAccount: false,
         circuit: false,
+        exemptAttemptError: allowQuotaFailover,
         schedulerErrorClass: 'quota_exhausted',
         cooldownScope,
         pauseScheduling: false,
@@ -649,11 +676,13 @@ function classifyGeminiFailureRaw(
     const cooldownMs = retryAfterMs != null ? Math.min(RATE_LIMIT_MAX_COOLDOWN_MS, Math.max(1000, retryAfterMs)) : null
     return {
       scope: 'model',
-      action: 'continue-and-cooldown',
+      action: cooldownFastFail ? 'continue' : 'stop',
+      failoverable: cooldownFastFail,
       reason: 'rate_limited',
       cooldownUntil: cooldownMs != null ? now + cooldownMs : null,
       retrySameAccount: false,
       circuit: false,
+      ...(cooldownFastFail ? { exemptAttemptError: true } : {}),
       schedulerErrorClass: 'rate_limit429',
       cooldownScope,
       pauseScheduling: false,

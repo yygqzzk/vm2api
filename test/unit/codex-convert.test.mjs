@@ -684,3 +684,62 @@ test('completed snapshots recover unregistered function and custom calls in ever
   }
   assert.equal(frames.find((frame) => frame.type === 'message_delta').delta.stop_reason, 'tool_use')
 })
+
+test('stateless Responses input strips unencrypted rs_* IDs, drops rs_* item_references, preserves encrypted reasoning, and ensures include', () => {
+  const input = [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+    {
+      type: 'reasoning',
+      id: 'rs_77513f92383b185c97f426f1c674a1b5',
+      call_id: 'call_r1',
+      encrypted_content: '',
+    },
+    {
+      type: 'reasoning',
+      id: 'rs_with_summary',
+      summary: [{ type: 'summary_text', text: 'thought step' }],
+    },
+    {
+      type: 'reasoning',
+      id: 'rs_keep',
+      encrypted_content: 'gAAAAABenc_blob',
+      summary: [],
+    },
+    { type: 'item_reference', id: 'rs_orphan_ref' },
+    { type: 'item_reference', id: 'msg_keep' },
+  ]
+  const snapshot = structuredClone(input)
+  const converted = toCodexResponses('openai.responses', {
+    model: 'gpt-5.4',
+    store: true,
+    reasoning: { effort: 'high' },
+    input,
+  })
+  assert.equal(converted.ok, true)
+  assert.equal(converted.body.store, false)
+  assert.deepEqual(converted.body.include, ['reasoning.encrypted_content'])
+  assert.deepEqual(converted.body.input, [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+    { type: 'reasoning', summary: [] },
+    { type: 'reasoning', summary: [{ type: 'summary_text', text: 'thought step' }] },
+    { type: 'reasoning', id: 'rs_keep', encrypted_content: 'gAAAAABenc_blob', summary: [] },
+    { type: 'item_reference', id: 'msg_keep' },
+  ])
+  assert.deepEqual(input, snapshot, 'caller input must not be mutated')
+
+  const alreadyIncluded = toCodexResponses('openai.responses', {
+    model: 'gpt-5.4',
+    reasoning: { effort: 'medium' },
+    include: ['reasoning.encrypted_content', 'message.output_text.logprobs'],
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'ok' }] }],
+  })
+  assert.deepEqual(alreadyIncluded.body.include, ['reasoning.encrypted_content', 'message.output_text.logprobs'])
+
+  const disabled = toCodexResponses('openai.responses', {
+    model: 'gpt-5.4',
+    reasoning: { effort: 'none' },
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'ok' }] }],
+  })
+  assert.equal(disabled.body.reasoning, undefined)
+  assert.equal(disabled.body.include, undefined)
+})

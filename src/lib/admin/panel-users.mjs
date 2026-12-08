@@ -8,10 +8,11 @@
 import crypto from 'node:crypto'
 import { resolveStoreDb } from '../db/database.mjs'
 import { UsersRepo } from '../db/repos/users-repo.mjs'
-import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
+import { notifyPrimaryTablesMutated } from '../db/pg/repo-helper.mjs'
 import { clampVmCreateQuota } from './resource-owner.mjs'
 import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
-import { disableTwoFactor } from '../core/panel-2fa.mjs'
+import { disableTwoFactor, disableTwoFactorAsync } from '../core/panel-2fa.mjs'
 
 export const PANEL_ROLES = ['admin', 'super', 'user']
 
@@ -26,6 +27,18 @@ const USER_CONCURRENCY_MAX = 1000
 
 function nowIso() {
   return new Date().toISOString()
+}
+
+function isUniqueViolation(err) {
+  if (!err) return false
+  if (err.code === '23505') return true
+  return /duplicate key value violates unique constraint|UNIQUE constraint failed/i.test(String(err.message || ''))
+}
+
+function usernameExistsError() {
+  const err = new Error('用户名已存在')
+  err.code = 'username_exists'
+  return err
 }
 
 export function normalizeUsername(username) {
@@ -133,23 +146,29 @@ export function publicUserView(rec) {
 }
 
 export class PanelUserStore {
-  constructor({ dataDir, db, projectRoot = null } = {}) {
+  constructor({ dataDir, db, projectRoot = null, pgPool = null } = {}) {
     this.db = resolveStoreDb({ db, dataDir })
-    this.repo = new UsersRepo(this.db)
+    this._pgPool = pgPool || null
+    this.repo = new UsersRepo(this.db, this._pgPool ? { pgPool: this._pgPool } : undefined)
     this.projectRoot = projectRoot
   }
 
-  rebind(db) {
+  rebind(db, { pgPool = this._pgPool } = {}) {
     this.db = db
-    this.repo = new UsersRepo(db)
+    this._pgPool = pgPool || null
+    this.repo = new UsersRepo(db, this._pgPool ? { pgPool: this._pgPool } : undefined)
     getCacheRuntime()
       .entity.invalidateUsers()
       .catch(() => {})
-    notifyDbTablesMutated(['users'])
+    notifyPrimaryTablesMutated(db, ['users'])
   }
 
   list() {
     return this.repo.list().map(publicUserView)
+  }
+
+  async listAsync() {
+    return (await this.repo.listAsync()).map(publicUserView)
   }
 
   getById(id) {
@@ -172,42 +191,89 @@ export class PanelUserStore {
     return this.repo.countEnabledRole('admin')
   }
 
+  countEnabledAdminsAsync() {
+    return this.repo.countEnabledRoleAsync('admin')
+  }
+
   bootstrapFromEnv({ username, password } = {}) {
     const name = normalizeUsername(username)
     if (!name || !password) return null
     const existing = this.repo.getByUsername(name)
     if (existing) return publicUserView(existing)
     // Import the already accepted env credential; new passwords still go through assertPassword.
-    return publicUserView(
-      this.repo.insert({
-        id: crypto.randomUUID(),
-        username: assertUsername(name),
-        password_hash: hashPassword(password),
-        role: 'admin',
-        enabled: true,
-        vm_create_quota: 0,
-        created_at: nowIso(),
-        updated_at: nowIso(),
-        last_login_at: null,
-      }),
-    )
+    try {
+      return publicUserView(
+        this.repo.insert({
+          id: crypto.randomUUID(),
+          username: assertUsername(name),
+          password_hash: hashPassword(password),
+          role: 'admin',
+          enabled: true,
+          vm_create_quota: 0,
+          created_at: nowIso(),
+          updated_at: nowIso(),
+          last_login_at: null,
+        }),
+      )
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        const raced = this.repo.getByUsername(name)
+        if (raced) return publicUserView(raced)
+      }
+      throw err
+    }
+  }
+
+  async bootstrapFromEnvAsync({ username, password } = {}) {
+    const name = normalizeUsername(username)
+    if (!name || !password) return null
+    const existing = await this.repo.getByUsernameAsync(name)
+    if (existing) return publicUserView(existing)
+    try {
+      return publicUserView(
+        await this.repo.insertAsync({
+          id: crypto.randomUUID(),
+          username: assertUsername(name),
+          password_hash: hashPassword(password),
+          role: 'admin',
+          enabled: true,
+          vm_create_quota: 0,
+          created_at: nowIso(),
+          updated_at: nowIso(),
+          last_login_at: null,
+        }),
+      )
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        const raced = await this.repo.getByUsernameAsync(name)
+        if (raced) return publicUserView(raced)
+      }
+      throw err
+    }
   }
 
   authenticate(username, password) {
     const rec = this.repo.getByUsername(username)
     if (!rec || rec.enabled === false) return null
     if (!verifyPassword(password, rec.password_hash)) return null
-    const next = { ...rec, last_login_at: nowIso(), updated_at: rec.updated_at }
-    this.repo.update(next)
-    return publicUserView(next)
+    const touched = this.repo.touchLastLogin(rec.id, nowIso())
+    if (!touched || touched.enabled === false) return null
+    return publicUserView(touched)
+  }
+
+  async authenticateAsync(username, password) {
+    const rec = await this.repo.getByUsernameAsync(username)
+    if (!rec || rec.enabled === false) return null
+    if (!verifyPassword(password, rec.password_hash)) return null
+    const touched = await this.repo.touchLastLoginAsync(rec.id, nowIso())
+    if (!touched || touched.enabled === false) return null
+    return publicUserView(touched)
   }
 
   create({ username, password, role = 'user', enabled = true, vm_create_quota = 0, concurrency } = {}) {
     const name = assertUsername(username)
     if (this.repo.getByUsername(name)) {
-      const err = new Error('用户名已存在')
-      err.code = 'username_exists'
-      throw err
+      throw usernameExistsError()
     }
     const limit = concurrency == null ? null : assertConcurrency(concurrency)
     const rec = {
@@ -222,27 +288,54 @@ export class PanelUserStore {
       updated_at: nowIso(),
       last_login_at: null,
     }
-    return this.repo.insert(rec)
+    try {
+      return this.repo.insert(rec)
+    } catch (err) {
+      if (isUniqueViolation(err)) throw usernameExistsError()
+      throw err
+    }
   }
 
-  update(id, patch = {}, { actorId = null } = {}) {
-    const rec = this.repo.getById(id)
-    if (!rec) return null
-    const next = { ...rec }
+  async createAsync({ username, password, role = 'user', enabled = true, vm_create_quota = 0, concurrency } = {}) {
+    const name = assertUsername(username)
+    if (await this.repo.getByUsernameAsync(name)) {
+      throw usernameExistsError()
+    }
+    const limit = concurrency == null ? null : assertConcurrency(concurrency)
+    const rec = {
+      id: crypto.randomUUID(),
+      username: name,
+      password_hash: hashPassword(assertPassword(password)),
+      role: assertRole(role),
+      enabled: enabled !== false,
+      vm_create_quota: clampVmCreateQuota(vm_create_quota, 0),
+      concurrency: limit,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+      last_login_at: null,
+    }
+    try {
+      return await this.repo.insertAsync(rec)
+    } catch (err) {
+      if (isUniqueViolation(err)) throw usernameExistsError()
+      throw err
+    }
+  }
 
+  _buildUpdatedUser(rec, patch, { actorId = null, enabledAdmins = 0 } = {}) {
+    const next = { ...rec }
     if (patch.role != null) {
       const role = assertRole(patch.role)
-      if (rec.role === 'admin' && role !== 'admin' && this.countEnabledAdmins() <= 1) {
+      if (rec.role === 'admin' && role !== 'admin' && enabledAdmins <= 1) {
         const err = new Error('不能取消最后一个管理员')
         err.code = 'last_admin'
         throw err
       }
       next.role = role
     }
-
     if (patch.enabled != null) {
       const enabled = !!patch.enabled
-      if (rec.role === 'admin' && rec.enabled && !enabled && this.countEnabledAdmins() <= 1) {
+      if (rec.role === 'admin' && rec.enabled && !enabled && enabledAdmins <= 1) {
         const err = new Error('不能停用最后一个管理员')
         err.code = 'last_admin'
         throw err
@@ -254,21 +347,37 @@ export class PanelUserStore {
       }
       next.enabled = enabled
     }
-
     if (patch.password != null && String(patch.password) !== '') {
       next.password_hash = hashPassword(assertPassword(patch.password))
     }
-
     if (patch.vm_create_quota != null) {
       next.vm_create_quota = clampVmCreateQuota(patch.vm_create_quota, rec.vm_create_quota || 0)
     }
-
     if (patch.concurrency != null) {
       next.concurrency = assertConcurrency(patch.concurrency)
     }
-
     next.updated_at = nowIso()
+    return next
+  }
+
+  update(id, patch = {}, { actorId = null } = {}) {
+    const rec = this.repo.getById(id)
+    if (!rec) return null
+    const needsAdminCount =
+      (patch.role != null && rec.role === 'admin') || (patch.enabled != null && rec.role === 'admin' && rec.enabled)
+    const enabledAdmins = needsAdminCount ? this.countEnabledAdmins() : 2
+    const next = this._buildUpdatedUser(rec, patch, { actorId, enabledAdmins })
     return this.repo.update(next)
+  }
+
+  async updateAsync(id, patch = {}, { actorId = null } = {}) {
+    const rec = await this.repo.getByIdAsync(id)
+    if (!rec) return null
+    const needsAdminCount =
+      (patch.role != null && rec.role === 'admin') || (patch.enabled != null && rec.role === 'admin' && rec.enabled)
+    const enabledAdmins = needsAdminCount ? await this.countEnabledAdminsAsync() : 2
+    const next = this._buildUpdatedUser(rec, patch, { actorId, enabledAdmins })
+    return this.repo.updateAsync(next)
   }
 
   remove(id, { actorId = null } = {}) {
@@ -288,6 +397,25 @@ export class PanelUserStore {
     if (this.projectRoot) reclaimAssignedVms(this.projectRoot, new Set([rec.id]))
     const removed = this.repo.remove(id)
     if (removed) disableTwoFactor(rec.username, { db: this.db })
+    return removed
+  }
+
+  async removeAsync(id, { actorId = null } = {}) {
+    const rec = await this.repo.getByIdAsync(id)
+    if (!rec) return false
+    if (actorId && actorId === rec.id) {
+      const err = new Error('不能删除当前登录账号')
+      err.code = 'self_delete'
+      throw err
+    }
+    if (rec.role === 'admin' && rec.enabled && (await this.countEnabledAdminsAsync()) <= 1) {
+      const err = new Error('不能删除最后一个管理员')
+      err.code = 'last_admin'
+      throw err
+    }
+    if (this.projectRoot) reclaimAssignedVms(this.projectRoot, new Set([rec.id]))
+    const removed = await this.repo.removeAsync(id)
+    if (removed) await disableTwoFactorAsync(rec.username, { db: this.db, pgPool: this._pgPool })
     return removed
   }
 }

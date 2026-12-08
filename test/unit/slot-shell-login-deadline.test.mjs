@@ -112,8 +112,8 @@ function buildLoginHarness(t, { vmId = 'vm-01', runtime = 'docker', stallInspect
   return { root, engine, sockets, probe }
 }
 
-async function openLoginShell(t, harness, { importOauth }) {
-  const shell = createSlotShell({ projectRoot: harness.root, logger: { warn() {} }, importOauth })
+async function openLoginShell(t, harness, { importOauth, heartbeatIntervalMs } = {}) {
+  const shell = createSlotShell({ projectRoot: harness.root, logger: { warn() {} }, importOauth, heartbeatIntervalMs })
   const panel = http.createServer()
   panel.on('upgrade', (req, socket, head) => shell.handleUpgrade(req, socket, head))
   for (const server of [harness.engine, panel]) {
@@ -361,4 +361,272 @@ test('heartbeat intervals reject non-finite or non-positive values', () => {
   for (const heartbeatIntervalMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.throws(() => createSlotShell({ heartbeatIntervalMs }), RangeError)
   }
+})
+
+test('interactive (non-login) shell reaps a dead peer missing pong and clears all timers', async (t) => {
+  const { shell, intervals } = await fixture(t)
+  const panel = http.createServer()
+  panel.on('upgrade', (req, socket, head) => shell.handleUpgrade(req, socket, head))
+  panel.listen(0, '127.0.0.1')
+  await once(panel, 'listening')
+  const clients = new Set()
+  t.after(async () => {
+    for (const ws of clients) ws.terminate()
+    await new Promise((resolve) => panel.close(resolve))
+  })
+  const issued = await shell.issueTicket('vm-01', { login: false })
+  assert.equal(issued.ok, true)
+  const ws = new WebSocket(`ws://127.0.0.1:${panel.address().port}/api/panel/vms/vm-01/shell?ticket=${issued.ticket}`, {
+    autoPong: false,
+  })
+  clients.add(ws)
+  const closed = once(ws, 'close')
+  await once(ws, 'message', { signal: AbortSignal.timeout(2000) })
+  // Both heartbeat and credential syncTimer are active for an interactive shell.
+  assert.ok(intervals.size >= 1)
+  await Promise.race([closed, delay(1500).then(() => assert.fail('interactive shell missing pong must close'))])
+  await until(() => shell.liveShellTokens().length === 0)
+  assert.equal(intervals.size, 0, 'heartbeat and sync timers must both be cleared on disconnect')
+  assert.equal((await shell.issueTicket('vm-01', { login: false })).ok, true)
+})
+
+test('interactive shell applies high-water backpressure when client cannot drain output', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-shell-bp-'))
+  fs.mkdirSync(path.join(root, 'vms'))
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-01.json'),
+    JSON.stringify({ id: 'vm-01', runtime: { type: 'docker' }, proxy: { id: 'local', scheme: 'local' } }),
+  )
+  let engineStream = null
+  const sockets = new Set()
+  const engine = http.createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      // drain
+    }
+    res.setHeader('content-type', 'application/json')
+    if (/^\/containers\/[^/]+\/exec$/.test(req.url)) {
+      res.writeHead(201).end(JSON.stringify({ Id: 'a'.repeat(64) }))
+    } else {
+      res.end('{}')
+    }
+  })
+  engine.on('upgrade', (_req, socket) => {
+    engineStream = socket
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nready\r\n')
+  })
+  const shell = createSlotShell({
+    projectRoot: root,
+    checkClaude: async () => {},
+    heartbeatIntervalMs: 5_000,
+    logger: { warn() {} },
+  })
+  const panel = http.createServer()
+  panel.on('upgrade', (req, socket, head) => shell.handleUpgrade(req, socket, head))
+  for (const server of [engine, panel]) {
+    server.on('connection', (socket) => {
+      sockets.add(socket)
+      socket.on('close', () => sockets.delete(socket))
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+  }
+  const connect = net.connect
+  let pauseCalls = 0
+  let resumeCalls = 0
+  let trackingBackpressure = false
+  t.mock.method(net, 'connect', (...args) => {
+    const s = args[0] === '/var/run/docker.sock' ? connect(engine.address().port, '127.0.0.1') : connect(...args)
+    if (args[0] === '/var/run/docker.sock') {
+      const origPause = s.pause.bind(s)
+      const origResume = s.resume.bind(s)
+      s.pause = () => {
+        if (trackingBackpressure) pauseCalls += 1
+        return origPause()
+      }
+      s.resume = () => {
+        if (trackingBackpressure) resumeCalls += 1
+        return origResume()
+      }
+    }
+    return s
+  })
+  const issued = await shell.issueTicket('vm-01', { login: false })
+  assert.equal(issued.ok, true)
+  const ws = new WebSocket(`ws://127.0.0.1:${panel.address().port}/api/panel/vms/vm-01/shell?ticket=${issued.ticket}`)
+  t.after(async () => {
+    ws.terminate()
+    for (const s of sockets) s.destroy()
+    await Promise.all([engine, panel].map((server) => new Promise((resolve) => server.close(resolve))))
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  // Wait for the hijacked TTY greeting (`ready\r\n`), skipping any earlier credential-sync error frame.
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timed out waiting for TTY ready frame')), 2000)
+    const onMsg = (raw) => {
+      if (String(raw).includes('ready')) {
+        clearTimeout(timer)
+        ws.off('message', onMsg)
+        resolve()
+      }
+    }
+    ws.on('message', onMsg)
+  })
+  assert.ok(engineStream)
+  // Freeze client socket reading so server ws.bufferedAmount exceeds 8 MiB high-water mark.
+  trackingBackpressure = true
+  ws._socket.pause()
+  let receivedBytes = 0
+  ws.on('message', (data) => {
+    receivedBytes += Buffer.isBuffer(data) ? data.length : Buffer.byteLength(String(data))
+  })
+  const block = Buffer.alloc(2 << 20, 0x61)
+  let sentBytes = 0
+  for (let i = 0; i < 24 && pauseCalls === 0; i += 1) {
+    engineStream.write(block)
+    sentBytes += block.length
+    await delay(10)
+  }
+  await until(() => pauseCalls > 0)
+  assert.ok(pauseCalls >= 1, 'exec stream must pause above WS high-water mark')
+  // Resume client reading and confirm the stream resumes and delivers the payload.
+  ws._socket.resume()
+  await until(() => resumeCalls > 0 && receivedBytes >= sentBytes)
+  assert.ok(resumeCalls >= 1, 'exec stream must resume once WS buffer drains below low-water mark')
+  ws.close(1000)
+  await once(ws, 'close')
+  await until(() => shell.liveShellTokens().length === 0)
+})
+
+test('client ping replies with pong and valid client frames reset missedPongs without protocol pong', async (t) => {
+  const { shell, intervals, open } = await fixture(t)
+  const { ws, closed, first } = await open({ autoPong: false })
+  await first
+  let appPongs = 0
+  ws.on('message', (raw, isBinary) => {
+    if (isBinary) return
+    try {
+      if (JSON.parse(String(raw)).t === 'pong') appPongs += 1
+    } catch {}
+  })
+  // Exceed both default (3) and login (20) missed-pong limits at 30ms interval
+  // while sending only application-level frames (no RFC 6455 pong).
+  for (let i = 0; i < 24; i += 1) {
+    if (i % 3 === 0) ws.send(JSON.stringify({ t: 'ping' }))
+    else if (i % 3 === 1) ws.send(JSON.stringify({ t: 'r', c: 80, r: 24 }))
+    else ws.send(JSON.stringify({ t: 'd', d: '' }))
+    await delay(30)
+  }
+  assert.equal(ws.readyState, WebSocket.OPEN, 'valid client frames must keep the login socket alive')
+  assert.ok(appPongs >= 6, `expected application pong replies, got ${appPongs}`)
+  const echoed = once(ws, 'message', { signal: AbortSignal.timeout(1000) })
+  ws.send(JSON.stringify({ t: 'd', d: 'still-alive\r' }))
+  assert.equal(String((await echoed)[0]), 'still-alive\r')
+  ws.close(1000)
+  await closed
+  await until(() => shell.liveShellTokens().length === 0)
+  assert.equal(intervals.size, 0)
+})
+
+test('login shell tolerates far more missed pongs than interactive shell before reaping', async (t) => {
+  const { shell, open } = await fixture(t)
+  const quietLogin = await open({ autoPong: false })
+  await quietLogin.first
+  // At 30ms interval, 3 missed pongs would kill the socket by ~120ms; login tolerates 20 (~600ms).
+  await delay(210)
+  assert.equal(quietLogin.ws.readyState, WebSocket.OPEN, 'login shell must survive brief missed-pong windows')
+  await Promise.race([
+    quietLogin.closed,
+    delay(1500).then(() => assert.fail('login shell must still reap after 20 missed pongs')),
+  ])
+  await until(() => shell.liveShellTokens().length === 0)
+})
+
+test('heartbeat stays active during login commit onEnd and clears before ws.close', async (t) => {
+  process.env.KIN_LOGIN_COMMIT_DEADLINE_MS = '30000'
+  t.after(() => delete process.env.KIN_LOGIN_COMMIT_DEADLINE_MS)
+  const intervals = new Set()
+  const origSetInterval = globalThis.setInterval
+  const origClearInterval = globalThis.clearInterval
+  t.mock.method(globalThis, 'setInterval', (...args) => {
+    const timer = origSetInterval(...args)
+    intervals.add(timer)
+    return timer
+  })
+  t.mock.method(globalThis, 'clearInterval', (timer) => {
+    intervals.delete(timer)
+    return origClearInterval(timer)
+  })
+  const harness = buildLoginHarness(t)
+  let releaseImport
+  const importStarted = new Promise((resolve) => {
+    releaseImport = resolve
+  })
+  let finishImport
+  const { ws } = await openLoginShell(t, harness, {
+    heartbeatIntervalMs: 30,
+    importOauth: async () => {
+      releaseImport()
+      await new Promise((resolve) => {
+        finishImport = resolve
+      })
+      return { ok: true, official_cc_bootstrap: null }
+    },
+  })
+  const frames = []
+  let protoPingsDuringCommit = 0
+  let inCommit = false
+  ws.on('ping', () => {
+    if (inCommit) protoPingsDuringCommit += 1
+  })
+  ws.on('message', (raw) => frames.push(JSON.parse(String(raw))))
+  const closed = once(ws, 'close')
+  await importStarted
+  inCommit = true
+  // During the commit wait, protocol pings must keep firing and app-level ping must get pong.
+  ws.send(JSON.stringify({ t: 'ping' }))
+  await delay(140)
+  assert.ok(protoPingsDuringCommit >= 2, `expected protocol pings during commit, got ${protoPingsDuringCommit}`)
+  assert.ok(
+    frames.some((f) => f.t === 'pong'),
+    'expected app-level pong reply while login commit is running',
+  )
+  inCommit = false
+  finishImport()
+  await closed
+  assert.ok(frames.some((f) => f.t === 'login' && f.ok === true))
+  assert.ok(frames.some((f) => f.t === 'exit' && f.code === 0))
+  assert.equal(intervals.size, 0, 'heartbeat interval must be cleared once commit closes WS')
+})
+
+test('login commit passes remaining-budget timeoutMs (capped at 30s) to inspectExec and capture', async (t) => {
+  process.env.KIN_LOGIN_COMMIT_DEADLINE_MS = '45000'
+  t.after(() => delete process.env.KIN_LOGIN_COMMIT_DEADLINE_MS)
+  const delays = []
+  const origSetTimeout = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+    delays.push(ms)
+    return origSetTimeout(fn, ms, ...rest)
+  })
+  const harness = buildLoginHarness(t)
+  const { ws } = await openLoginShell(t, harness, {
+    importOauth: async () => ({ ok: true, official_cc_bootstrap: null }),
+  })
+  const frames = []
+  ws.on('message', (raw) => frames.push(JSON.parse(String(raw))))
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    if (frames.some((f) => f.t === 'login' || f.t === 'error')) break
+    await delay(50)
+  }
+  assert.ok(frames.some((f) => f.t === 'login' && f.ok === true))
+  // inspectExec + readNativeLoginOauth capture both use stepTimeoutMs() (~30_000), not default 10_000.
+  assert.ok(
+    delays.some((ms) => ms === 30_000),
+    `expected 30000ms commit step timeout, got ${JSON.stringify(delays)}`,
+  )
+  assert.equal(
+    delays.filter((ms) => ms === 30_000).length >= 2,
+    true,
+    `expected both inspectExec and readNativeLoginOauth to receive 30000ms timeout, got ${JSON.stringify(delays)}`,
+  )
 })

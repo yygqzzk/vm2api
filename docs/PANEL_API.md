@@ -370,7 +370,7 @@ H1 删除已绑定槽时，控制面保留最小私有回收记录，只有严�
 {"quota":{"daily_session_gate":{"enabled":false,"reset_timezone":"UTC","tier_limits":{"default":0,"pro":0,"max_5x":0,"max_20x":0,"team":0,"enterprise":0}}}}
 ```
 
-- `enabled`：布尔，默认 `false`；开启后按账号等级限制 Anthropic 槽位每个自然日的新建主会话数（已有粘性会话、子代理、临时探测及管理员 pin 诊断不拦截）。
+- `enabled`：布尔，默认 `false`；开启后按账号等级限制 Anthropic 槽位每个自然日的新建主会话数（已有会话的续接、管理员诊断及服务端生成的摘要压缩续接不拦截；子代理的新会话和普通临时探测同样受限）。
 - `reset_timezone`：标准 IANA 时区名（默认 `"UTC"`，拒绝纯偏移量如 `"+08:00"`），按该时区自然日零点重置。
 - `tier_limits`：`default` / `pro` / `max_5x` / `max_20x` / `team` / `enterprise` 六档整数 `0`–`100000`；`0` 始终表示该档不限（不回退 `default`），未识别或 Free 账号使用 `default`。
 - 全池因该闸门无法承接新主会话时返回 HTTP `429`（`type: "rate_limit_error"`，`code: "daily_session_limit"`，带 `Retry-After` 至最早重置时刻）。
@@ -439,6 +439,23 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 
 所有提示词档统一为 2.1.303；`official_303` 不再是可选档，兼容读写时归一到 `official_full`。`persona_templates` 的块可指定 `role: "system"` 元数据：其文字装入 `messages[].role=system` 环境消息，不进入顶层 `system`。完整版新增 `env_instructions_303` 长环境说明宏；按档开关 `persona_env_instructions_presets`、`persona_timezone_presets`、`persona_locale_presets` 均默认关闭，分别加载长说明、时区、语言。环境总开关关闭时，这些选项及模型附加句均不生成；已有调用方环境不删除。预览区明确区分两个注入区域，并不等同于最终 CLI wire 抓包。
 
+### Anthropic 前置厂牌与开源模型清洗（`anthropic.brand_sanitizer`）
+
+系统提示词页「Anthropic」栏通过 `GET/PUT /api/panel/routing` 读写 `anthropic.brand_sanitizer`，并读取随 `GET /api/panel/routing` 返回的只读目录 `anthropic_brand_catalog`（SSOT 源自 `src/lib/protocol/anthropic-brand-sanitizer.mjs`，不写入 `routing.json`、不在 `anthropic` 对象内回传）：
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `enabled` | `true` | 前置厂牌与开源模型清洗总开关 |
+| `replacement_mode` | `"claude"` | 替换目标：`"claude"`（替换为 `Claude`）或 `"blank"`（替换为空白并自动整理多余空格与空标点） |
+| `clean_competitor_brands` | `true` | 清洗身份/归属/模型声明句中的第三方厂牌（OpenAI/GPT/ChatGPT、Google/Gemini/DeepMind/Vertex AI、ByteDance/字节跳动、Tencent/腾讯、Xiaomi/小米、Huawei/华为、Baidu/百度、Alibaba/阿里云、Mistral、Cohere、xAI/Grok、Meta、Zhipu/智谱、Moonshot/月之暗面、MiniMax、01.AI/零一万物、StepFun/阶跃星辰、Baichuan/百川） |
+| `clean_open_source_models` | `true` | 清洗身份/归属/模型声明句中的开源与第三方模型名（DeepSeek/深度求索、Qwen/通义千问、GLM/ChatGLM、Kimi、MiniMax/ABAB、Llama/CodeLlama、Mistral/Mixtral/Codestral/Devstral、Doubao/豆包、Hunyuan/混元、ERNIE/文心一言、Yi、InternLM、Gemma、Phi-3/4、Command R、Nemotron、Falcon、StarCoder、MiMo、Pangu/盘古、Step-*、Seed-*）；保护版本号小数（`3.8`）、疑问句（`?`/`？`）、围栏/行内代码与技术名词（如 `百度 BD-09`、`deepseek-harness`、`llama.cpp`） |
+| `sanitize_tools_description` | `true` | 清洗 `tools[].description`（含内联 `tool_addition.tool.definition.description`），绝不修改 `tool.name`、`input_schema` 与 `cache_control` |
+| `custom_rules` | `[]` | 自定义线性时间无 ReDoS 行内通配替换规则（最多 64 条）：`{ id?, label?, enabled, scope: "all" \| "prompt" \| "tools", pattern (1–8192), replacement (0–16384) }`。`*` 仅匹配单行内任意字符、大小写不敏感、支持 `\n`/`\r`/`\t`/`\\`/`\*` 转义，拒绝空匹配模式（如 `*`）；保护围栏与行内代码块 |
+
+硬不变量与通道边界：**仅对托管账号池的非官方/第三方请求生效**（含 OpenAI Chat/Responses/Gemini 转换后的请求与非官方 Anthropic Messages）；**官方 Claude Code 透传（保 1h 缓存前缀）与 Anthropic API Key 直连 100% 豁免（字节原样透传）**。绝不触碰 `Anthropic`、`Claude`、`Claude Code`、`x-anthropic-billing-header`、`cch=`、`cc_version`、CTF 或 `codemode`；三轨安全范围限定在 `system`、首个 `assistant` 轮次之前的前导注入/锚定标签（`<system*>`/`<identity*>`/`<system-reminder>`）与工具 `description`，永不改写 `thinking`/`redacted_thinking`/`tool_use`/`tool_result`/`image`/`document` 分片。仅修改 `anthropic.brand_sanitizer` 保存时在 Node 侧热生效，不触发内核同步。校验失败返回 HTTP `400`（`code: "invalid_anthropic_brand_sanitizer"`）。
+
+- **`POST /api/panel/anthropic/brand-sanitizer/preview`**（仅 `admin` / master，只读 Dry-Run，不修改已保存配置、不触发调度重载）：请求体 `{ channel?: "managed_third_party" | "official_cc_passthrough" | "anthropic_direct", system?, user_message?, tool_description?, tool_name?, config? }`（省略 `config` 时使用当前已保存配置）；响应 `{ read_only: true, channel, exempt, effective_config, before, after, changed, system_changed, user_message_changed, tool_description_changed, rules_applied, scopes_touched, custom_matches, invariants }`。当 `channel` 为 `"official_cc_passthrough"` 或 `"anthropic_direct"` 时返回 `exempt: true`、`changed: false`、`after === before`、`rules_applied: []`、`scopes_touched: []`、`custom_matches: []`。
+
 ### Gemini WAF 429 前置净化（`gemini.waf_sanitizer`）
 
 系统提示词页「Google」栏通过 `GET/PUT /api/panel/routing` 读写 `gemini.waf_sanitizer`，并读取随 `GET /api/panel/routing` 返回的只读目录 `gemini_waf_catalog`（SSOT 源自 `src/lib/gemini/waf-prompt-sanitizer.mjs`，不写入 `routing.json`、不在 `gemini` 对象内回传）：
@@ -479,7 +496,7 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 | 用量 `u`（相对档位/VM 覆盖的闸线 `limit`） | 状态 | 行为 |
 |------|------|------|
 | `u < limit − critical_band` | 正常 | 照常调度 |
-| `limit − critical_band ≤ u < limit + gate_overshoot` | 临近闸线（`availability.key = drain`） | 已入座会话留在本 VM 继续；同账号一次只跑一个请求，第二个并发在本 VM 排队（不换 VM，超时 529）；新会话优先开到其他正常 VM，没有时才开在这里；用量已过闸线时不再开新席位 |
+| `limit − critical_band ≤ u < limit + gate_overshoot` | 临近闸线（`availability.key = drain`） | 已入座会话留在本 VM 继续（此区不额外限制同账号并发）；新会话优先开到其他正常 VM，没有时才开在这里；用量已过闸线时不再开新席位 |
 | `u ≥ limit + gate_overshoot` | 闸上（`quota_5h_safety` / `quota_7d_safety`，受限） | 让出席位换 VM |
 
 上游 rejected / 100% / 429 冷却永远先于上表。闸线 0.95 + 默认超出量 0.05 = 1.0 时，闸上与上游满额重合。
@@ -670,6 +687,8 @@ Claude 槽测试走官方 CC 入站（`/v1/messages`）。GPT/Codex 槽测试走
 恢复期间协议口 503。每个槽位必须绑定 SOCKS5。`PUT /proxies/config` 的 `disconnect_on_error`（默认 false）：运行时 SOCKS 错误立刻停该槽调度、回写失败并重建 worker；其它健康槽仍可 failover。
 
 `PUT /proxies/config` 的 `follow_proxy_timezone`（默认 true）：绑定一条代理后，该槽采用出口节点的 IANA 时区（persona `# Environment`、指纹、容器 `TZ`）。操作者在创建时或 `PATCH /vms/:id` 手动指定过时区的槽不受影响。
+
+`PUT /proxies/config` 的 `bind_limit_gemini`（默认 1，与 `bind_limit` 同为 1–32 的整数，非法值返回 `invalid_bind_limit_gemini`）：每条代理最多给几个 Gemini 环境用，`GET /proxies` 与 `GET /proxies/config` 的 `config` 里回显。占用不写在代理行上（`bound_vm_ids`、`bind_limit` 只管槽位），而是按 Gemini 宿主自己的环境列表（各环境的 `proxy_id`）加上正在进行的创建现算。Gemini 环境手动选代理创建、`PATCH` 改代理、`POST .../import` 换代理重导、`PUT .../proxy` 换代理时，若别的环境已占满这条代理的席位，返回 `409 gemini_proxy_seat_taken`；已经在这条代理上的环境本身不受影响。手动创建在完成前一直占着席位，两个并发创建不会同时拿到同一个；自动分配（`auto_allocate_proxy`）仍按原有的独占出口分配，也会避开正被手动创建占着的代理。
 
 `PUT /proxies/config` 的 `dns_primary` 保持字符串（默认 `auto`）：远程 SOCKS5 透明出口优先使用的 DNS 上游，可选 `auto`、`https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，或自定义 HTTPS DoH URL（如 `https://cloudflare-dns.com/dns-query`、`https://[2606:4700:4700::1111]/dns-query`）。URL 可包含路径、查询参数和 1–65535 的显式端口，主机须为有效域名或 IP literal；不允许 userinfo、fragment、空白、反斜杠或原始逗号（上游链用逗号分隔，参数中的逗号须编码为 `%2C`）。非法值返回 `invalid_dns_primary`，不改动原设置。所选上游排第一，其余内置上游按默认顺序排在其后作为自动 fallback；自定义 URL 后依次为 `https://1.1.1.1/dns-query`、`https://8.8.8.8/dns-query`、`8.8.8.8:53`、`1.1.1.1:53`，`auto` 直接用 kin-egress 内置顺序。DoH 经 SOCKS5 出口访问，域名由 SOCKS5 代理解析；`IP:53` 为经 SOCKS 转发的 DNS-over-TCP，出口到 DNS 服务器之间明文。变更后重载本机已绑定的 `kin-egress`（先 SIGTERM 等待旧进程退出并释放监听端口，超时后 SIGKILL，再启动新进程；启动失败时 `egress` 数组报告错误），不重建槽位；集群节点出口在下次槽位启动 / 重载时读取新设置。本地直连出口不使用此设置。
 

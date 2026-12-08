@@ -1,20 +1,27 @@
 /**
- * PostgreSQL and Redis configuration resolver.
+ * PostgreSQL 18 and Redis 8 configuration resolver.
  *
  * Pool sizing, retry backoff, and TLS defaults follow the production patterns
- * proven in sub2api (`db_pool.go`, `config.go`), while keeping SQLite available
- * when no PostgreSQL connection is configured (e.g. isolated unit tests).
+ * proven in sub2api (`db_pool.go`, `config.go`). SQLite runtime support was
+ * retired in v2.0.0; explicit `sqlite` driver selection fails closed.
  */
 
 const DEFAULT_PG_PORT = 5432
 const DEFAULT_REDIS_PORT = 6379
 const DEFAULT_MAX_OPEN_CONNS = 25
+const EMBEDDED_DEFAULT_MAX_OPEN_CONNS = 8
 const MIN_MAX_OPEN_CONNS = 4
 const MAX_MAX_OPEN_CONNS = 200
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 const DEFAULT_STATEMENT_TIMEOUT_MS = 60_000
 const DEFAULT_IDLE_TX_TIMEOUT_MS = 30_000
+const DEFAULT_CACHE_L1_MAX_ITEMS = 8_192
+const EMBEDDED_DEFAULT_CACHE_L1_MAX_ITEMS = 1_024
+
+function isGatewayEmbedded(env = process.env) {
+  return String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
+}
 
 function parseIntClamped(raw, fallback, min, max) {
   if (raw == null || raw === '') return fallback
@@ -46,21 +53,22 @@ function resolveSslConfig(sslmode, env = process.env) {
 }
 
 /**
- * Determine active database driver: 'postgres' | 'sqlite'.
- * Explicit `driver` option overrides env; `auto` selects 'postgres' whenever
- * PostgreSQL connection env vars are present and falls back to 'sqlite'.
+ * Determine active database driver (PostgreSQL 18 only).
+ * Rejects explicit `sqlite` / `sqlite3` selection fail-closed with `sqlite_removed`.
  */
-export function resolveDbDriver({ driver, connectionString, env = process.env } = {}) {
-  const raw = String(driver || env.VM2API_DB_DRIVER || env.DB_DRIVER || 'auto')
+export function resolveDbDriver({ driver, env = process.env } = {}) {
+  const raw = String(driver || env.VM2API_DB_DRIVER || env.DB_DRIVER || 'postgres')
     .trim()
     .toLowerCase()
-  if (raw === 'postgres' || raw === 'postgresql' || raw === 'pg') return 'postgres'
-  if (raw === 'sqlite' || raw === 'sqlite3') return 'sqlite'
-  if (connectionString) return 'postgres'
-  if (env.VM2API_DATABASE_URL || env.DATABASE_URL || env.VM2API_PG_HOST || env.DATABASE_HOST || env.PGHOST) {
-    return 'postgres'
+  if (raw === 'sqlite' || raw === 'sqlite3') {
+    throw Object.assign(
+      new Error(
+        'SQLite runtime was removed in v2.0.0; migrate to PostgreSQL 18 via `deploy/install.sh upgrade --migrate-pg` or stay pinned on SQLITE_LAST_TAG (`--keep-sqlite`).',
+      ),
+      { code: 'sqlite_removed' },
+    )
   }
-  return 'sqlite'
+  return 'postgres'
 }
 
 /**
@@ -71,9 +79,10 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
   const explicitUrl =
     connectionString || pgConfig?.connectionString || env.VM2API_DATABASE_URL || env.DATABASE_URL || ''
 
+  const defaultMaxOpenConns = isGatewayEmbedded(env) ? EMBEDDED_DEFAULT_MAX_OPEN_CONNS : DEFAULT_MAX_OPEN_CONNS
   const totalMax = parseIntClamped(
     pgConfig?.max ?? env.VM2API_DB_MAX_OPEN_CONNS ?? env.DATABASE_MAX_OPEN_CONNS,
-    DEFAULT_MAX_OPEN_CONNS,
+    defaultMaxOpenConns,
     MIN_MAX_OPEN_CONNS,
     MAX_MAX_OPEN_CONNS,
   )
@@ -188,25 +197,20 @@ export function redactConnectionString(raw) {
   }
 }
 
-/**
- * Resolve optional Redis L2 cache configuration.
- * Returns null when Redis is disabled or not configured (graceful L1-only mode).
- */
-export function resolveRedisConfig({ redisUrl, redisConfig, env = process.env } = {}) {
-  if (parseBool(env.VM2API_REDIS_DISABLED, false)) return null
-  const url = redisUrl || redisConfig?.url || env.VM2API_REDIS_URL || env.REDIS_URL || ''
-  const host = redisConfig?.host || env.VM2API_REDIS_HOST || env.REDIS_HOST || ''
-  if (!url && !host) return null
+function buildRedisConfig({ url, host, port, password, db, tls, keyPrefix, env = process.env }) {
+  const cleanUrl = String(url || '').trim()
+  const cleanHost = String(host || '').trim()
+  if (!cleanUrl && !cleanHost) return null
 
-  const keyPrefix = String(redisConfig?.keyPrefix || env.VM2API_REDIS_KEY_PREFIX || 'vm2api:').trim()
+  const resolvedPrefix = String(keyPrefix || env.VM2API_REDIS_KEY_PREFIX || 'vm2api:').trim()
   const connectTimeout = parseIntClamped(env.VM2API_REDIS_CONNECT_TIMEOUT_MS, 3_000, 500, 30_000)
   const commandTimeout = parseIntClamped(env.VM2API_REDIS_COMMAND_TIMEOUT_MS, 2_000, 200, 30_000)
   const maxRetriesPerRequest = parseIntClamped(env.VM2API_REDIS_MAX_RETRIES, 1, 0, 5)
 
-  if (url) {
+  if (cleanUrl) {
     return {
-      url,
-      keyPrefix,
+      url: cleanUrl,
+      keyPrefix: resolvedPrefix,
       connectTimeout,
       commandTimeout,
       maxRetriesPerRequest,
@@ -216,12 +220,12 @@ export function resolveRedisConfig({ redisUrl, redisConfig, env = process.env } 
   }
 
   return {
-    host,
-    port: parseIntClamped(redisConfig?.port ?? env.VM2API_REDIS_PORT ?? env.REDIS_PORT, DEFAULT_REDIS_PORT, 1, 65535),
-    password: String(redisConfig?.password ?? env.VM2API_REDIS_PASSWORD ?? env.REDIS_PASSWORD ?? '') || undefined,
-    db: parseIntClamped(redisConfig?.db ?? env.VM2API_REDIS_DB ?? env.REDIS_DB, 0, 0, 15),
-    tls: parseBool(redisConfig?.tls ?? env.REDIS_ENABLE_TLS, false) ? {} : undefined,
-    keyPrefix,
+    host: cleanHost,
+    port: parseIntClamped(port, DEFAULT_REDIS_PORT, 1, 65535),
+    password: String(password ?? '') || undefined,
+    db: parseIntClamped(db, 0, 0, 15),
+    tls: parseBool(tls, false) ? {} : undefined,
+    keyPrefix: resolvedPrefix,
     connectTimeout,
     commandTimeout,
     maxRetriesPerRequest,
@@ -230,10 +234,110 @@ export function resolveRedisConfig({ redisUrl, redisConfig, env = process.env } 
   }
 }
 
+function normalizeRedisEndpoint(cfg) {
+  if (!cfg || typeof cfg !== 'object') return null
+  const keyPrefix = String(cfg.keyPrefix || 'vm2api:').trim()
+  if (cfg.url) {
+    const raw = String(cfg.url).trim()
+    try {
+      const u = new URL(raw)
+      const rawDb = u.pathname.replace(/^\/+/, '')
+      return {
+        raw: null,
+        tls: u.protocol.toLowerCase() === 'rediss:' || Boolean(cfg.tls),
+        host: u.hostname.toLowerCase().replace(/^\[|\]$/g, ''),
+        port: u.port ? Number.parseInt(u.port, 10) : DEFAULT_REDIS_PORT,
+        username: decodeURIComponent(u.username || ''),
+        password: decodeURIComponent(u.password || ''),
+        db: rawDb === '' ? '0' : rawDb,
+        search: u.search || '',
+        keyPrefix,
+      }
+    } catch {
+      return { raw, keyPrefix }
+    }
+  }
+  if (!cfg.host) return null
+  return {
+    raw: null,
+    tls: Boolean(cfg.tls),
+    host: String(cfg.host)
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, ''),
+    port: Number.isFinite(Number(cfg.port)) ? Number(cfg.port) : DEFAULT_REDIS_PORT,
+    username: String(cfg.username || ''),
+    password: String(cfg.password || ''),
+    db: String(Number.isFinite(Number(cfg.db)) ? Number(cfg.db) : 0),
+    search: '',
+    keyPrefix,
+  }
+}
+
+/**
+ * Return true when two resolved Redis config objects target the exact same endpoint,
+ * database index, credentials, TLS mode, and key prefix.
+ */
+export function isSameRedisConfig(a, b) {
+  const na = normalizeRedisEndpoint(a)
+  const nb = normalizeRedisEndpoint(b)
+  if (!na || !nb) return na === nb
+  if (na.raw !== null || nb.raw !== null) {
+    return na.raw === nb.raw && na.keyPrefix === nb.keyPrefix
+  }
+  return (
+    na.tls === nb.tls &&
+    na.host === nb.host &&
+    na.port === nb.port &&
+    na.username === nb.username &&
+    na.password === nb.password &&
+    na.db === nb.db &&
+    na.search === nb.search &&
+    na.keyPrefix === nb.keyPrefix
+  )
+}
+
+/**
+ * Resolve optional Redis L2 cache configuration (`redis-cache`, volatile-lru).
+ * Returns null when Redis is disabled or not configured (graceful L1-only mode).
+ */
+export function resolveRedisConfig({ redisUrl, redisConfig, env = process.env } = {}) {
+  if (parseBool(env.VM2API_REDIS_DISABLED, false)) return null
+  return buildRedisConfig({
+    url: redisUrl || redisConfig?.url || env.VM2API_REDIS_URL || env.REDIS_URL || '',
+    host: redisConfig?.host || env.VM2API_REDIS_HOST || env.REDIS_HOST || '',
+    port: redisConfig?.port ?? env.VM2API_REDIS_PORT ?? env.REDIS_PORT,
+    password: redisConfig?.password ?? env.VM2API_REDIS_PASSWORD ?? env.REDIS_PASSWORD ?? '',
+    db: redisConfig?.db ?? env.VM2API_REDIS_DB ?? env.REDIS_DB,
+    tls: redisConfig?.tls ?? env.REDIS_ENABLE_TLS,
+    keyPrefix: redisConfig?.keyPrefix,
+    env,
+  })
+}
+
+/**
+ * Resolve optional dedicated stateful Redis configuration (`redis-state`, noeviction + AOF).
+ * Returns null when unset or disabled so callers fall back to the primary cache Redis client.
+ */
+export function resolveRedisStateConfig({ redisStateUrl, redisStateConfig, env = process.env } = {}) {
+  if (parseBool(env.VM2API_REDIS_DISABLED, false)) return null
+  return buildRedisConfig({
+    url: redisStateUrl || redisStateConfig?.url || env.VM2API_REDIS_STATE_URL || env.REDIS_STATE_URL || '',
+    host: redisStateConfig?.host || env.VM2API_REDIS_STATE_HOST || env.REDIS_STATE_HOST || '',
+    port: redisStateConfig?.port ?? env.VM2API_REDIS_STATE_PORT ?? env.REDIS_STATE_PORT,
+    password: redisStateConfig?.password ?? env.VM2API_REDIS_STATE_PASSWORD ?? env.REDIS_STATE_PASSWORD ?? '',
+    db: redisStateConfig?.db ?? env.VM2API_REDIS_STATE_DB ?? env.REDIS_STATE_DB,
+    tls: redisStateConfig?.tls ?? env.VM2API_REDIS_STATE_ENABLE_TLS ?? env.REDIS_STATE_ENABLE_TLS,
+    keyPrefix: redisStateConfig?.keyPrefix,
+    env,
+  })
+}
+
 export function resolveCacheConfig(env = process.env) {
+  const defaultL1MaxItems = isGatewayEmbedded(env) ? EMBEDDED_DEFAULT_CACHE_L1_MAX_ITEMS : DEFAULT_CACHE_L1_MAX_ITEMS
   return {
     disabled: parseBool(env.VM2API_CACHE_DISABLED, false),
-    l1MaxItems: parseIntClamped(env.VM2API_CACHE_L1_MAX_ITEMS, 8_192, 128, 200_000),
+    l1MaxItems: parseIntClamped(env.VM2API_CACHE_L1_MAX_ITEMS, defaultL1MaxItems, 128, 200_000),
     defaultTtlMs: parseIntClamped(env.VM2API_CACHE_TTL_MS, 60_000, 1_000, 3_600_000),
     apiKeyTtlMs: parseIntClamped(env.VM2API_APIKEY_CACHE_TTL_MS, 60_000, 1_000, 600_000),
     billingTtlMs: parseIntClamped(env.VM2API_BILLING_CACHE_TTL_MS, 300_000, 5_000, 3_600_000),

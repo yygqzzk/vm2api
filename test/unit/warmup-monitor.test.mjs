@@ -1,3 +1,4 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -6,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
-import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 import { translateSqliteToPg } from '../../src/lib/db/pg/sql-compat.mjs'
 import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
@@ -249,7 +250,7 @@ test('SQL errors emit structured warnings and skip graduation rather than silent
 test('graduation restores tier RPM via inheritVmScheduling, clears rpm_override, and syncs Rust scheduler', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-warmup-grad-e2e-'))
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const db = await useTestDatabase(t, { global: true })
   t.after(() => {
     closeDatabase()
     fs.rmSync(root, { recursive: true, force: true })
@@ -346,9 +347,9 @@ test('graduation restores tier RPM via inheritVmScheduling, clears rpm_override,
   assert.equal(afterSnap.nodes.find((n) => n.node_id === 'vm-pro-1')?.capacity?.max_rpm, 90)
 })
 
-test('setMaxRpmForVm clears rpm_override when override is false', (t) => {
+test('setMaxRpmForVm clears rpm_override when override is false', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-warmup-rpm-clear-'))
-  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const db = await useTestDatabase(t, { global: true })
   t.after(() => {
     closeDatabase()
     fs.rmSync(root, { recursive: true, force: true })
@@ -502,7 +503,7 @@ test('import-commit warmup respects opt-in default, restarts on swap, preserves 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-warmup-import-'))
   const priorMock = process.env.KIN_CRS_MOCK
   process.env.KIN_CRS_MOCK = '1'
-  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const db = await useTestDatabase(t, { global: true })
   t.after(() => {
     closeDatabase()
     fs.rmSync(root, { recursive: true, force: true })

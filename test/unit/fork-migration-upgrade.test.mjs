@@ -4,207 +4,198 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { applyMigrations, createDatabase } from '../../src/lib/db/database.mjs'
+import { resolvePoolAccessForKey } from '../../src/lib/admin/key-scope.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
+import { applyPgMigrations, PG_MIGRATIONS_DIR } from '../../src/lib/db/pg/migrations-runner.mjs'
+import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { SchedulerPoolsRepo, bootstrapSchedulerPools } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { TestReports } from '../../src/lib/fork/test-reports/store.mjs'
+import { openTestDatabase, withPgTestSchema } from '../lib/pg-test-db.mjs'
 
-const source = fileURLToPath(new URL('../../src/lib/db/migrations/', import.meta.url))
-const riskMigration = '048apirisk_api_endpoint_risk_review.sql'
+const reportsMigrationsDir = fileURLToPath(new URL('../../src/lib/fork/test-reports/pg-migrations/', import.meta.url))
 
-function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-migration-'))
-  const databases = []
-  t.after(() => {
-    for (const db of databases) db.close()
-    fs.rmSync(root, { recursive: true, force: true })
-  })
-  return {
-    root,
-    open(options = {}) {
-      const db = createDatabase({ dbPath: path.join(root, 'kin.db'), ...options })
-      databases.push(db)
-      return db
-    },
+function verifyLegacyCodexPools(db) {
+  const timestamp = '2026-11-27T08:00:00.000Z'
+  const codex = { id: 'vm_migration_codex', platform: 'openai' }
+  const claude = { id: 'vm_migration_claude', platform: 'anthropic' }
+  const staleCodex = { id: 'vm_migration_stale', family: 'codex' }
+  const manualCodex = { id: 'vm_migration_manual', codex_kernel: true }
+  const vms = [codex, claude, staleCodex, manualCodex]
+  const legacyPool = db.prepare(
+    'INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+  )
+  const legacyMember = db.prepare('INSERT INTO vm_pool_members (pool_id, vm_id, created_at) VALUES (?, ?, ?)')
+  const key = db.prepare(
+    'INSERT INTO api_keys (id, name, key, status, vm_pool_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  )
+  const backfilledPool = db.prepare(`
+    INSERT INTO scheduler_pools (id, slug, name, enabled, provider_scope, system_prompt_mode, created_at, updated_at)
+    VALUES (?, ?, ?, 1, 'anthropic', 'inherit_global', ?, ?)
+  `)
+  const backfilledMember = db.prepare(`
+    INSERT INTO scheduler_pool_members (pool_id, node_type, node_id, created_at, updated_at)
+    VALUES (?, 'claude_vm', ?, ?, ?)
+  `)
+  const fresh = 'pool_migration_mixed'
+  const stale = 'pool_migration_stale'
+  const manual = 'pool_migration_manual'
+  for (const [poolId, members] of [
+    [fresh, [codex, claude]],
+    [stale, [staleCodex]],
+    [manual, [manualCodex]],
+  ]) {
+    legacyPool.run(poolId, poolId, timestamp, timestamp)
+    for (const vm of members) legacyMember.run(poolId, vm.id, timestamp)
   }
+  for (const [poolId, vm] of [
+    [stale, staleCodex],
+    [manual, manualCodex],
+  ]) {
+    backfilledPool.run(poolId, poolId, poolId, timestamp, timestamp)
+    backfilledMember.run(poolId, vm.id, timestamp, timestamp)
+  }
+  // The legacy controller removed this slot after a rollback.
+  backfilledMember.run(stale, 'vm_migration_deleted', timestamp, timestamp)
+  key.run('key_migration_mixed', 'Migration Mixed', 'sk-migration-mixed', 'active', fresh, timestamp)
+  key.run('key_migration_stale', 'Migration Stale', 'sk-migration-stale', 'active', stale, timestamp)
+  const repo = new SchedulerPoolsRepo(db)
+  repo.update(manual, { description: 'operator edit' })
+  repo.setMembers(manual, [{ node_id: manualCodex.id, node_type: 'claude_vm', enabled: false }])
+  const manualBefore = repo.get(manual)
+
+  const result = bootstrapSchedulerPools({ db, vms })
+  assert.equal(result.repairedMembers, 1)
+  const freshPool = repo.get(fresh)
+  const repairedPool = repo.get(stale)
+  assert.equal(freshPool.provider_scope, 'mixed')
+  assert.deepEqual(Object.fromEntries(freshPool.members.map((member) => [member.node_id, member.node_type])), {
+    [claude.id]: 'claude_vm',
+    [codex.id]: 'codex_vm',
+  })
+  assert.equal(repairedPool.provider_scope, 'openai')
+  assert.equal(repairedPool.system_prompt_mode, 'passthrough')
+  assert.deepEqual(
+    repairedPool.members.map((member) => [member.node_id, member.node_type]),
+    [[staleCodex.id, 'codex_vm']],
+  )
+  assert.deepEqual(repo.get(manual), manualBefore)
+  for (const [keyId, vmId] of [
+    ['key_migration_mixed', codex.id],
+    ['key_migration_stale', staleCodex.id],
+  ]) {
+    const record = db.prepare('SELECT * FROM api_keys WHERE id = ?').get(keyId)
+    const access = resolvePoolAccessForKey({
+      key: record,
+      apiKeyKind: 'managed',
+      model: 'gpt-5.5',
+      poolsRepo: repo,
+      vms,
+    })
+    assert.equal(access.ok, true)
+    assert.deepEqual(access.allowedCodexVmIds, [vmId])
+  }
+
+  assert.equal(bootstrapSchedulerPools({ db, vms }).repairedMembers, 0)
+  assert.deepEqual(repo.get(fresh), freshPool)
+  assert.deepEqual(repo.get(stale), repairedPool)
+  assert.deepEqual(repo.get(manual), manualBefore)
 }
 
-test('fresh fork databases apply correlation and API review under distinct migration identities', (t) => {
-  const files = fs.readdirSync(source).filter((file) => /^\d+.*\.sql$/.test(file))
-  const versions = files.map((file) => file.split('_')[0])
-  assert.equal(new Set(versions).size, files.length, 'migration identity is the prefix, not the full filename')
-  const db = fixture(t).open()
+test('fresh fork PG18 schemas apply correlation and test-report migrations under distinct identities', async (t) => {
+  for (const dir of [PG_MIGRATIONS_DIR, reportsMigrationsDir]) {
+    const files = fs.readdirSync(dir).filter((file) => /^\d+.*\.sql$/.test(file))
+    const versions = files.map((file) => file.split('_')[0])
+    assert.equal(new Set(versions).size, files.length, `migration identity is the prefix in ${dir}`)
+  }
+
+  const pgDb = await openTestDatabase({ prefix: 'fork_mig_fresh' })
+  t.after(() => pgDb.close())
+
   assert.equal(
-    db.prepare("SELECT name FROM schema_migrations WHERE version = '048'").get().name,
-    '048_usage_logs_correlation.sql',
+    pgDb.db.prepare("SELECT name FROM schema_migrations WHERE version = '005forkcorr'").get().name,
+    '005forkcorr_usage_logs_correlation.sql',
   )
-  assert.equal(db.prepare("SELECT name FROM schema_migrations WHERE version = '048apirisk'").get().name, riskMigration)
-  db.prepare('INSERT INTO api_endpoints (id, name, base_url) VALUES (?, ?, ?)').run(
-    'endpoint',
-    'Example',
-    'https://example.invalid',
+  const cols = pgDb.db
+    .prepare(
+      "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'usage_logs'",
+    )
+    .all()
+    .map((c) => c.column_name)
+  assert.ok(cols.includes('correlation_id'))
+  assert.ok(cols.includes('retry_index'))
+
+  const reports = new TestReports({ db: pgDb.db, vm: () => ({ id: 'vm-01', platform: 'openai' }) })
+  assert.equal(
+    pgDb.db.prepare("SELECT name FROM schema_migrations WHERE version = '001forktests'").get().name,
+    '001forktests_reports.sql',
   )
-  assert.equal(db.prepare('SELECT risk_review_enabled FROM api_endpoints').get().risk_review_enabled, 0)
-  assert.ok(
-    db
-      .prepare('PRAGMA table_info(usage_logs)')
-      .all()
-      .some((column) => column.name === 'correlation_id'),
+  assert.equal(
+    pgDb.db.prepare("SELECT name FROM schema_migrations WHERE version = '002forktests'").get().name,
+    '002forktests_skipped_verdict.sql',
   )
-  assert.deepEqual(applyMigrations(db), [])
+  assert.equal(pgDb.db.prepare("SELECT name FROM schema_migrations WHERE version = '001'").get().name, '001_init.sql')
+  assert.ok(reports.rule('vm-01'))
+  assert.deepEqual(await applyPgMigrations(pgDb.pgPool), [])
 })
 
-test('1.4.038 upgrades preserve applied 048, endpoint defaults and correlated history; old migrations still reopen', (t) => {
-  const f = fixture(t)
-  const legacy = path.join(f.root, 'legacy-migrations')
-  fs.cpSync(source, legacy, { recursive: true, filter: (file) => !file.endsWith(riskMigration) })
-  const db = f.open({ migrationsDir: legacy })
-  const applied048 = db.prepare("SELECT * FROM schema_migrations WHERE version = '048'").get()
-  db.prepare('INSERT INTO api_endpoints (id, name, base_url) VALUES (?, ?, ?)').run(
-    'endpoint',
-    'Example',
-    'https://example.invalid',
-  )
-  db.prepare(
-    'INSERT INTO usage_logs (id, request_id, created_at, correlation_id, retry_index) VALUES (?, ?, ?, ?, ?)',
-  ).run('log', 'outer-r1', '2026-11-07T00:00:00.000Z', 'outer', 1)
-  const history = db.prepare('SELECT * FROM usage_logs').all()
-  assert.deepEqual(applyMigrations(db), [riskMigration])
-  assert.deepEqual(db.prepare("SELECT * FROM schema_migrations WHERE version = '048'").get(), applied048)
-  assert.deepEqual(db.prepare('SELECT * FROM usage_logs').all(), history)
-  assert.equal(db.prepare('SELECT risk_review_enabled FROM api_endpoints').get().risk_review_enabled, 0)
-  db.prepare('UPDATE api_endpoints SET risk_review_enabled = 1').run()
-  assert.deepEqual(applyMigrations(db), [])
-  const reopened = f.open({ migrationsDir: legacy })
-  assert.equal(reopened.prepare('SELECT risk_review_enabled FROM api_endpoints').get().risk_review_enabled, 1)
-  assert.deepEqual(reopened.prepare('SELECT * FROM usage_logs').all(), history)
-})
-
-test('1.4.076 migrations preserve accounts and correlated usage across lifetime-usage and shop upgrades', (t) => {
-  const f = fixture(t)
-  const legacy = path.join(f.root, '1.4.076-migrations')
-  fs.cpSync(source, legacy, {
+test('upgrading PG18 schema with 005forkcorr preserves existing usage_logs and keeps reopen idempotent', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-pg-upgrade-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const staged = path.join(root, 'pg-migrations')
+  fs.cpSync(PG_MIGRATIONS_DIR, staged, {
     recursive: true,
-    filter: (file) => fs.statSync(file).isDirectory() || Number.parseInt(path.basename(file), 10) < 55,
+    filter: (file) => !file.endsWith('005forkcorr_usage_logs_correlation.sql'),
   })
-  const db = f.open({ migrationsDir: legacy })
-  db.prepare('INSERT INTO accounts (id, email, name, platform) VALUES (?, ?, ?, ?)').run(
-    'account',
-    'fixture@example.invalid',
-    'Existing account',
-    'openai',
+
+  await withPgTestSchema(
+    async (schemaUrl) => {
+      const cfg = resolvePgConfig({ connectionString: schemaUrl })
+      const pool = createPgPool(cfg, { maxOverride: 4 })
+      let syncDb = null
+      let reopened = null
+      try {
+        await applyPgMigrations(pool, { migrationsDir: staged })
+        syncDb = await createPgSyncDb(cfg)
+        syncDb.engine = 'postgres'
+        syncDb
+          .prepare('INSERT INTO usage_logs (id, request_id, created_at) VALUES (?, ?, ?)')
+          .run('log_pre', 'outer-r1', '2026-11-16T00:00:00.000Z')
+        fs.copyFileSync(
+          path.join(PG_MIGRATIONS_DIR, '005forkcorr_usage_logs_correlation.sql'),
+          path.join(staged, '005forkcorr_usage_logs_correlation.sql'),
+        )
+        const applied = await applyPgMigrations(pool, { migrationsDir: staged })
+        assert.deepEqual(applied, ['005forkcorr_usage_logs_correlation.sql'])
+        const row = syncDb.prepare('SELECT id, request_id, correlation_id, retry_index FROM usage_logs').get()
+        assert.deepEqual({ ...row }, { id: 'log_pre', request_id: 'outer-r1', correlation_id: null, retry_index: null })
+        await syncDb.close()
+        syncDb = null
+
+        reopened = await createPgSyncDb(cfg)
+        reopened.engine = 'postgres'
+        const afterReopen = reopened.prepare('SELECT id, request_id, correlation_id, retry_index FROM usage_logs').get()
+        assert.deepEqual(
+          { ...afterReopen },
+          { id: 'log_pre', request_id: 'outer-r1', correlation_id: null, retry_index: null },
+        )
+        assert.deepEqual(await applyPgMigrations(pool, { migrationsDir: staged }), [])
+      } finally {
+        try {
+          syncDb?.close?.()
+        } catch {}
+        try {
+          reopened?.close?.()
+        } catch {}
+        await pool.end().catch(() => {})
+      }
+    },
+    { prefix: 'fork_mig_upg' },
   )
-  db.prepare('INSERT INTO usage_logs (id, request_id, correlation_id, created_at) VALUES (?, ?, ?, ?)').run(
-    'log',
-    'outer-r1',
-    'outer',
-    '2026-11-16T00:00:00.000Z',
-  )
-  const accounts = db.prepare('SELECT * FROM accounts').all()
-  assert.deepEqual(applyMigrations(db), [
-    '055_account_lifetime_usage.sql',
-    '056_crag_shop_orders.sql',
-    '057_crag_shop_commerce.sql',
-    '058_crag_shop_activation.sql',
-    '059_risk_audit_bans.sql',
-    '060_crag_shop_order_dispatch.sql',
-    '061_refusal_session_blocks.sql',
-    '062_crag_shop_order_closed.sql',
-    '063_api_endpoint_body_policy.sql',
-    '064_proxy_dns_disable_svcb_https.sql',
-    '065_crag_shop_redemption.sql',
-    '066_crag_shop_device_host.sql',
-    '067_crag_shop_activation_error.sql',
-    '068_multi_tier_key_permissions.sql',
-    '069_log_error_details_and_hop_correlation.sql',
-    '070_usage_logs_advisor_billing.sql',
-    '071_scheduler_center.sql',
-    '072_scheduler_pool_prompt_default.sql',
-    '073_api_endpoint_body_policy_default.sql',
-    '074_codex_slot_runtime.sql',
-    '075_scheduler_pool_required_capabilities.sql',
-    '076_optimize_risk_indexes.sql',
-    '077_vm_daily_session_creations.sql',
-    '078_slot_identities_and_credential_lifecycles.sql',
-    '079_refusal_evidence_logs.sql',
-    '080_notify_audit.sql',
-    '081_usage_logs_scheduler_session.sql',
-    '082_evidence_files.sql',
-    '083_usage_logs_scheduler_session_index.sql',
-    '084_credential_lifecycle_events_and_meta.sql',
-  ])
-  assert.deepEqual(db.prepare('SELECT * FROM accounts').all(), accounts)
-  const usage = db.prepare('SELECT id, request_id, correlation_id, usage_account_id FROM usage_logs').get()
-  assert.deepEqual({ ...usage }, { id: 'log', request_id: 'outer-r1', correlation_id: 'outer', usage_account_id: null })
-  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM crag_shop_orders').get().count, 0)
-  const reopened = f.open({ migrationsDir: legacy })
-  assert.deepEqual(reopened.prepare('SELECT * FROM accounts').all(), accounts)
-  assert.equal(reopened.prepare('SELECT request_id FROM usage_logs').get().request_id, 'outer-r1')
 })
 
-test('1.4.115 upgrades preserve correlated history and keep the previous schema readable', (t) => {
-  const f = fixture(t)
-  const legacy = path.join(f.root, '1.4.115-migrations')
-  fs.cpSync(source, legacy, {
-    recursive: true,
-    filter: (file) =>
-      fs.statSync(file).isDirectory() ||
-      (Number.parseInt(path.basename(file), 10) < 59 && !path.basename(file).startsWith('049_')),
-  })
-  const db = f.open({ migrationsDir: legacy })
-  db.prepare('INSERT INTO accounts (id, email, name, platform) VALUES (?, ?, ?, ?)').run(
-    'account',
-    'fixture@example.invalid',
-    'Existing account',
-    'openai',
-  )
-  db.prepare('INSERT INTO usage_logs (id, request_id, correlation_id, created_at) VALUES (?, ?, ?, ?)').run(
-    'log',
-    'outer-r1',
-    'outer',
-    '2026-11-18T00:00:00.000Z',
-  )
-  const accounts = db.prepare('SELECT * FROM accounts').all()
-  assert.deepEqual(applyMigrations(db), [
-    '049_api_key_endpoint.sql',
-    '059_risk_audit_bans.sql',
-    '060_crag_shop_order_dispatch.sql',
-    '061_refusal_session_blocks.sql',
-    '062_crag_shop_order_closed.sql',
-    '063_api_endpoint_body_policy.sql',
-    '064_proxy_dns_disable_svcb_https.sql',
-    '065_crag_shop_redemption.sql',
-    '066_crag_shop_device_host.sql',
-    '067_crag_shop_activation_error.sql',
-    '068_multi_tier_key_permissions.sql',
-    '069_log_error_details_and_hop_correlation.sql',
-    '070_usage_logs_advisor_billing.sql',
-    '071_scheduler_center.sql',
-    '072_scheduler_pool_prompt_default.sql',
-    '073_api_endpoint_body_policy_default.sql',
-    '074_codex_slot_runtime.sql',
-    '075_scheduler_pool_required_capabilities.sql',
-    '076_optimize_risk_indexes.sql',
-    '077_vm_daily_session_creations.sql',
-    '078_slot_identities_and_credential_lifecycles.sql',
-    '079_refusal_evidence_logs.sql',
-    '080_notify_audit.sql',
-    '081_usage_logs_scheduler_session.sql',
-    '082_evidence_files.sql',
-    '083_usage_logs_scheduler_session_index.sql',
-    '084_credential_lifecycle_events_and_meta.sql',
-  ])
-  assert.deepEqual(db.prepare('SELECT * FROM accounts').all(), accounts)
-  const reopened = f.open({ migrationsDir: legacy })
-  assert.deepEqual(reopened.prepare('SELECT * FROM accounts').all(), accounts)
-  assert.equal(reopened.prepare('SELECT correlation_id FROM usage_logs').get().correlation_id, 'outer')
-  assert.ok(
-    reopened
-      .prepare('PRAGMA table_info(api_keys)')
-      .all()
-      .some((c) => c.name === 'api_endpoint_id'),
-  )
-  assert.ok(
-    reopened
-      .prepare('PRAGMA table_info(crag_shop_orders)')
-      .all()
-      .some((c) => c.name === 'dispatch_state'),
-  )
+test('legacy Codex pool bootstrap preserves provider membership and repairs untouched backfill on PG18', async (t) => {
+  const pgDb = await openTestDatabase({ prefix: 'fork_mig_pools' })
+  t.after(() => pgDb.close())
+  verifyLegacyCodexPools(pgDb.db)
 })

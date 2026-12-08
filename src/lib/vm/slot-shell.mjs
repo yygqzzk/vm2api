@@ -4,8 +4,8 @@
  * WebSocket handshake, so `POST /api/panel/vms/:id/shell-ticket` (panel auth +
  * ACL) trades the session for a 30s single-use ticket, same contract as the
  * cluster node shell. Wire protocol matches it too:
- *   client → {t:'d', d} input · {t:'r', c, r} resize
- *   server → binary output · {t:'exit', code} · {t:'error', message}
+ *   client → {t:'d', d} input · {t:'r', c, r} resize · {t:'ping'} keepalive
+ *   server → binary output · {t:'pong'} · {t:'exit', code} · {t:'error', message}
  */
 
 import path from 'node:path'
@@ -36,6 +36,15 @@ const MAX_SESSIONS = 8
 const SESSION_ENV = 'KIN_PANEL_SHELL'
 const RC_ENV = 'KIN_PANEL_RC'
 const CREDENTIAL_SYNC_INTERVAL_MS = 60_000
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000
+const LOGIN_HEARTBEAT_INTERVAL_MS = 15_000
+const DEFAULT_HEARTBEAT_MISS_LIMIT = 3
+const LOGIN_HEARTBEAT_MISS_LIMIT = 20
+const LOGIN_STEP_TIMEOUT_MS = 30_000
+// Terminal output can outrun a slow viewer; pause the exec stream above HIGH
+// and resume once ws send buffers drain below LOW (aligned with slot-desktop).
+const WS_HIGH_WATER = 8 << 20
+const WS_LOW_WATER = 1 << 20
 /**
  * Native login post-processing (read credentials + import) runs over the node
  * SSH link; a stalled link must not wedge the panel dialog in "waiting for
@@ -48,7 +57,7 @@ function loginCommitDeadlineMs() {
 }
 
 const LOGIN_COMMIT_TIMEOUT_MESSAGE =
-  '凭证确认超时（节点链路无响应）。请稍后在槽位详情确认凭证是否已写入；未写入则重新生成授权链接。'
+  '凭证确认超时（节点链路无响应）。请稍后在实例详情确认凭证是否已写入；未写入则重新生成授权链接。'
 
 /** Reject with a stable code when `ms` elapses before `promise` settles. */
 function loginDeadline(promise, ms) {
@@ -273,7 +282,7 @@ export function panelShellLaunch(cliBin, { homeDir = DEFAULT_SLOT_HOME } = {}) {
     'export USER_TYPE=external',
     'mkdir -p "$CLAUDE_CONFIG_DIR"',
     'if [ ! -e "$HOME/.claude.json" ] && [ -f "$CLAUDE_CONFIG_DIR/.claude.json" ]; then ln -s .claude/.claude.json "$HOME/.claude.json" 2>/dev/null || true; fi',
-    `claude() { case "$1:$2" in auth:login|setup-token:*) echo "请在面板账号页完成换票，再使用 /sync 同步凭证" >&2; return 2 ;; esac; export HOME="\${HOME:-${safeHome}}"; export CLAUDE_CONFIG_DIR="\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}"; if [ -x ${q} ]; then ${q} "$@"; else echo "原生 Claude Code 未安装，请同步客户端" >&2; return 127; fi; }`,
+    `claude() { case "$1:$2" in auth:login|setup-token:*) echo "请在面板账号页重新授权，再使用 /sync 同步凭证" >&2; return 2 ;; esac; export HOME="\${HOME:-${safeHome}}"; export CLAUDE_CONFIG_DIR="\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}"; if [ -x ${q} ]; then ${q} "$@"; else echo "原生 Claude Code 未安装，请同步客户端" >&2; return 127; fi; }`,
     'cc() { claude "$@"; }',
     'usage() { claude /usage "$@"; }',
     'if [ -n "${BASH_VERSION:-}" ]; then eval \'/usage() { usage "$@"; }\'; fi',
@@ -310,9 +319,9 @@ export function createSlotShell({
   checkClaude = assertAuthLoginReady,
   logger = console,
   importOauth = null,
-  heartbeatIntervalMs = 5_000,
+  heartbeatIntervalMs,
 } = {}) {
-  if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
+  if (heartbeatIntervalMs !== undefined && (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0)) {
     throw new RangeError('invalid shell heartbeat interval')
   }
   const tickets = new Map()
@@ -324,19 +333,20 @@ export function createSlotShell({
   async function issueTicket(vmId, { login = false, actor = null } = {}) {
     const vm = getVm(projectRoot, vmId)
     if (!vm) return refuse(404, 'vm_not_found', 'vm not found')
-    if (isCodexVm(vm)) return refuse(409, 'no_container', 'GPT 槽没有容器，无法打开终端')
+    if (isCodexVm(vm)) return refuse(409, 'no_container', 'GPT 实例没有容器，无法打开终端')
     if (slotHost(vm).native) return refuse(409, 'native_node_unsupported', '此节点不支持 VM 终端')
     if (login && (!hasBoundExit(vm.proxy) || proxyBlockedReason(vm.proxy))) {
-      return refuse(409, 'proxy_required', '请先为槽位绑定可用出口，再生成授权链接')
+      return refuse(409, 'proxy_required', '请先为实例绑定可用出口，再生成授权链接')
     }
-    if (login && activeLogins.has(vm.id)) return refuse(409, 'login_in_progress', '该槽已有原生 CC 登录会话')
+    if (login && activeLogins.has(vm.id))
+      return refuse(409, 'login_in_progress', '该实例已有正在进行的 Claude Code 授权会话')
     if (sessions >= MAX_SESSIONS) return refuse(429, 'shell_limit', `终端会话已达上限 ${MAX_SESSIONS}`)
     const now = Date.now()
     for (const [t, v] of tickets) if (v.exp <= now) tickets.delete(t)
     if (tickets.size >= MAX_TICKETS) return refuse(429, 'shell_limit', '终端 ticket 过多，请稍后再试')
     const ticket = crypto.randomBytes(24).toString('base64url')
     tickets.set(ticket, { vmId: vm.id, exp: now + TICKET_TTL_MS, login, actor: actor || null })
-    return { ok: true, ticket, expires_in: TICKET_TTL_MS / 1000, cli_bin: terminalClaudeBin(vm) }
+    return { ok: true, ticket, expires_in: TICKET_TTL_MS / 1000, cli_bin: terminalClaudeBin(vm, { projectRoot }) }
   }
 
   /** Single use: the ticket is burned whether or not it matches. */
@@ -406,7 +416,7 @@ export function createSlotShell({
     let syncTimer
     let syncing = false
     let lastSyncError = ''
-    const sessionCli = terminalClaudeBin(vm)
+    const sessionCli = terminalClaudeBin(vm, { projectRoot })
     const configDir = `/tmp/kin-auth-${token}`
     let released = false
     const release = () => {
@@ -433,7 +443,7 @@ export function createSlotShell({
         if (message && message !== lastSyncError) sendError(message)
         lastSyncError = message
       } catch {
-        const message = '客户端凭证同步失败，请在面板检查槽位凭证'
+        const message = '客户端凭证同步失败，请在面板检查实例凭证'
         if (message !== lastSyncError) sendError(message)
         lastSyncError = message
       } finally {
@@ -445,6 +455,7 @@ export function createSlotShell({
     }
     // Listen before the exec opens: input/resize sent during the Docker round
     // trip would otherwise be dropped (ws does not buffer unhandled messages).
+    let missedPongs = 0
     const pending = []
     const apply = (msg) => {
       if (msg?.t === 'd' && typeof msg.d === 'string') session.stream.write(msg.d)
@@ -457,6 +468,15 @@ export function createSlotShell({
         msg = JSON.parse(raw.toString('utf8'))
       } catch {
         return
+      }
+      if (!msg || typeof msg !== 'object') return
+      if (msg.t === 'ping') {
+        missedPongs = 0
+        send(JSON.stringify({ t: 'pong' }))
+        return
+      }
+      if ((msg.t === 'd' && typeof msg.d === 'string') || msg.t === 'r') {
+        missedPongs = 0
       }
       if (session) apply(msg)
       else if (pending.length < 256) pending.push(msg)
@@ -482,32 +502,34 @@ export function createSlotShell({
       }
     }
     let ended = false
-    let missedPongs = 0
+    const sessionHeartbeatMs =
+      heartbeatIntervalMs ?? (size.login ? LOGIN_HEARTBEAT_INTERVAL_MS : DEFAULT_HEARTBEAT_INTERVAL_MS)
+    const maxMissedPongs = size.login ? LOGIN_HEARTBEAT_MISS_LIMIT : DEFAULT_HEARTBEAT_MISS_LIMIT
     const onPong = () => {
       missedPongs = 0
     }
-    const heartbeat = size.login
-      ? setInterval(() => {
-          if (ws.readyState !== ws.OPEN) return
-          if (missedPongs >= 3) {
-            ws.terminate()
-            return
-          }
-          missedPongs += 1
-          ws.ping((err) => {
-            if (err) ws.terminate()
-          })
-        }, heartbeatIntervalMs)
-      : undefined
-    heartbeat?.unref()
-    if (size.login) {
-      // Browsers reply to protocol ping even while the authorization tab is active.
-      ws.on('pong', onPong)
-      ws.on('error', () => ws.terminate())
-    }
-    ws.on('close', () => {
+    const heartbeat = setInterval(() => {
+      if (ws.readyState !== ws.OPEN) return
+      if (missedPongs >= maxMissedPongs) {
+        ws.terminate()
+        return
+      }
+      missedPongs += 1
+      ws.ping((err) => {
+        if (err) ws.terminate()
+      })
+    }, sessionHeartbeatMs)
+    heartbeat.unref?.()
+    const clearHeartbeat = () => {
       clearInterval(heartbeat)
       ws.removeListener('pong', onPong)
+    }
+    // Browsers reply to protocol ping even while the tab is open; detect dead peers
+    // on both login and interactive shells so exec TTYs and sync timers are reaped.
+    ws.on('pong', onPong)
+    ws.on('error', () => ws.terminate())
+    ws.on('close', () => {
+      clearHeartbeat()
       closed = true
       clearInterval(syncTimer)
       if (!session || ended) return
@@ -519,7 +541,7 @@ export function createSlotShell({
       const host = slotHost(vm)
       connect = host.dockerApi()
       if (size.login && (!hasBoundExit(vm.proxy) || proxyBlockedReason(vm.proxy))) {
-        throw new Error('槽位未绑定可用出口')
+        throw new Error('实例未绑定可用出口')
       }
       if (size.login) await checkClaude(projectRoot, vm)
       else {
@@ -566,6 +588,7 @@ export function createSlotShell({
         rows: size.rows,
       })
     } catch (err) {
+      clearHeartbeat()
       sendError(`打开终端失败：${err.message}`)
       if (size.login && connect) void closeExec()
       else release()
@@ -587,67 +610,98 @@ export function createSlotShell({
       if (ended) return
       ended = true
       clearInterval(syncTimer)
-      // One deadline budget covers every node-link hop of the login commit:
-      // inspectExec, readNativeLoginOauth and importOauth. A stalled link at
-      // any hop (including the exit-code inspect) must not wedge the dialog.
-      const commitDeadlineAt = size.login ? Date.now() + loginCommitDeadlineMs() : 0
-      const remainingMs = () => Math.max(0, commitDeadlineAt - Date.now())
-      let inspectStalled = false
-      const info = await (size.login
-        ? loginDeadline(inspectExec(connect, session.execId), remainingMs())
-        : inspectExec(connect, session.execId)
-      ).catch((err) => {
-        if (err?.code === 'login_commit_timeout') inspectStalled = true
-        return null
-      })
-      if (inspectStalled) {
-        sendError(LOGIN_COMMIT_TIMEOUT_MESSAGE)
-      } else if (size.login && info?.ExitCode !== 124) {
-        try {
-          // readNativeLoginOauth + importOauth both cross the node SSH link.
-          // Without a deadline a stalled link wedges the panel dialog forever.
-          const committed = await loginDeadline(
-            (async () => {
-              const oauth = await readNativeLoginOauth((args) => capture(args, { maxOutputBytes: 132_000 }), configDir)
-              const existing = getVm(projectRoot, vm.id)
-              if (!existing || existing.node_id !== vm.node_id || slotExecContainer(existing) !== container) {
-                throw new Error('虚拟机已迁移或删除，请重新生成授权链接')
-              }
-              return importOauth?.({
-                vmId: vm.id,
-                vmPath: path.join(projectRoot, 'vms', `${vm.id}.json`),
-                existing,
-                oauth,
-                source: oauth.source,
-                fromNativeLogin: true,
-                loadSource: 'native_login',
-                actor: size.actor || 'operator',
-              })
-            })(),
-            remainingMs(),
-          )
-          if (!committed?.ok) {
-            sendError(committed?.error?.message || '授权成功，但面板未能同步凭证')
-          } else {
-            send(
-              JSON.stringify({ t: 'login', ok: true, official_cc_bootstrap: committed.official_cc_bootstrap ?? null }),
+      try {
+        // One deadline budget covers every node-link hop of the login commit:
+        // inspectExec, readNativeLoginOauth and importOauth. A stalled link at
+        // any hop (including the exit-code inspect) must not wedge the dialog.
+        const commitDeadlineAt = size.login ? Date.now() + loginCommitDeadlineMs() : 0
+        const remainingMs = () => Math.max(0, commitDeadlineAt - Date.now())
+        const stepTimeoutMs = () => Math.max(1, Math.min(LOGIN_STEP_TIMEOUT_MS, remainingMs()))
+        let inspectStalled = false
+        const info = await (size.login
+          ? loginDeadline(inspectExec(connect, session.execId, { timeoutMs: stepTimeoutMs() }), remainingMs())
+          : inspectExec(connect, session.execId)
+        ).catch((err) => {
+          if (err?.code === 'login_commit_timeout' || err?.code === 'docker_timeout') inspectStalled = true
+          return null
+        })
+        if (inspectStalled) {
+          sendError(LOGIN_COMMIT_TIMEOUT_MESSAGE)
+        } else if (size.login && info?.ExitCode !== 124) {
+          try {
+            // readNativeLoginOauth + importOauth both cross the node SSH link.
+            // Without a deadline a stalled link wedges the panel dialog forever.
+            const committed = await loginDeadline(
+              (async () => {
+                const oauth = await readNativeLoginOauth(
+                  (args) => capture(args, { maxOutputBytes: 132_000, timeoutMs: stepTimeoutMs() }),
+                  configDir,
+                )
+                const existing = getVm(projectRoot, vm.id)
+                if (!existing || existing.node_id !== vm.node_id || slotExecContainer(existing) !== container) {
+                  throw new Error('虚拟机已迁移或删除，请重新生成授权链接')
+                }
+                return importOauth?.({
+                  vmId: vm.id,
+                  vmPath: path.join(projectRoot, 'vms', `${vm.id}.json`),
+                  existing,
+                  oauth,
+                  source: oauth.source,
+                  fromNativeLogin: true,
+                  loadSource: 'native_login',
+                  actor: size.actor || 'operator',
+                })
+              })(),
+              remainingMs(),
             )
+            if (!committed?.ok) {
+              sendError(committed?.error?.message || '授权成功，但面板未能同步凭证')
+            } else {
+              send(
+                JSON.stringify({
+                  t: 'login',
+                  ok: true,
+                  official_cc_bootstrap: committed.official_cc_bootstrap ?? null,
+                }),
+              )
+            }
+          } catch (err) {
+            if (err?.code === 'login_commit_timeout' || err?.code === 'docker_timeout') {
+              sendError(LOGIN_COMMIT_TIMEOUT_MESSAGE)
+            } else {
+              sendError(
+                err.code?.startsWith('auth_login_')
+                  ? err.message
+                  : '面板未能保存 Claude Code 凭证，请检查实例状态后重试',
+              )
+            }
           }
-        } catch (err) {
-          if (err?.code === 'login_commit_timeout') {
-            sendError(LOGIN_COMMIT_TIMEOUT_MESSAGE)
-          } else {
-            sendError(err.code?.startsWith('auth_login_') ? err.message : '面板未能保存原生 CC 凭证，请检查槽位后重试')
-          }
+        } else if (size.login) {
+          sendError('授权会话已超时，请重新生成链接')
         }
-      } else if (size.login) {
-        sendError('授权会话已超时，请重新生成链接')
+        await closeExec()
+        send(JSON.stringify({ t: 'exit', code: info?.ExitCode ?? null }))
+        clearHeartbeat()
+        ws.close(1000)
+      } finally {
+        clearHeartbeat()
       }
-      await closeExec()
-      send(JSON.stringify({ t: 'exit', code: info?.ExitCode ?? null }))
-      ws.close(1000)
     }
-    session.stream.on('data', (chunk) => send(chunk))
+    let paused = false
+    const onSent = () => {
+      if (paused && ws.bufferedAmount < WS_LOW_WATER && session?.stream && !session.stream.destroyed) {
+        paused = false
+        session.stream.resume()
+      }
+    }
+    session.stream.on('data', (chunk) => {
+      if (ws.readyState !== ws.OPEN) return
+      ws.send(chunk, onSent)
+      if (!paused && ws.bufferedAmount > WS_HIGH_WATER && session?.stream && !session.stream.destroyed) {
+        paused = true
+        session.stream.pause()
+      }
+    })
     session.stream.on('end', onEnd)
     session.stream.on('close', onEnd)
     session.stream.on('error', () => onEnd())

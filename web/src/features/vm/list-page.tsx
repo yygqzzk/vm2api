@@ -532,7 +532,7 @@ export function VmListPage() {
     deletePlan.kind === 'switch' ? deletePlan.replacement.id : undefined
 
   const headerExtra = (
-    <div className='flex flex-wrap items-center gap-2.5'>
+    <div className='flex flex-wrap items-center gap-1.5 sm:gap-2.5'>
       <Button
         size={isOpsTheme ? 'sm' : 'default'}
         variant='outline'
@@ -633,9 +633,12 @@ export function VmListPage() {
             onChange={setKind}
             showGemini={isAdmin}
           />
-          <Separator orientation='vertical' className='mx-1 h-5' />
+          <Separator
+            orientation='vertical'
+            className='mx-1 hidden h-5 sm:block'
+          />
           <Input
-            className='h-8 w-64'
+            className='h-8 w-full basis-full sm:w-64 sm:basis-auto'
             type='search'
             name='vm-filter'
             autoComplete='off'
@@ -652,7 +655,7 @@ export function VmListPage() {
             onChange={setSupplierFilter}
             forceShow={isAfoMode}
           />
-          <div className='ms-auto flex flex-wrap items-center gap-2'>
+          <div className='flex flex-wrap items-center gap-1.5 sm:ms-auto sm:gap-2'>
             {canBatch ? (
               <>
                 <Button
@@ -669,7 +672,10 @@ export function VmListPage() {
                   <CheckSquare className='size-3.5' />
                   批量操作
                 </Button>
-                <Separator orientation='vertical' className='mx-0.5 h-5' />
+                <Separator
+                  orientation='vertical'
+                  className='mx-0.5 hidden h-5 sm:block'
+                />
               </>
             ) : null}
             <Button
@@ -690,7 +696,10 @@ export function VmListPage() {
             </Button>
             {!(isOpsTheme && view === 'grid') ? (
               <>
-                <Separator orientation='vertical' className='mx-0.5 h-5' />
+                <Separator
+                  orientation='vertical'
+                  className='mx-0.5 hidden h-5 sm:block'
+                />
                 <span className='text-xs text-muted-foreground'>排序</span>
                 <Select
                   value={sort}
@@ -738,7 +747,10 @@ export function VmListPage() {
                 </Button>
               </>
             ) : null}
-            <Separator orientation='vertical' className='mx-1 h-5' />
+            <Separator
+              orientation='vertical'
+              className='mx-1 hidden h-5 sm:block'
+            />
             {view === 'grid' && !isOpsTheme ? (
               <div
                 role='group'
@@ -764,7 +776,7 @@ export function VmListPage() {
               </div>
             ) : null}
             {view === 'list' ? (
-              <div className='flex items-center gap-2'>
+              <div className='hidden items-center gap-2 md:flex'>
                 <span className='text-xs text-muted-foreground'>放大</span>
                 <Slider
                   className='w-28'

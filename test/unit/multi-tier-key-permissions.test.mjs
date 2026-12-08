@@ -1,10 +1,11 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
 import { GeminiOwnersRepo } from '../../src/lib/db/repos/gemini-owners-repo.mjs'
@@ -26,6 +27,7 @@ import {
   keyScopeFromRequest,
   keyTierPolicyFromRecord,
 } from '../../src/lib/admin/key-scope.mjs'
+import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -63,10 +65,10 @@ function makeRes() {
   }
 }
 
-test('two-way official API endpoint isolation across platform, tenant, and resource tiers', () => {
+test('two-way official API endpoint isolation across platform, tenant, and resource tiers', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-multitier-ep-'))
   try {
-    const db = openDatabase({ dbPath: path.join(tmp, 'vm2api.db') })
+    const db = await useTestDatabase(t, { global: true })
     const epStore = new ApiEndpointStore({ db })
     const keyStore = new ApiKeyStore({ db })
     const scheduler = new ApiScheduler()
@@ -200,10 +202,10 @@ test('two-way official API endpoint isolation across platform, tenant, and resou
   }
 })
 
-test('two-way Gemini environment isolation across platform, tenant, and resource tiers', async () => {
+test('two-way Gemini environment isolation across platform, tenant, and resource tiers', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-multitier-gem-'))
   try {
-    const db = openDatabase({ dbPath: path.join(tmp, 'vm2api.db') })
+    const db = await useTestDatabase(t, { global: true })
     const gemOwners = new GeminiOwnersRepo(db)
     gemOwners.setOwner('gem-sup-a-1', 'supplier-a')
     gemOwners.setOwner('gem-sup-a-2', 'supplier-a')
@@ -231,6 +233,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
               auth_state: 'authorized',
               auth_method: 'oauth',
               models_discovered: true,
+              capabilities: [...FULL_GEMINI_CAPABILITIES],
               models: e.models,
             })),
           }
@@ -239,14 +242,16 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
           const hit = envSpecs.find((e) => e.id === payload.id)
           return { id: hit.id, proxy_id: hit.proxy_id, auth_method: 'oauth' }
         }
-        if (op === 'test-chat') {
-          inferredEnvs.push(payload.id)
-          return { run_id: 'a'.repeat(32) }
-        }
-        if (op === 'test-chat-status') {
-          return { state: 'completed', text: `ok:${payload.id}`, usage: { input_tokens: 1, output_tokens: 1 } }
-        }
         throw new Error(`unexpected op ${op}`)
+      },
+      callHostStream: async (op, { id }) => {
+        assert.equal(op, 'infer')
+        inferredEnvs.push(id)
+        const response = { candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] }
+        return Object.assign(Readable.from(['data: ' + JSON.stringify({ response }) + '\n\n']), {
+          statusCode: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
       },
       resolveProxy: () => 'socks5h://1.2.3.4:1080',
     })
@@ -329,7 +334,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
       },
       pinOkRes,
     )
-    assert.equal(pinOkRes.status, 200)
+    assert.equal(pinOkRes.status, 200, JSON.stringify(pinOkRes.body))
     assert.deepEqual(inferredEnvs, ['gem-sup-a-1'])
 
     const pinDeniedRes = makeRes()
@@ -515,7 +520,7 @@ test('protocol dispatch enforces supplier-only official API access and blocks pl
   }
 })
 
-test('write-side anti-escalation guards block cross-owner binding and integration API hides upstream API secrets', async () => {
+test('write-side anti-escalation guards block cross-owner binding and integration API hides upstream API secrets', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-write-iso-'))
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
   const writeVm = (id, owner) => {
@@ -529,7 +534,7 @@ test('write-side anti-escalation guards block cross-owner binding and integratio
   writeVm('vm-supb-1', 'supplier-b')
 
   try {
-    const db = openDatabase({ dbPath: path.join(root, 'vm2api.db') })
+    const db = await useTestDatabase(t, { global: true })
     const apiKeyStore = new ApiKeyStore({ db })
     const apiEndpointStore = new ApiEndpointStore({ db })
     const apiScheduler = new ApiScheduler()

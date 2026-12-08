@@ -136,7 +136,10 @@ export function BladeControls({
 }) {
   return (
     <div
-      className={cn('ms-auto flex items-center gap-0.5', className)}
+      className={cn(
+        'ms-auto flex shrink-0 items-center gap-0.5 pointer-coarse:gap-1.5',
+        className
+      )}
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
     >
@@ -218,8 +221,8 @@ export function GeminiSlotStatus({
     environment.quota_status?.reset_at
       ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
       : null,
-    '授权检查、模型发现与推理完成是不同证据；额度按账号启用模型汇总，API Key 限制另计',
-    '5H/7D 优先显示 Gemini 公共窗口的已用比例，缺少窗口时按模型额度估算',
+    '授权状态、模型列表与真实对话属于不同阶段校验；配额按账号已启用模型汇总，API Key 速率限制另计',
+    '5H / 7D 优先展示 Google 官方共享配额窗口已用比例，缺失时按模型配额推算',
   ]
     .filter(Boolean)
     .join('\n')
@@ -368,7 +371,7 @@ function CalloutAction({
     <button
       type='button'
       onClick={onClick}
-      className='inline-flex h-[26px] items-center gap-1.5 rounded-md border border-current px-2.5 text-xs transition-colors hover:bg-[color:color-mix(in_oklch,currentColor_12%,transparent)] [&_svg]:size-3'
+      className='inline-flex h-[26px] items-center gap-1.5 rounded-md border border-current px-2.5 text-xs transition-colors hover:bg-[color:color-mix(in_oklch,currentColor_12%,transparent)] pointer-coarse:h-9 pointer-coarse:px-3 [&_svg]:size-3'
     >
       {icon}
       {children}

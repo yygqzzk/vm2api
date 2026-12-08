@@ -1,9 +1,9 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createDatabase } from '../../src/lib/db/database.mjs'
 import {
   EvidenceStore,
   isAccountAuthEvent,
@@ -24,9 +24,9 @@ import { createCredentialLifecycleTracker } from '../../src/lib/stats/credential
 const DAY = 86_400_000
 const T0 = Date.parse('2026-12-01T00:00:00.000Z')
 
-function withEnv(fn) {
+async function withEnv(t, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-evidence-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const db = await useTestDatabase(t)
   const clock = { now: T0 }
   const store = new EvidenceStore({ dataDir: dir, db, now: () => clock.now })
   const run = async () => {
@@ -110,8 +110,8 @@ test('classifiers: upstream refusal vs gateway replay; auth events; account end 
   assert.equal(isAccountEndReason('account_swapped'), false)
 })
 
-test('normal successful requests are not archived; only one rolling snapshot per session is kept', async () => {
-  await withEnv(async ({ store, repo, dir }) => {
+test('normal successful requests are not archived; only one rolling snapshot per session is kept', async (t) => {
+  await withEnv(t, async ({ store, repo, dir }) => {
     store.onRequestFinished({ summary: summary(), inboundBody: body(['hi']) })
     store.onRequestFinished({ summary: summary(), inboundBody: body(['hi', 'ok', 'next']) })
     store.onRequestFinished({ summary: summary({ session_id: 'sess-2' }), inboundBody: body(['other']) })
@@ -132,8 +132,8 @@ test('normal successful requests are not archived; only one rolling snapshot per
   })
 })
 
-test('upstream refusal stores the full body and holds the pre-refusal snapshot; gateway replays store nothing', async () => {
-  await withEnv(async ({ store, repo }) => {
+test('upstream refusal stores the full body and holds the pre-refusal snapshot; gateway replays store nothing', async (t) => {
+  await withEnv(t, async ({ store, repo }) => {
     store.onRequestFinished({ summary: summary(), inboundBody: body(['start', 'done']) })
     const refused = summary({ ...REFUSAL, request_id: 'req-refused' })
     await store.onRequestFinished({
@@ -169,8 +169,8 @@ test('upstream refusal stores the full body and holds the pre-refusal snapshot; 
   })
 })
 
-test('auth event pins the last 7 days of account evidence for 60 days; older evidence stays unpinned', async () => {
-  await withEnv(async ({ store, repo, clock }) => {
+test('auth event pins the last 7 days of account evidence for 60 days; older evidence stays unpinned', async (t) => {
+  await withEnv(t, async ({ store, repo, clock }) => {
     await store.onRequestFinished({ summary: summary({ ...REFUSAL, request_id: 'old' }), inboundBody: body(['a']) })
     clock.now = T0 + 9 * DAY
     await store.onRequestFinished({ summary: summary({ ...REFUSAL, request_id: 'recent' }), inboundBody: body(['b']) })
@@ -202,8 +202,8 @@ test('auth event pins the last 7 days of account evidence for 60 days; older evi
   })
 })
 
-test('cleanup removes expired unpinned evidence but never pinned evidence, even over budget; unpin releases it', async () => {
-  await withEnv(async ({ store, repo, clock, dir }) => {
+test('cleanup removes expired unpinned evidence but never pinned evidence, even over budget; unpin releases it', async (t) => {
+  await withEnv(t, async ({ store, repo, clock, dir }) => {
     await store.onRequestFinished({ summary: summary({ ...REFUSAL, request_id: 'keep' }), inboundBody: body(['x']) })
     await store.onRequestFinished({
       summary: summary({ ...REFUSAL, request_id: 'drop', account_id: 'acct-2', vm_id: 'vm-2' }),
@@ -239,8 +239,8 @@ test('oversized bodies drop the oldest messages first and keep the newest turn',
   assert.equal(parsed.system[0].text.startsWith('You are Claude Code'), true)
 })
 
-test('a snapshot pinned while its replacement is being written is not deleted', async () => {
-  await withEnv(async ({ store, repo }) => {
+test('a snapshot pinned while its replacement is being written is not deleted', async (t) => {
+  await withEnv(t, async ({ store, repo }) => {
     store.onRequestFinished({ summary: summary(), inboundBody: body(['first']) })
     await store.flushPending()
     const [first] = repo.list({ nowIso: new Date(T0).toISOString() })
@@ -254,8 +254,8 @@ test('a snapshot pinned while its replacement is being written is not deleted', 
   })
 })
 
-test('enabling evidence at runtime starts the snapshot flush timer; disabling stops it', async () => {
-  await withEnv(async ({ store }) => {
+test('enabling evidence at runtime starts the snapshot flush timer; disabling stops it', async (t) => {
+  await withEnv(t, async ({ store }) => {
     store.setConfig({ enabled: false })
     assert.equal(store._timer, null)
     store.setConfig({ enabled: true, snapshot_flush_ms: 1000 })
@@ -271,8 +271,8 @@ test('a single message larger than the budget is still stored as valid JSON', ()
   assert.equal(parsed._truncated, true)
 })
 
-test('secrets in bodies are redacted before they reach disk', async () => {
-  await withEnv(async ({ store, repo }) => {
+test('secrets in bodies are redacted before they reach disk', async (t) => {
+  await withEnv(t, async ({ store, repo }) => {
     await store.onRequestFinished({
       summary: summary(REFUSAL),
       inboundBody: body(['my key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz and Bearer abc.def.ghi']),
@@ -290,8 +290,8 @@ test('secrets in bodies are redacted before they reach disk', async () => {
   })
 })
 
-test('archiveReferencedRefusalEvidence links evidence files without request_log_debug; prune keeps pinned rows', async () => {
-  await withEnv(async ({ db, store, clock }) => {
+test('archiveReferencedRefusalEvidence links evidence files without request_log_debug; prune keeps pinned rows', async (t) => {
+  await withEnv(t, async ({ db, store, clock }) => {
     store.onRequestFinished({ summary: summary(), inboundBody: body(['before']) })
     await store.onRequestFinished({
       summary: summary({ ...REFUSAL, request_id: 'req-r1' }),
@@ -319,8 +319,8 @@ test('archiveReferencedRefusalEvidence links evidence files without request_log_
   })
 })
 
-test('RequestLogStore in normal mode hands problem-request bodies to the evidence store', async () => {
-  await withEnv(async ({ dir, db, store, repo }) => {
+test('RequestLogStore in normal mode hands problem-request bodies to the evidence store', async (t) => {
+  await withEnv(t, async ({ dir, db, store, repo }) => {
     const rlog = new RequestLogStore({ dataDir: dir, db, mode: 'normal', evidenceStore: store })
     const ctx = rlog.start({ method: 'POST', headers: {}, socket: {} }, { pathName: '/v1/messages' })
     assert.equal(ctx.capture_evidence, true)
@@ -340,9 +340,9 @@ test('RequestLogStore in normal mode hands problem-request bodies to the evidenc
   })
 })
 
-test('lifecycle tracker notifies the ended listener with slot and reason', () => {
+test('lifecycle tracker notifies the ended listener with slot and reason', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-evidence-lc-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const db = await useTestDatabase(t)
   try {
     const events = []
     const tracker = createCredentialLifecycleTracker({ db, flushIntervalMs: 0, useWriteBehind: false })

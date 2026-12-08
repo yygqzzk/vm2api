@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
+  foreignReasoningItemFallback,
   reasoningHistoryFallback,
   runCodexKernelHop,
   handleCodexProtocol,
@@ -444,4 +445,98 @@ test('transport recovery after a rewritten hop forwards the original body and cl
   assert.equal(transportCalls[1].body, originalBody)
   assert.equal(transportCalls[1].envelope.body, originalBody)
   assert.deepEqual(transportCalls[1].envelope.options.ws_replay, {})
+})
+
+test('foreignReasoningItemFallback retries once on 404 rs_* not found and 400 invalid_encrypted_content, respecting boundaries', async () => {
+  const input = [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+    { type: 'reasoning', id: 'rs_77513f92383b185c97f426f1c674a1b5', encrypted_content: 'foreign_blob', summary: [] },
+    {
+      type: 'reasoning',
+      id: 'rs_with_sum',
+      encrypted_content: 'foreign_blob_2',
+      summary: [{ type: 'summary_text', text: 'kept summary' }],
+    },
+    { type: 'item_reference', id: 'rs_ref_1' },
+    { type: 'item_reference', id: 'msg_ref_keep' },
+  ]
+  const body = { model: 'gpt-5.4', store: false, input }
+
+  // 1. 404 Item with id 'rs_...' not found -> strips/drops foreign reasoning and retries once
+  const missingCalls = []
+  const missingRes = await runCodexKernelHop({
+    args: { body, envelope: { body, session: {} } },
+    hop: async (call) => {
+      missingCalls.push(call.body.input)
+      if (missingCalls.length === 1) {
+        return {
+          ok: false,
+          status: 404,
+          committed: false,
+          transportError: false,
+          body: {
+            error: {
+              message:
+                "Item with id 'rs_77513f92383b185c97f426f1c674a1b5' not found. Items are not persisted when `store` is set to false. Try again with `store` set to true, or remove this item from your input.",
+            },
+          },
+        }
+      }
+      return { ok: true, status: 200, body: { id: 'resp_recovered' } }
+    },
+  })
+  assert.equal(missingRes.ok, true)
+  assert.equal(missingRes.foreign_reasoning_retried, true)
+  assert.deepEqual(missingRes.foreign_reasoning_fallback, { dropped_items: 2, stripped_items: 1 })
+  assert.equal(missingCalls.length, 2)
+  assert.deepEqual(missingCalls[1], [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+    { type: 'reasoning', summary: [{ type: 'summary_text', text: 'kept summary' }] },
+    { type: 'item_reference', id: 'msg_ref_keep' },
+  ])
+
+  // 2. 400 invalid_encrypted_content -> same single retry recovery
+  const encCalls = []
+  const encRes = await runCodexKernelHop({
+    args: { body, envelope: { body, session: {} } },
+    hop: async (call) => {
+      encCalls.push(call.body.input)
+      if (encCalls.length === 1) {
+        return {
+          ok: false,
+          status: 400,
+          committed: false,
+          transportError: false,
+          body: { error: { code: 'invalid_encrypted_content', message: 'Encrypted content could not be verified.' } },
+        }
+      }
+      return { ok: true, status: 200, body: { id: 'resp_recovered_enc' } }
+    },
+  })
+  assert.equal(encRes.ok, true)
+  assert.equal(encRes.foreign_reasoning_retried, true)
+  assert.equal(encCalls.length, 2)
+
+  // 3. Guards: previous_response_id, already committed, or unrelated 404 do not trigger fallback
+  assert.equal(
+    foreignReasoningItemFallback(
+      { body: { ...body, previous_response_id: 'resp_prev' }, envelope: { session: {} } },
+      { ok: false, status: 404, body: { error: { message: "Item with id 'rs_1' not found" } } },
+    ),
+    null,
+  )
+  assert.equal(
+    foreignReasoningItemFallback(
+      { body, envelope: { session: {} } },
+      { ok: false, status: 404, committed: true, body: { error: { message: "Item with id 'rs_1' not found" } } },
+    ),
+    null,
+  )
+  assert.equal(
+    foreignReasoningItemFallback(
+      { body, envelope: { session: {} } },
+      { ok: false, status: 404, body: { error: { message: 'Model not found' } } },
+    ),
+    null,
+  )
 })

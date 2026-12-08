@@ -1,3 +1,4 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -93,18 +94,21 @@ test('non-active VM deletes while the active pointer stays', async () => {
   }
 })
 
-test('startup reconcile does not resurrect a deleted sole active VM', async () => {
-  const { openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
-  const { initVmDbSync, stopVmWatch, reconcileVms } = await import('../../src/lib/vm/vm-db-sync.mjs')
+test('startup reconcile does not resurrect a deleted sole active VM', async (t) => {
+  const { closeDatabase } = await import('../../src/lib/db/database.mjs')
+  const { initVmDbSync, stopVmWatch, reconcileVms, flushVmDbSyncAsync } = await import(
+    '../../src/lib/vm/vm-db-sync.mjs'
+  )
   const { setVmWriteHook } = await import('../../src/lib/vm/vm-file.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-del-db-'))
   try {
-    openDatabase({ dataDir: path.join(root, 'data') })
+    await useTestDatabase(t, { global: true })
     seed(root, 'vm-01', { active: true })
     initVmDbSync(root, { watch: false })
     const { handlePanel, response } = handler(root)
     await handlePanel({ method: 'DELETE' }, {}, new URL('http://localhost/api/panel/vms/vm-01'))
     assert.equal(response.status, 200, JSON.stringify(response.body))
+    await flushVmDbSyncAsync()
     const again = reconcileVms(root)
     assert.equal(again.rebuilt, 0)
     assert.equal(again.active, null)
@@ -118,14 +122,14 @@ test('startup reconcile does not resurrect a deleted sole active VM', async () =
   }
 })
 
-test('deleting a slot removes its account-pool membership', async () => {
-  const { openDatabase, closeDatabase, getDb } = await import('../../src/lib/db/database.mjs')
+test('deleting a slot removes its account-pool membership', async (t) => {
+  const { closeDatabase, getDb } = await import('../../src/lib/db/database.mjs')
   const { initVmDbSync, stopVmWatch } = await import('../../src/lib/vm/vm-db-sync.mjs')
   const { setVmWriteHook } = await import('../../src/lib/vm/vm-file.mjs')
   const { VmPoolsRepo } = await import('../../src/lib/db/repos/vm-pools-repo.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-del-pool-'))
   try {
-    openDatabase({ dataDir: path.join(root, 'data') })
+    await useTestDatabase(t, { global: true })
     seed(root, 'vm-01')
     seed(root, 'vm-02')
     initVmDbSync(root, { watch: false })

@@ -398,6 +398,59 @@ class Cutover:
 
     # ---------- backup ----------
 
+    def payload_paths(self):
+        env = dict(item.split("=", 1) for item in self.control["Config"]["Env"] if "=" in item)
+        root = Path(env.get("KIN_PROJECT_ROOT") or "/opt/vm2api")
+        store = Path(env.get("KIN_SHARED_STORE_DIR") or root / "store")
+        mounts = sorted(self.control["Mounts"], key=lambda m: len(m["Destination"]), reverse=True)
+        paths = {}
+        for key, target in {
+            "spec": root / "src/config/claude-code-spec.json",
+            "crag": root / "share/crag",
+            "store-crag": store / "crag",
+            "store-claude": store / "claude",
+        }.items():
+            for mount in mounts:
+                if target.is_relative_to(mount["Destination"]):
+                    if mount["Type"] in ("bind", "volume"):
+                        paths[key] = Path(mount["Source"]) / target.relative_to(mount["Destination"])
+                    break
+        return paths
+
+    def backup_payload(self, folder):
+        # A missing pre-upgrade pointer or package must be missing again after rollback.
+        payload = {}
+        for key, target in self.payload_paths().items():
+            exists = os.path.lexists(target)
+            payload[key] = exists
+            if exists:
+                archive = folder / f"payload-{key}.tar.gz"
+                subprocess.run(["tar", "-czpf", archive, "-C", target.parent, "--", target.name], check=True)
+                subprocess.run(["tar", "-dzf", archive, "-C", target.parent], check=True)
+        return payload
+
+    def payload_rollback_commands(self, folder, manifest):
+        check, restore, verify = [], [], []
+        paths = self.payload_paths()
+        require(set(paths) == set(manifest["payload"]), "Payload mounts differ from backup")
+        for key, target in paths.items():
+            if not manifest["payload"][key]:
+                restore.append(shlex.join(["rm", "-rf", "--", str(target)]))
+                verify.extend([shlex.join(["test", "!", flag, str(target)]) for flag in ("-e", "-L")])
+                continue
+            archive = folder / f"payload-{key}.tar.gz"
+            checksum = manifest["sha256"][archive.name]
+            check.append(shlex.join(["printf", "%s\n", checksum + "  " + str(archive)]) + " | sha256sum -c -")
+            # Only replace the archived payload subtree. Its siblings include operator configuration.
+            restore.append(shlex.join(["tar", "--recursive-unlink", "-xzpf", str(archive), "-C", str(target.parent)]))
+            if key == "spec":
+                # The entrypoint may re-publish the same spec with a fresh mtime.
+                verify.append(shlex.join(["tar", "-xOzf", str(archive), "--", target.name]) +
+                              " | " + shlex.join(["cmp", "-", str(target)]))
+            else:
+                verify.append(shlex.join(["tar", "-dzf", str(archive), "-C", str(target.parent)]))
+        return check, restore, verify
+
     def backup(self):
         self.browser_idle()
         before = self.snapshot()
@@ -411,6 +464,7 @@ class Cutover:
         save(folder / "before.json", before)
         save(folder / "compose-environment.json", self.validate_compose(folder) if self.candidate_file(folder).exists() else {})
         database_file, database_hash = self.backup_database(folder)
+        payload = self.backup_payload(folder)
 
         def keep(member):
             if not (member.isfile() or member.isdir()):
@@ -446,7 +500,7 @@ class Cutover:
             "database_quick_check": "ok", "database_sha256": database_hash, "database_file": database_file,
             "sha256": {n: file_hash(folder / n) for n in sorted(p.name for p in folder.iterdir() if p.suffix in (".gz", ".dump"))},
             "browser_volume_count": len(volumes), "browser_profiles_quiescent": True,
-            "slim": True, "excluded": list(REGENERABLE_VM_PATHS),
+            "payload": payload, "slim": True, "excluded": list(REGENERABLE_VM_PATHS),
             "candidate_image": self.image, "revision": self.revision,
         })
         print(json.dumps({"fresh_backup": str(folder), "database_quick_check": "ok", "browser_volumes": len(volumes),
@@ -629,20 +683,26 @@ for (const id of IDS) {
                 "quota_state_changes": quota_state_changes,
                 **summary}
 
-    def rollback_script(self, folder):
+    def rollback_script(self, folder, manifest):
         prefix = self.compose_prefix()
         script = folder / "rollback.sh"
         old_reference = self.control["Config"]["Image"]
-        script.write_text("#!/bin/sh\nset -eu\n# Restores the previous program only; the business database is kept.\ncd " + shlex.quote(str(self.root)) + "\n"
-                          + "export VM2API_FORK_IMAGE=" + shlex.quote(old_reference) + "\n"
-                          + shlex.join(prefix + ["up", "-d", "--no-deps", "--pull", "never", "vm2api"]) + "\n")
+        check, restore, verify = self.payload_rollback_commands(folder, manifest)
+        commands = [
+            "#!/bin/sh", "set -eu", "cd " + shlex.quote(str(self.root)),
+            "export VM2API_FORK_IMAGE=" + shlex.quote(old_reference), *check,
+            shlex.join(prefix + ["stop", "vm2api"]), *restore, *verify,
+            shlex.join(prefix + ["up", "-d", "--no-deps", "--pull", "never", "vm2api"]), *verify,
+        ]
+        script.write_text("\n".join(commands) + "\n")
         script.chmod(0o700)
         return script
 
     def deploy(self, backup_dir):
         folder = Path(backup_dir)
         before = json.loads((folder / "before.json").read_text())
-        if inspect_container("vm2api")["Id"] != before["control"]["Id"]:
+        if (inspect_container("vm2api")["Id"] != before["control"]["Id"] or
+                "payload" not in json.loads((folder / "manifest.json").read_text())):
             # Stale baseline (e.g. an older cutover set): take a fresh one instead
             # of aborting, so a single deploy command stays sufficient.
             print(json.dumps({"stale_backup": str(folder), "action": "fresh_backup"}))
@@ -658,7 +718,11 @@ for (const id of IDS) {
         require(image["Config"]["Labels"].get("org.opencontainers.image.revision") == self.revision, "Candidate revision mismatch")
         candidate = self.candidate_file(folder) if self.candidate_file(folder).exists() else self.write_candidate(folder)
         save(folder / "compose-environment.json", self.validate_compose(folder))
-        rollback = self.rollback_script(folder)
+        # Verify the backup while the old control is still serving. Refuse to roll
+        # an operator's intervening package change back to a stale snapshot.
+        check, _, verify = self.payload_rollback_commands(folder, manifest)
+        subprocess.run(["sh", "-ec", "\n".join(check + verify)], check=True)
+        rollback = self.rollback_script(folder, manifest)
         prefix = self.candidate_compose_prefix() + ["-f", str(candidate)]
         old_image = before["control"]["Image"]
         old_revision = before["control"]["Config"]["Labels"].get("org.opencontainers.image.revision")
@@ -691,9 +755,10 @@ for (const id of IDS) {
                 self._release_hold(folder)
                 raise
             with (folder / "rollback.log").open("a") as log:
-                reverted = subprocess.run([str(rollback)], cwd=self.root, stdout=log, stderr=log, timeout=180)
+                reverted = subprocess.run([str(rollback)], cwd=self.root, stdout=log, stderr=log)
             require(reverted.returncode == 0, "Rollback command failed; see restricted log")
             self.wait_health()
+            subprocess.run(["sh", "-ec", "\n".join(verify)], check=True)
             self.warm_kernels(folder, before)
             self._release_hold(folder)
             result = self.verify(folder, before, old_image, old_revision, rollback=True)

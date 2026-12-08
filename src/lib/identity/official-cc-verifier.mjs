@@ -13,6 +13,7 @@ import {
   OFFICIAL_303_HARNESS,
   OFFICIAL_303_IDENTITY,
   OFFICIAL_321_FULL_AGENT_PROMPT,
+  OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
   classifySystemText,
 } from './official-profiles.mjs'
 import {
@@ -222,6 +223,7 @@ const KNOWN_OFFICIAL_SYSTEM_SET = new Set(
     CRS_OFFICIAL_AGENT_PROMPT,
     CRS_OFFICIAL_AGENT_PROMPT_303,
     OFFICIAL_321_FULL_AGENT_PROMPT,
+    ...OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
     CRS_AGENT_EXPANSION,
     CRS_OFFICIAL_CONTINUATION,
     OFFICIAL_303_HARNESS,
@@ -286,12 +288,12 @@ function isNonZeroUuid(raw) {
 export const OFFICIAL_CC_CORE_TOOLS = Object.freeze(['Bash', 'Read', 'Edit'])
 
 /**
- * Check whether `tools` contains all 3 core Claude Code built-in tools (`Bash`, `Read`, `Edit`)
+ * Check whether `tools` contains all 3 core Claude Code built-in tools (`Bash` or `PowerShell`, `Read`, `Edit`)
  * with exact case-sensitive names and custom/empty tool type. Extra tools are allowed.
  */
 export function hasStandardOfficialCoreTools(tools) {
   if (!Array.isArray(tools) || tools.length < OFFICIAL_CC_CORE_TOOLS.length) return false
-  let hasBash = false
+  let hasShell = false
   let hasRead = false
   let hasEdit = false
   for (const tool of tools) {
@@ -299,10 +301,10 @@ export function hasStandardOfficialCoreTools(tools) {
     const toolType = typeof tool.type === 'string' ? tool.type.trim() : ''
     if (toolType && toolType !== 'custom') continue
     const rawName = String(tool.name ?? '').trim()
-    if (rawName === 'Bash') hasBash = true
+    if (rawName === 'Bash' || rawName === 'PowerShell') hasShell = true
     else if (rawName === 'Read') hasRead = true
     else if (rawName === 'Edit') hasEdit = true
-    if (hasBash && hasRead && hasEdit) return true
+    if (hasShell && hasRead && hasEdit) return true
   }
   return false
 }
@@ -1285,7 +1287,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
 
     // Tier 2e: Compaction / title / summary / explore child side-calls without claude-code beta.
     // Both explicit auxiliary request classes and 0-tool child/title side-calls MUST carry an
-    // anchored official system prefix (matches Go protofront isDirectAuxiliaryRequest 1:1).
+    // anchored official system prefix.
     const anchorTrimmed = String(anchorBlock || '').trimStart()
     const isChildOrTitleOnly =
       OFFICIAL_CHILD_ONLY_PREFIXES.some((p) => anchorTrimmed.startsWith(p)) ||

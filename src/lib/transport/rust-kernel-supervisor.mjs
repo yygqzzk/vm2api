@@ -73,7 +73,7 @@ import {
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotClaudeDir, slotHome } from '../vm/slot-identity.mjs'
 import { repairClaudeConfigFromBackup } from '../vm/claude-config-repair.mjs'
-import { buildNativeTelemetry } from '../vm/native-telemetry.mjs'
+import { buildNativeTelemetry, telemetryAuditRetentionDays } from '../vm/native-telemetry.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { RETIRE_LEGACY_TELEMETRY, retireScriptVerdict } from '../vm/slot-process-status.mjs'
 import { checkCragLicense } from '../vm/crag-license.mjs'
@@ -1288,6 +1288,13 @@ async function startRustKernel(
   )
 }
 
+export function buildKernelLaunchEnv(env = process.env) {
+  const launchEnv = ['KIN_SUBMIT_WAIT_MS=30000', 'KIN_SLOT_MAX_LIFETIME_SECS=604800']
+  const specPath = String(env?.CRAG_PROTOCOL_SPEC_PATH || '').trim()
+  if (specPath) launchEnv.push(`CRAG_PROTOCOL_SPEC_PATH=${specPath}`)
+  return launchEnv
+}
+
 async function launchRustKernel(
   exec,
   {
@@ -1369,7 +1376,7 @@ async function launchRustKernel(
     : await runDockerExec(
         execArgv(exec, cpuLimited ? kernelCpuCommand(argv) : argv, {
           detach: true,
-          env: ['KIN_SUBMIT_WAIT_MS=30000', 'KIN_SLOT_MAX_LIFETIME_SECS=604800'],
+          env: buildKernelLaunchEnv(),
         }),
         { timeoutMs: Math.min(timeoutMs, 5000) },
       )
@@ -1630,6 +1637,7 @@ export function writeKernelConfig(
     ...(!host.native && !isCodexVm(target) ? { telemetry: buildNativeTelemetry(target, projectRoot, routing) } : {}),
   }
   if (dataplane === 'crag' && resolveCragKernelVersion(target, kernelRouting) === 'v2' && !host.native) {
+    config.telemetry.audit_retention_days = telemetryAuditRetentionDays(routing, projectRoot)
     config.session_slots = Math.min(requestedCragSessionSlots(target, routing, kernelRouting), config.slots_per_worker)
     config.prewarm_enabled = kernelRouting.inference?.prewarm_enabled === true
     config.crag_kernel_version = 'v2'

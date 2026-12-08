@@ -55,6 +55,11 @@ import {
 } from '../protocol/codex-route.mjs'
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
+import {
+  mergeAnthropicRouting,
+  normalizeAnthropicRouting,
+  validateAnthropicRoutingPatch,
+} from '../protocol/anthropic-brand-sanitizer.mjs'
 import { callGeminiHost } from '../gemini/routes.mjs'
 import {
   validateOpenAIQuotaPatch,
@@ -74,6 +79,7 @@ import { normalizeCragZombieGuardConfig } from '../vm/crag-zombie-guard.mjs'
 import { normalizeDeadSlotReapConfig } from '../vm/dead-slot-reaper.mjs'
 import { applyNativeTelemetry } from '../vm/fleet-update.mjs'
 import {
+  telemetryAuditRetentionDays,
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
   telemetryUploadInterval,
@@ -556,7 +562,13 @@ export function createRoutingRuntime(ctx) {
   // Native slots hot-read kernel.json; publication must be acknowledged per VM.
   async function syncTelemetryUploadInterval(
     routingConfig,
-    { defaultEnabled = false, prevDefaultEnabled = false, disableNonessentialChanged = false } = {},
+    {
+      defaultEnabled = false,
+      prevDefaultEnabled = false,
+      disableNonessentialChanged = false,
+      auditRetentionChanged = false,
+      intervalChanged = false,
+    } = {},
   ) {
     const project = ctx.cfg.paths.project
     const applied = { updated: 0, queued: 0, skipped: 0, failed: [] }
@@ -565,6 +577,11 @@ export function createRoutingRuntime(ctx) {
     for (const { id } of listVms(project)) {
       const vm = getVm(project, id)
       if (!vm || isCodexVm(vm)) continue
+      const isCrag = resolveKernelDataplane(vm, routingConfig) === 'crag'
+      if (!isCrag && auditRetentionChanged && !intervalChanged && !optIn && !disableNonessentialChanged) {
+        applied.skipped += 1
+        continue
+      }
       if (optIn && vm.seed_policy?.telemetry_disabled !== false) {
         const vmPath = path.join(project, 'vms', `${id}.json`)
         const fresh = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
@@ -573,7 +590,7 @@ export function createRoutingRuntime(ctx) {
         atomicWriteJson(vmPath, fresh, { mode: 0o600 })
         optedIn += 1
       }
-      if (resolveKernelDataplane(vm, routingConfig) === 'crag' && !optIn && !disableNonessentialChanged) {
+      if (isCrag && !optIn && !disableNonessentialChanged && !auditRetentionChanged) {
         applied.skipped += 1
         continue
       }
@@ -591,6 +608,17 @@ export function createRoutingRuntime(ctx) {
         }
         if (!result.ok || !result.published) {
           applied.failed.push(vm.id)
+          continue
+        }
+        if (
+          auditRetentionChanged &&
+          isCrag &&
+          !optIn &&
+          !disableNonessentialChanged &&
+          result.applied &&
+          result.audit_retention_days === undefined
+        ) {
+          applied.skipped += 1
           continue
         }
         applied.updated += 1
@@ -645,6 +673,7 @@ export function createRoutingRuntime(ctx) {
     if (hasCodexQuota) validateOpenAIQuotaPatch(body.codex.quota)
     validateInferenceWebsocketPatch(body)
     validateGeminiRoutingPatch(body)
+    validateAnthropicRoutingPatch(body)
     validateQuotaRoutingPatch(body, currentRouting.quota)
     validateLoggingRoutingPatch(body, currentRouting.logging)
     const nextRedaction = body.redaction !== undefined ? normalizeRedaction(body.redaction, { strict: true }) : null
@@ -664,6 +693,7 @@ export function createRoutingRuntime(ctx) {
     const prevIdleMs = streamIdleTimeoutMs(currentRouting)
     const prevRequestBytes = maxRequestBytes(currentRouting)
     const prevUploadInterval = telemetryUploadInterval(currentRouting)
+    const prevAuditRetention = telemetryAuditRetentionDays(currentRouting)
     const prevDefaultEnabled = telemetryDefaultEnabled(currentRouting)
     const prevDisableNonessential = telemetryDisableNonessentialTraffic(currentRouting)
 
@@ -735,6 +765,12 @@ export function createRoutingRuntime(ctx) {
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'preserve_pruned_tool_results')) {
         draft.compatibility.preserve_pruned_tool_results = draft.compatibility.preserve_pruned_tool_results === true
       }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'materialize_remote_images') ||
+        draft.compatibility.materialize_remote_images == null
+      ) {
+        draft.compatibility.materialize_remote_images = draft.compatibility.materialize_remote_images !== false
+      }
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'tool_result_prune_cache_mib')) {
         draft.compatibility.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(
           draft.compatibility.tool_result_prune_cache_mib,
@@ -760,6 +796,9 @@ export function createRoutingRuntime(ctx) {
     if (body.gemini) {
       draft.gemini = mergeGeminiRouting(draft.gemini, body.gemini)
     }
+    if (body.anthropic) {
+      draft.anthropic = mergeAnthropicRouting(draft.anthropic, body.anthropic)
+    }
     if (body.vm) {
       const prev = draft.vm && typeof draft.vm === 'object' ? draft.vm : {}
       const next = { ...prev, ...body.vm }
@@ -776,6 +815,9 @@ export function createRoutingRuntime(ctx) {
     }
     if (body.telemetry && typeof body.telemetry === 'object' && !Array.isArray(body.telemetry)) {
       const nextTelemetry = { ...(draft.telemetry || {}) }
+      if (Object.hasOwn(body.telemetry, 'audit_retention_days')) {
+        nextTelemetry.audit_retention_days = telemetryAuditRetentionDays({ telemetry: body.telemetry })
+      }
       if (Object.hasOwn(body.telemetry, 'upload_interval_seconds')) {
         nextTelemetry.upload_interval_seconds = telemetryUploadInterval({ telemetry: body.telemetry })
       }
@@ -838,12 +880,15 @@ export function createRoutingRuntime(ctx) {
         : { updated: 0, skipped: 0 }
     const idleChanged = streamIdleTimeoutMs(routingConfig) !== prevIdleMs
     const requestBytesChanged = maxRequestBytes(routingConfig) !== prevRequestBytes
+    const auditRetentionChanged = telemetryAuditRetentionDays(routingConfig) !== prevAuditRetention
+    const intervalChanged = telemetryUploadInterval(routingConfig) !== prevUploadInterval
     // Body limit is applied once, when axum builds DefaultBodyLimit.
     const kernelPersona =
       compatibilityTouchesKernel(body.compatibility) ||
       inferenceTouchesKernel(body.inference) ||
       idleChanged ||
-      requestBytesChanged
+      requestBytesChanged ||
+      auditRetentionChanged
         ? syncKernelPanelConfig(routingConfig)
         : null
     const reloadNeeded =
@@ -854,13 +899,13 @@ export function createRoutingRuntime(ctx) {
     const disableNonessential = telemetryDisableNonessentialTraffic(routingConfig)
     const disableNonessentialChanged = disableNonessential !== prevDisableNonessential
     const telemetrySync =
-      telemetryUploadInterval(routingConfig) !== prevUploadInterval ||
-      defaultEnabled !== prevDefaultEnabled ||
-      disableNonessentialChanged
+      intervalChanged || defaultEnabled !== prevDefaultEnabled || auditRetentionChanged || disableNonessentialChanged
         ? await syncTelemetryUploadInterval(routingConfig, {
             defaultEnabled,
             prevDefaultEnabled,
             disableNonessentialChanged,
+            auditRetentionChanged,
+            intervalChanged,
           })
         : null
     // Pool and failover settings hot-reload into the live scheduler and runner.
@@ -941,6 +986,7 @@ export function createRoutingRuntime(ctx) {
       doc.websocket = normalizeInferenceWebsocket(doc.websocket)
       doc.codex = normalizeCodexRouting(doc.codex)
       doc.gemini = normalizeGeminiRouting(doc.gemini)
+      doc.anthropic = normalizeAnthropicRouting(doc.anthropic)
       doc.pool = normalizePoolRouting(doc.pool)
       doc.vm = normalizeVmConfig(doc.vm)
       doc.dead_slot_reap = normalizeDeadSlotReapConfig(doc.dead_slot_reap)

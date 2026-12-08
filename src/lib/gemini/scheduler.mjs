@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import {
   FULL_GEMINI_CAPABILITIES,
   NATIVE_TUI_CAPABILITIES,
+  buildGeminiRequest,
   createGeminiCollector,
   createGeminiEventDecoder,
   createGeminiRestoreTransform,
@@ -20,15 +21,21 @@ import {
   mergeRawUsage,
   normalizeGeminiUsage,
   parseGeminiSseFrame,
+  parseInboundToGemini,
   restoreAgyBridgeToolArgs,
   validateAntigravityTargetAdmission,
 } from '../protocol/gemini-convert.mjs'
+import {
+  materializeGeminiInboundRemoteImages,
+  normalizeInlineImageDataUrl,
+} from '../protocol/remote-image-materialize.mjs'
 import { resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
 import {
   canonicalizeInboundForAntigravity,
   clientDeclaredAgyBridgeParam,
   responsesToolIdentity,
 } from './prompt-normalizer.mjs'
+import { confirmSanitizerPrefix } from '../protocol/sanitizer-prefix-cache.mjs'
 import {
   createToolIdOwnerTracker,
   deriveAccountToolIdKey,
@@ -36,7 +43,6 @@ import {
 } from '../identity/tool-id-mapping.mjs'
 import {
   hasForeignMultiProtocolToolIds,
-  purifyMultiProtocolPayloadForAccount,
   resetInboundRequestFeaturesForFailover,
   unmapMultiProtocolSseFrame,
 } from '../identity/session-switch-purify.mjs'
@@ -79,8 +85,14 @@ import {
 } from './direct-client.mjs'
 import { projectGeminiQuotaAccount } from './quota-admission.mjs'
 import { callGeminiHost, callGeminiHostStream } from './routes.mjs'
-import { DEFAULT_GEMINI_ROUTING, normalizeGeminiRouting } from './routing-config.mjs'
-import { DEFAULT_GEMINI_WEIGHT, isTransientUnschedulableReason } from './slot-prefs.mjs'
+import { DEFAULT_GEMINI_ROUTING, normalizeGeminiRouting, resolveMaterializeRemoteImages } from './routing-config.mjs'
+import {
+  DEFAULT_GEMINI_WEIGHT,
+  isTransientUnschedulableReason,
+  normalizeGoogleUpstreamReason,
+  safeGoogleAppealUrl,
+  safeGoogleValidationUrl,
+} from './slot-prefs.mjs'
 import {
   GEMINI_HOST_RESOURCE_MESSAGES,
   GEMINI_LICENSE_MESSAGES,
@@ -95,6 +107,7 @@ import {
   buildGeminiFailureReport,
   classifyGeminiFailure,
   isGeminiContextOverflowFailure,
+  isIndividualQuotaReachedFailure,
   isLocalBridgeDisconnectFailure,
   isLocalGeminiFailure,
   isLocalToolContractFailure,
@@ -130,12 +143,9 @@ import {
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const MODEL = /^[a-z0-9][a-z0-9._-]{0,99}$/
-const RUN_ID = /^[a-f0-9]{32}$/
 const CONV_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const MAX_CONCURRENCY = 64
 const DEFAULT_CONCURRENCY = 20
-const POLL_MS = 250
-const TURN_MS = 300_000
 const STREAM_TURN_MS = 300_000
 const THINKING_COMMIT_GRACE_MS = 250
 const MAX_THINKING_COMMIT_GRACE_MS = 60_000
@@ -352,9 +362,12 @@ function ownerScopeKey(ownerScope) {
   return 'platform'
 }
 
-function scopedConversationId({ ownerScope = null, poolId = '', apiKeyId = '', sessionId = '' } = {}) {
+function scopedConversationId({ ownerScope = null, poolId = '', apiKeyId = '', accountId = '', sessionId = '' } = {}) {
   const seed = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : crypto.randomUUID()
-  const scope = `${ownerScopeKey(ownerScope)}|${String(poolId || '')}|${String(apiKeyId || '')}|${seed}`
+  const acct = typeof accountId === 'string' ? accountId.trim() : ''
+  const scope = acct
+    ? `${ownerScopeKey(ownerScope)}|${String(poolId || '')}|${String(apiKeyId || '')}|acct:${acct}|${seed}`
+    : `${ownerScopeKey(ownerScope)}|${String(poolId || '')}|${String(apiKeyId || '')}|${seed}`
   return `cs_${crypto.createHash('sha256').update(scope).digest('hex').slice(0, 24)}`
 }
 
@@ -565,6 +578,10 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   }
   if (mapped.bridgeDisconnected || (errBody?.code === 'bridge_disconnected' && errBody?.upstream_status == null)) {
     err.bridgeDisconnected = true
+  }
+  if (mapped.cooldownFastFail === true || extracted.cooldownFastFail === true) {
+    err.cooldownFastFail = true
+    err.localError = true
   }
   if (
     mapped.localError === true ||
@@ -829,6 +846,7 @@ function known(error) {
     if (typeof error.appealUrl === 'string' && error.appealUrl) out.appealUrl = error.appealUrl
     if (error.explain) out.explain = error.explain
     if (error.localError === true) out.localError = true
+    if (error.cooldownFastFail === true) out.cooldownFastFail = true
     if (error.contentRejected === true) out.contentRejected = true
     if (typeof error.workerCode === 'string' && error.workerCode) out.workerCode = error.workerCode
     if (typeof error.upstreamCode === 'string' && error.upstreamCode) out.upstreamCode = error.upstreamCode
@@ -854,18 +872,6 @@ function accountCapabilities(environment) {
     return caps
   }
   return new Set(environment.auth_method === 'api_key' ? FULL_GEMINI_CAPABILITIES : NATIVE_TUI_CAPABILITIES)
-}
-
-async function readRun(callHost, id, runId, signal) {
-  const deadline = Date.now() + TURN_MS
-  while (Date.now() < deadline) {
-    signal?.throwIfAborted()
-    const result = await callHost('test-chat-status', { id, run_id: runId })
-    if (result?.state === 'completed' || result?.state === 'failed') return result
-    if (result?.state !== 'running') throw fail(502, 'gemini_host_protocol_error')
-    await sleep(POLL_MS, undefined, { signal })
-  }
-  throw fail(504, 'gemini_inference_timeout')
 }
 
 function parseProviderResultHeader(headers) {
@@ -2916,9 +2922,11 @@ async function consumePassthroughStreamResponse(
       response.destroy()
     } catch {}
   }
-  signal?.addEventListener('abort', onAbort, { once: true })
+  if (signal?.aborted) onAbort()
+  else signal?.addEventListener('abort', onAbort, { once: true })
   const silenceWatchdog = createStreamSilenceWatchdog(response, streamPoolPolicy, streamSilenceGraceMs)
   try {
+    signal?.throwIfAborted()
     for await (const chunk of response) {
       silenceWatchdog.activity()
       signal?.throwIfAborted()
@@ -3513,9 +3521,11 @@ async function consumeStreamResponse(
       response.destroy()
     } catch {}
   }
-  signal?.addEventListener('abort', onAbort, { once: true })
+  if (signal?.aborted) onAbort()
+  else signal?.addEventListener('abort', onAbort, { once: true })
   const silenceWatchdog = createStreamSilenceWatchdog(response, streamPoolPolicy, streamSilenceGraceMs)
   try {
+    signal?.throwIfAborted()
     for await (const chunk of response) {
       silenceWatchdog.activity()
       if (earlyStopped) break
@@ -3789,6 +3799,34 @@ export function createGeminiScheduler({
     return !isTransientUnschedulableReason(pref.unschedulable_reason || pref.unschedulable?.reason)
   }
 
+  function pushImmediateUnschedulableTelemetry(envId, { schedulable, reason }) {
+    if (!envId) return
+    const idx = lastEnvironments.findIndex((env) => env?.id === envId)
+    if (idx >= 0) {
+      lastEnvironments[idx] = {
+        ...lastEnvironments[idx],
+        schedulable: Boolean(schedulable),
+        unschedulable_reason: schedulable ? null : reason || null,
+      }
+    }
+    const rt = resolveSchedulerRuntime()
+    rt?.invalidateGeminiEnvsCache?.()
+    const update = {
+      node_key: formatNodeKey('gemini_env', envId),
+      schedulable: Boolean(schedulable),
+      unschedulable_reason: schedulable ? null : reason || null,
+    }
+    if (rt?.enqueueTelemetry) {
+      try {
+        rt.enqueueTelemetry([update])
+      } catch {}
+    }
+    if (typeof rt?.pushTelemetryNow === 'function') {
+      void rt.pushTelemetryNow([update]).catch(() => {})
+    }
+    invalidateCatalogCache()
+  }
+
   function pushChangedGeminiQuotaTelemetry(envs, ts = now()) {
     const rt = resolveSchedulerRuntime()
     if (!rt) return null
@@ -3868,6 +3906,8 @@ export function createGeminiScheduler({
         owner_user_id: envOwner,
         auth_method: authMethod,
         auth_state: environment.auth_state || null,
+        plan: environment.account?.plan || null,
+        plan_id: environment.account?.plan_id || null,
         schedule_level: pref?.schedule_level ?? environment.schedule_level ?? 5,
         weight: pref?.weight ?? environment.weight ?? DEFAULT_GEMINI_WEIGHT,
         max_concurrency: normalizeConcurrency(environment.max_concurrency, poolPolicy.max_concurrency_per_account),
@@ -4270,8 +4310,12 @@ export function createGeminiScheduler({
       if (lastEnvironments.length === 0) {
         lastEnvironments = accounts.map(({ account }) => ({
           id: account.id,
+          name: account.name || null,
+          email: account.email || null,
           owner_user_id: envOwnerOf(account.id),
           auth_method: account.auth_method || 'oauth',
+          plan: account.plan || account.account?.plan || null,
+          plan_id: account.plan_id || account.account?.plan_id || null,
           schedule_level: account.schedule_level ?? 5,
           weight: account.weight ?? DEFAULT_GEMINI_WEIGHT,
           max_concurrency: account.max_concurrency ?? DEFAULT_CONCURRENCY,
@@ -4337,7 +4381,7 @@ export function createGeminiScheduler({
     const cooldownLeftMs = Number(node.cooldown_left_ms) || 0
     const cooldownUntilMs = Number(node.node_cooldown_until_ms || node.cooldown_until_ms) || 0
     const nodeCooldownActive = cooldownLeftMs > 0 || (cooldownUntilMs > 0 && cooldownUntilMs > tsNow)
-    if (cooldownReason === 'quota_exhausted' && nodeCooldownActive) {
+    if ((cooldownReason === 'quota_exhausted' || cooldownReason === 'rate_limit_429') && nodeCooldownActive) {
       return
     }
     const activeModelCooldowns = Array.isArray(node.model_cooldowns)
@@ -4725,10 +4769,27 @@ export function createGeminiScheduler({
             })
             continue
           }
+          const envEmail =
+            environment.email ||
+            environment.account?.email ||
+            environment.account?.principal_email ||
+            environment.computer_profile?.account?.principal_email ||
+            slotIdentityOf(environment.id)?.email ||
+            null
+          const envName =
+            pref?.display_name ||
+            environment.display_name ||
+            environment.name ||
+            slotIdentityOf(environment.id)?.display_name ||
+            null
           accounts.push({
             id: environment.id,
             proxy_id: environment.proxy_id,
+            name: envName,
+            email: envEmail,
             auth_method: authMethod,
+            plan: environment.account?.plan || null,
+            plan_id: environment.account?.plan_id || null,
             schedule_level: pref?.schedule_level ?? 5,
             weight: pref?.weight ?? environment.weight ?? DEFAULT_GEMINI_WEIGHT,
             max_concurrency: normalizeConcurrency(
@@ -4830,6 +4891,8 @@ export function createGeminiScheduler({
       parsedIr = null,
       inboundHeaders = null,
       sessionEphemeral = false,
+      isCompact = false,
+      isResponsesCompact = false,
       restoreContext = null,
       continuationCallIds = [],
       inboundConversationId = null,
@@ -4865,6 +4928,7 @@ export function createGeminiScheduler({
       onSchedulerSession = null,
       thinkingCommitGraceMs = defaultThinkingCommitGraceMs,
       onEvent = null,
+      materializeRemoteImages = null,
     }) {
       const rt = resolveSchedulerRuntime(callSchedulerRuntime)
       if (!rt) {
@@ -4881,6 +4945,7 @@ export function createGeminiScheduler({
         : null
       if (gate && !gate.ok) {
         const err = fail(gate.status || 429, gate.code, gate.message)
+        err.localError = true
         const details = apiKeyGateDetails(gate)
         if (details) err.details = details
         if (gate.retry_after != null) err.retryAfter = gate.retry_after
@@ -4892,7 +4957,6 @@ export function createGeminiScheduler({
       let sessionConflictRetried = false
       let accountSwitches = 0
       let localBridgeDisconnects = 0
-      let legacyRun = null
       let activeInfer = null
       let activeLeaseId = null
       let activeCommitted = false
@@ -5037,6 +5101,7 @@ export function createGeminiScheduler({
           if (!catalog.accounts.length) {
             const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
             overloaded.retryAfter = 5
+            overloaded.localError = true
             throw overloaded
           }
           const missing = fail(404, 'gemini_model_unavailable')
@@ -5255,6 +5320,36 @@ export function createGeminiScheduler({
         }
         let antigravityAdmissionChecked = false
         let lastAttemptedAccountId = null
+        let effectiveRawInboundBody = rawInboundBody
+        let effectiveParsedIr = parsedIr
+        let remoteImagesMaterialized = false
+        let remoteImagesChanged = false
+        const ensureAntigravityRemoteImagesMaterialized = async () => {
+          if (remoteImagesMaterialized) return
+          remoteImagesMaterialized = true
+          if (
+            !resolveMaterializeRemoteImages(rootRouting) ||
+            !inboundProtocol ||
+            inboundProtocol === 'gemini-session' ||
+            !effectiveRawInboundBody ||
+            typeof effectiveRawInboundBody !== 'object' ||
+            Array.isArray(effectiveRawInboundBody)
+          ) {
+            return
+          }
+          const matFn =
+            typeof materializeRemoteImages === 'function'
+              ? materializeRemoteImages
+              : materializeGeminiInboundRemoteImages
+          const mat = await matFn(inboundProtocol, effectiveRawInboundBody, { signal })
+          if (mat?.changed && mat.body && typeof mat.body === 'object') {
+            effectiveRawInboundBody = mat.body
+            effectiveParsedIr = parseInboundToGemini(inboundProtocol, effectiveRawInboundBody, {
+              routeModel: model,
+            })
+            remoteImagesChanged = true
+          }
+        }
         const canonicalCache = new Map()
         const acpOverrides = policy?.acp_overrides || null
         const baseAcpPolicy = resolveEffectiveAgyAcpPolicy({ routingOverrides: acpOverrides })
@@ -5263,11 +5358,12 @@ export function createGeminiScheduler({
           allOAuthCandidates &&
           inboundProtocol &&
           inboundProtocol !== 'gemini-session' &&
-          (parsedIr || rawInboundBody)
+          (effectiveParsedIr || effectiveRawInboundBody)
         ) {
           try {
-            validateAntigravityTargetAdmission(inboundProtocol, rawInboundBody, {
-              ir: parsedIr,
+            await ensureAntigravityRemoteImagesMaterialized()
+            validateAntigravityTargetAdmission(inboundProtocol, effectiveRawInboundBody, {
+              ir: effectiveParsedIr,
               continuationBinding,
               acpPolicy: baseAcpPolicy,
             })
@@ -5313,12 +5409,6 @@ export function createGeminiScheduler({
         onSchedulerSession?.(resolvedSessionId)
         const isDerivedSession =
           typeof inboundIdentity?.sessionSource === 'string' && inboundIdentity.sessionSource.startsWith('derived_')
-        const canonicalConvId = scopedConversationId({
-          ownerScope,
-          poolId: resolvedOriginPoolId,
-          apiKeyId: apiKeyRecord?.id || apiKeyKind || 'anon',
-          sessionId: resolvedSessionId,
-        })
 
         // Security: mint an unpredictable per-dispatch UUIDv4 for Rust scheduler idempotency;
         // never reuse client-controlled X-Request-Id (`requestId`) as Rust's acquire key.
@@ -5425,11 +5515,16 @@ export function createGeminiScheduler({
             throw err
           }
           if (err instanceof SchedulerApiError) {
-            if (err.code === 'gemini_quota_exhausted') throw attachAttemptMeta(known(err))
+            if (err.code === 'gemini_quota_exhausted') {
+              const localQuotaErr = known(err)
+              localQuotaErr.localError = true
+              throw attachAttemptMeta(localQuotaErr)
+            }
             if (err.code === 'pool_exhausted') {
               const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
               overloaded.retryAfter = err.retryAfterSec || 5
               overloaded.explain = err.explain
+              overloaded.localError = true
               throw attachAttemptMeta(overloaded)
             }
             throw err
@@ -5461,12 +5556,15 @@ export function createGeminiScheduler({
               throw reErr
             }
             if (reErr instanceof SchedulerApiError && reErr.code === 'gemini_quota_exhausted') {
-              throw attachAttemptMeta(known(reErr))
+              const localQuotaErr = known(reErr)
+              localQuotaErr.localError = true
+              throw attachAttemptMeta(localQuotaErr)
             }
             if (reErr instanceof SchedulerApiError && reErr.code === 'pool_exhausted') {
               const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
               overloaded.retryAfter = reErr.retryAfterSec || 5
               overloaded.explain = reErr.explain
+              overloaded.localError = true
               throw attachAttemptMeta(overloaded)
             }
             throw reErr
@@ -5587,6 +5685,14 @@ export function createGeminiScheduler({
             )
             lastAttemptedAccountId = id
 
+            const accountCanonicalConvId = scopedConversationId({
+              ownerScope,
+              poolId: resolvedOriginPoolId,
+              apiKeyId: apiKeyRecord?.id || apiKeyKind || 'anon',
+              accountId: id,
+              sessionId: resolvedSessionId,
+            })
+
             let outboundConversationId = null
             let switchedAccount = accountChanged
             let sessionReset = false
@@ -5595,11 +5701,12 @@ export function createGeminiScheduler({
                 !antigravityAdmissionChecked &&
                 inboundProtocol &&
                 inboundProtocol !== 'gemini-session' &&
-                (parsedIr || rawInboundBody)
+                (effectiveParsedIr || effectiveRawInboundBody)
               ) {
                 try {
-                  validateAntigravityTargetAdmission(inboundProtocol, rawInboundBody, {
-                    ir: parsedIr,
+                  await ensureAntigravityRemoteImagesMaterialized()
+                  validateAntigravityTargetAdmission(inboundProtocol, effectiveRawInboundBody, {
+                    ir: effectiveParsedIr,
                     continuationBinding,
                     targetAccountId: id,
                     acpPolicy: baseAcpPolicy,
@@ -5626,8 +5733,13 @@ export function createGeminiScheduler({
                 }
               }
               if (accountChanged) {
-                // Cross-account switch / targeted-429 feature reset: mint a completely uncorrelated `cs_<24hex>`.
-                outboundConversationId = randomConversationId(attemptUsedConversationIds)
+                // Cross-account switch: derive an account-isolated deterministic `cs_<24hex>` (matching
+                // Anthropic's per-slot session derivation) unless a targeted-429 feature reset or collision
+                // demands a fresh random id.
+                outboundConversationId =
+                  forceInboundFeatureReset || attemptUsedConversationIds.has(accountCanonicalConvId)
+                    ? randomConversationId(attemptUsedConversationIds)
+                    : accountCanonicalConvId
                 switchedAccount = true
                 sessionReset = true
               } else if (
@@ -5659,9 +5771,9 @@ export function createGeminiScheduler({
                 (!effectivePrevConvMem || effectivePrevConvMem.accountId === id) &&
                 (!effectiveContBinding || effectiveContBinding.accountId === id) &&
                 (!effectiveRespBinding || effectiveRespBinding.accountId === id) &&
-                !attemptUsedConversationIds.has(canonicalConvId)
+                !attemptUsedConversationIds.has(accountCanonicalConvId)
               ) {
-                outboundConversationId = canonicalConvId
+                outboundConversationId = accountCanonicalConvId
               } else if (isDerivedSession && (sessionConflictRetried || effectivePrevConvMem?.pendingReset)) {
                 // Concurrent identical-prompt derived_* calls must isolate onto a random conversation_id
                 // without sending X-Craggemini-Session-Reset (which would cancel the concurrent sibling).
@@ -5669,7 +5781,7 @@ export function createGeminiScheduler({
                 sessionReset = false
               } else {
                 const nextRec = nextRecoveryConversationId(
-                  effectiveRespBinding?.conversationId || canonicalConvId,
+                  effectiveRespBinding?.conversationId || accountCanonicalConvId,
                   attemptUsedConversationIds,
                   recoveryEpoch + 1,
                 )
@@ -5712,9 +5824,8 @@ export function createGeminiScheduler({
               }
               attemptPassthroughHeaders = Object.keys(filteredHeaders).length ? filteredHeaders : null
             }
-            const attemptInboundHeaders = forceInboundFeatureReset
-              ? stripInboundFeatureHeaders(inboundHeaders)
-              : inboundHeaders
+            const attemptInboundHeaders =
+              forceInboundFeatureReset || switchedAccount ? stripInboundFeatureHeaders(inboundHeaders) : inboundHeaders
             attemptConversationId = outboundConversationId
             if (outboundConversationId) lastConversationId = outboundConversationId
 
@@ -5769,15 +5880,16 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol &&
               inboundProtocol !== 'gemini-session' &&
-              rawInboundBody &&
-              typeof rawInboundBody === 'object' &&
-              !Array.isArray(rawInboundBody)
+              effectiveRawInboundBody &&
+              typeof effectiveRawInboundBody === 'object' &&
+              !Array.isArray(effectiveRawInboundBody)
             ) {
               const extraKeySig = effectiveTargetAcpPolicy.extraAllowedBodyKeys.join(',')
-              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}:${forceInboundFeatureReset ? featureResetNonce || '1' : ''}`
+              const attemptPrefixKey = outboundConversationId || accountCanonicalConvId
+              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}:${switchedAccount ? 1 : 0}:${forceInboundFeatureReset ? featureResetNonce || '1' : ''}`
               canonicalized = canonicalCache.get(canonKey) || null
               if (!canonicalized) {
-                canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, rawInboundBody, {
+                canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, effectiveRawInboundBody, {
                   policy: promptPolicy,
                   headers: attemptInboundHeaders,
                   targetSupportsAcpAdmission: supportsAcpAdmission,
@@ -5787,6 +5899,9 @@ export function createGeminiScheduler({
                   model: resolved.upstreamModel,
                   publicModel: resolved.publicId,
                   resolvedModel: resolved,
+                  prefixCacheKey:
+                    !effectiveSessionEphemeral && attemptPrefixKey ? `${attemptPrefixKey}\0${canonKey}` : '',
+                  prefixCacheNow: now(),
                 })
                 canonicalCache.set(canonKey, canonicalized)
               }
@@ -5813,7 +5928,7 @@ export function createGeminiScheduler({
             let passthroughProtocol = null
             let outboundBody = null
             let outboundBodyMeta = null
-            const passthroughInput = canonicalized?.body || rawInboundBody
+            const passthroughInput = canonicalized?.body || effectiveRawInboundBody
 
             if (
               target === 'antigravity' &&
@@ -5907,7 +6022,10 @@ export function createGeminiScheduler({
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               Array.isArray(passthroughInput.contents) &&
-              (supportsGeminiWire || (!targetBodyFor && !geminiBody))
+              ((policy.official_passthrough !== false &&
+                policy.protocols?.['google.gemini']?.mode !== 'convert' &&
+                supportsGeminiWire) ||
+                (!targetBodyFor && !geminiBody))
             ) {
               const candidateBody = {
                 ...passthroughInput,
@@ -5939,26 +6057,46 @@ export function createGeminiScheduler({
               }
             }
 
+            let attemptIrPrefixCommit = null
             if (!outboundBody) {
               if (supportsGeminiWire) wireProtocol = 'gemini'
               // Google / Gemini nodes strictly enforce passthrough (never inject Anthropic prompts).
               const fallbackConvId = !supportsAcpAdmission && !effectiveSessionEphemeral ? outboundConversationId : null
-              const rawOutboundBody = targetBodyFor
-                ? targetBodyFor(target, {
-                    upstreamModel: resolved.upstreamModel,
-                    publicModel: resolved.publicId,
-                    resolvedEffort: resolved.resolvedEffort || null,
-                    upstreamIsTiered: resolved.upstreamIsTiered === true,
-                    ...(fallbackConvId ? { conversationId: fallbackConvId } : {}),
-                    switchedAccount,
-                    resetFeatures: forceInboundFeatureReset,
-                    resetNonce: featureResetNonce,
-                    escapeSlashes: !supportsCleanAcpText,
-                    omitSystemPromptMode: supportsAcpAdmission,
-                  })
-                : fallbackConvId && geminiBody && typeof geminiBody === 'object'
-                  ? { ...geminiBody, conversation_id: fallbackConvId }
-                  : geminiBody
+              const fallbackPrefixKey = outboundConversationId || accountCanonicalConvId
+              const rawOutboundBody =
+                remoteImagesChanged && target === 'antigravity' && effectiveParsedIr
+                  ? {
+                      ...buildGeminiRequest(effectiveParsedIr, {
+                        target: 'antigravity',
+                        model: resolved.upstreamModel,
+                        escapeSlashes: !supportsCleanAcpText,
+                      }),
+                      ...(fallbackConvId ? { conversation_id: fallbackConvId } : {}),
+                    }
+                  : targetBodyFor
+                    ? targetBodyFor(target, {
+                        upstreamModel: resolved.upstreamModel,
+                        publicModel: resolved.publicId,
+                        resolvedEffort: resolved.resolvedEffort || null,
+                        upstreamIsTiered: resolved.upstreamIsTiered === true,
+                        ...(fallbackConvId ? { conversationId: fallbackConvId } : {}),
+                        ...(target === 'antigravity' && !effectiveSessionEphemeral && fallbackPrefixKey
+                          ? {
+                              prefixCacheKey: fallbackPrefixKey,
+                              onPrefixCommit: (commit) => {
+                                attemptIrPrefixCommit = commit
+                              },
+                            }
+                          : {}),
+                        switchedAccount,
+                        resetFeatures: forceInboundFeatureReset || switchedAccount,
+                        resetNonce: featureResetNonce,
+                        escapeSlashes: !supportsCleanAcpText,
+                        omitSystemPromptMode: supportsAcpAdmission,
+                      })
+                    : fallbackConvId && geminiBody && typeof geminiBody === 'object'
+                      ? { ...geminiBody, conversation_id: fallbackConvId }
+                      : geminiBody
               outboundBody = injectUntieredDefaultEffort(
                 rawOutboundBody && typeof rawOutboundBody === 'object' && 'model' in rawOutboundBody
                   ? { ...rawOutboundBody, model: resolved.upstreamModel }
@@ -5977,19 +6115,15 @@ export function createGeminiScheduler({
                 passthroughProtocol ||
                 wireProtocol ||
                 (Array.isArray(outboundBody.contents) ? 'gemini' : inboundProtocol)
-              outboundBody = forceInboundFeatureReset
-                ? resetInboundRequestFeaturesForFailover(purifyProto, outboundBody, {
-                    toolIdSeed: accountToolSeed,
-                    stripPreviousResponseId: hasFullResponsesHistory || !effectiveRespBinding,
-                    targetAccountId: id,
-                  })
-                : purifyMultiProtocolPayloadForAccount(purifyProto, outboundBody, {
-                    toolIdSeed: accountToolSeed,
-                    stripThoughtSignatures: true,
-                    stripPreviousResponseId: hasFullResponsesHistory,
-                    stripSessionHandles: true,
-                    targetAccountId: id,
-                  })
+              // All cross-account switches (not only 429) strip inbound identity/session/cache metadata
+              // alongside cross-account thinking signatures and per-account tool ID permutation.
+              outboundBody = resetInboundRequestFeaturesForFailover(purifyProto, outboundBody, {
+                toolIdSeed: accountToolSeed,
+                stripPreviousResponseId: forceInboundFeatureReset
+                  ? hasFullResponsesHistory || !effectiveRespBinding
+                  : hasFullResponsesHistory,
+                targetAccountId: id,
+              })
               if (
                 target === 'antigravity' &&
                 !supportsAcpAdmission &&
@@ -6004,7 +6138,7 @@ export function createGeminiScheduler({
               onOutboundBody?.(outboundBody, {
                 ...outboundBodyMeta,
                 ...(sessionPurified ? { session_purified: true, switched_account: switchedAccount } : {}),
-                ...(forceInboundFeatureReset ? { inbound_features_reset: true } : {}),
+                ...(forceInboundFeatureReset || switchedAccount ? { inbound_features_reset: true } : {}),
               })
             } else if (
               (sessionPurified || forceInboundFeatureReset) &&
@@ -6017,7 +6151,7 @@ export function createGeminiScheduler({
                 source: target === 'antigravity' ? 'craggemini' : 'gemini_api',
                 session_purified: sessionPurified,
                 switched_account: switchedAccount,
-                ...(forceInboundFeatureReset ? { inbound_features_reset: true } : {}),
+                ...(forceInboundFeatureReset || switchedAccount ? { inbound_features_reset: true } : {}),
               })
             }
 
@@ -6036,6 +6170,8 @@ export function createGeminiScheduler({
                   providerResult: sendProviderResult,
                   sessionReset,
                   sessionEphemeral: effectiveSessionEphemeral,
+                  isCompact,
+                  isResponsesCompact,
                   conversationId: outboundConversationId,
                   ...(attemptPassthroughHeaders ? { passthroughHeaders: attemptPassthroughHeaders } : {}),
                   ...(sessionPurified ? { stripThoughtSignatures: true } : {}),
@@ -6102,52 +6238,11 @@ export function createGeminiScheduler({
                   streamResponse = res
                 } else {
                   const errBody = await readErrorPayload(res)
-                  if (
-                    res.statusCode === 404 &&
-                    (!errBody?.code || errBody.code === 'not_found' || errBody.code === 'gemini_host_protocol_error') &&
-                    plainText != null
-                  ) {
-                    const started = await callHost('test-chat', {
-                      id,
-                      proxy_id: proxyId,
-                      proxy_url: proxyUrl,
-                      ...(egressOptions ? { egress_options: egressOptions } : {}),
-                      model: resolved.upstreamModel,
-                      prompt: plainText,
-                    })
-                    if (typeof started?.run_id !== 'string' || !RUN_ID.test(started.run_id)) {
-                      throw fail(502, 'gemini_host_protocol_error')
-                    }
-                    legacyRun = { id, run_id: started.run_id }
-                  } else {
-                    throw buildMappedInferFailure(errBody, res.statusCode, res.headers)
-                  }
+                  throw buildMappedInferFailure(errBody, res.statusCode, res.headers)
                 }
               }
             } else {
-              if (plainText == null) {
-                const offending = unsupportedFields.join(', ')
-                const detail = offending ? `; unsupported in this request: ${offending}` : ''
-                const unsupErr = fail(
-                  400,
-                  'gemini_unsupported_turn',
-                  `This Gemini host transport only supports plain-text turns${detail}.`,
-                )
-                unsupErr.localError = true
-                throw unsupErr
-              }
-              const started = await callHost('test-chat', {
-                id,
-                proxy_id: proxyId,
-                proxy_url: proxyUrl,
-                ...(egressOptions ? { egress_options: egressOptions } : {}),
-                model: resolved.upstreamModel,
-                prompt: plainText,
-              })
-              if (typeof started?.run_id !== 'string' || !RUN_ID.test(started.run_id)) {
-                throw fail(502, 'gemini_host_protocol_error')
-              }
-              legacyRun = { id, run_id: started.run_id }
+              throw fail(503, 'gemini_host_unavailable', 'Gemini streaming infer transport is required')
             }
 
             let streamingPhaseEmitted = false
@@ -6209,7 +6304,7 @@ export function createGeminiScheduler({
                 streamSilenceGraceMs,
               })
               activeInfer = null
-            } else if (streamResponse) {
+            } else {
               collected = await consumeStreamResponse(streamResponse, {
                 model: resolved.publicId,
                 target,
@@ -6231,58 +6326,6 @@ export function createGeminiScheduler({
                 },
               })
               activeInfer = null
-            } else {
-              const result = await readRun(callHost, legacyRun.id, legacyRun.run_id, signal)
-              legacyRun = null
-              if (result.state === 'failed') {
-                const code = typeof result.error?.code === 'string' ? result.error.code : 'gemini_inference_failed'
-                const mapped = Object.hasOwn(FAILURES, code) ? FAILURES[code] : null
-                throw fail(mapped?.[0] || 502, mapped ? code : 'gemini_inference_failed')
-              }
-              if (typeof result.text !== 'string') throw fail(502, 'gemini_host_protocol_error')
-              lastUpstreamStatus = 200
-              const finishedAt = now()
-              const usage = {}
-              for (const key of [
-                'input_tokens',
-                'output_tokens',
-                'cache_read_tokens',
-                'cache_creation_tokens',
-                'cache_creation_input_tokens',
-                'reasoning_tokens',
-                'total_tokens',
-              ]) {
-                const count =
-                  key === 'reasoning_tokens'
-                    ? (result.usage?.reasoning_tokens ?? result.usage?.thinking_tokens)
-                    : result.usage?.[key]
-                if (Number.isSafeInteger(count) && count >= 0) usage[key] = count
-              }
-              const collector = createGeminiCollector({ fallbackModel: resolved.publicId })
-              const emit = (ev) => {
-                if (ev && ev.kind !== 'error') markCommitted()
-                collector.push(ev)
-                onEvent?.(ev)
-              }
-              emit({
-                kind: 'start',
-                responseId: `resp_${crypto.randomBytes(10).toString('hex')}`,
-                model: resolved.publicId,
-                usage,
-              })
-              if (result.text) emit({ kind: 'text', text: result.text })
-              emit({ kind: 'stop', finishReason: 'STOP', stopReason: 'stop' })
-              emit({ kind: 'usage', usage })
-              collected = {
-                ...collector.result(),
-                timing: {
-                  firstByteAt: finishedAt,
-                  firstByteMs: Math.max(0, finishedAt - turnStartedAt),
-                  firstTokenAt: finishedAt,
-                  ttftMs: Math.max(0, finishedAt - turnStartedAt),
-                  generationMs: null,
-                },
-              }
             }
 
             const reportedConvId =
@@ -6356,6 +6399,12 @@ export function createGeminiScheduler({
                 recoveryEpoch,
                 { purified: sessionPurified, toolSeedKey: activeToolSeedKey },
               )
+              if (target === 'antigravity') {
+                if (passthroughProtocol && canonicalized?.prefixCommit) {
+                  confirmSanitizerPrefix(canonicalized.prefixCommit, finishedAt)
+                }
+                if (attemptIrPrefixCommit) confirmSanitizerPrefix(attemptIrPrefixCommit, finishedAt)
+              }
             }
             const fallbackRespIdVal =
               typeof fallbackResponseId === 'function' ? fallbackResponseId() : fallbackResponseId
@@ -6397,6 +6446,21 @@ export function createGeminiScheduler({
               ? Math.max(0, Math.round(collected.timing.ttftMs))
               : undefined
             lastAccountSuccessAt.set(id, now())
+            if (slotPrefs?.resolved?.(id)?.unschedulable?.reason === 'verification_required') {
+              try {
+                const clearedPref = slotPrefs.clearUnschedulable(id)
+                pushImmediateUnschedulableTelemetry(id, {
+                  schedulable: clearedPref?.schedulable !== false,
+                  reason: null,
+                })
+                boundLifecycleTracker?.onCredentialStateChange?.({
+                  slotId: `gemini:${id}`,
+                  provider: 'gemini',
+                  isHealthy: true,
+                  state: 'active',
+                })
+              } catch {}
+            }
             await releaseActiveLeaseNow({
               outcome: 'ok',
               http_status: lastUpstreamStatus ?? 200,
@@ -6507,7 +6571,7 @@ export function createGeminiScheduler({
               attempts: attemptRecords,
               upstream_status: lastUpstreamStatus ?? 200,
               ...(acpCalibration ? { acp_calibration: acpCalibration } : {}),
-              ...(canonicalized?.report ? { prompt_normalization: canonicalized.report } : {}),
+              ...(passthroughProtocol && canonicalized?.report ? { prompt_normalization: canonicalized.report } : {}),
               ...(reportedConvId ? { conversation_id: reportedConvId } : {}),
               ...(isLocalToolDrain
                 ? {
@@ -6520,12 +6584,6 @@ export function createGeminiScheduler({
             }
           } catch (error) {
             if (!emittedOutput) onResetStream?.()
-            if (legacyRun) {
-              try {
-                await callHost('test-chat-cancel', legacyRun)
-              } catch {}
-              legacyRun = null
-            }
             if (activeInfer) {
               try {
                 if (activeInfer.directTarget && effectiveDirectClient) {
@@ -6594,6 +6652,12 @@ export function createGeminiScheduler({
               quotaCooldownMs: policy?.failover?.quota_cooldown_ms ?? null,
               now: failedAt,
             })
+            const isVerificationRequired403 =
+              failureCode === 'gemini_account_verification_required' ||
+              classifiedPolicy?.reason === 'account_verification_required' ||
+              String(failure?.upstreamReason || '')
+                .trim()
+                .toUpperCase() === 'VALIDATION_REQUIRED'
             if (classifiedPolicy?.schedulerErrorClass === 'permanent_ban') {
               const rawBanReason = classifiedPolicy.reason || 'permanent_ban'
               const normalizedReason = isTerminalAccountDeathReason('gemini', rawBanReason)
@@ -6603,6 +6667,19 @@ export function createGeminiScheduler({
                 String(failure?.message || failure?.upstreamReason || failureCode || normalizedReason)
                   .trim()
                   .slice(0, 300) || null
+              const upstreamReason =
+                normalizeGoogleUpstreamReason(failure?.upstreamReason || failure?.details?.upstream_reason) ||
+                (normalizedReason === 'account_tos_disabled'
+                  ? 'TOS_VIOLATION'
+                  : normalizedReason === 'account_suspended'
+                    ? 'ACCOUNT_SUSPENDED'
+                    : null)
+              const appealUrl = safeGoogleAppealUrl(
+                failure?.appealUrl ||
+                  failure?.details?.appeal_url ||
+                  failure?.validationUrl ||
+                  failure?.details?.validation_url,
+              )
               const envMeta = lastEnvironments.find((e) => e?.id === id) || null
               const envEmail = envMeta?.account?.email || envMeta?.email || slotIdentityOf(id)?.email || null
               const envOwner = envOwnerOf(id)
@@ -6610,9 +6687,12 @@ export function createGeminiScheduler({
               try {
                 slotPrefs?.markUnschedulable?.(id, normalizedReason, endDetail || '', {
                   error_code: failureCode || normalizedReason,
+                  ...(upstreamReason ? { upstream_reason: upstreamReason } : {}),
+                  ...(appealUrl ? { appeal_url: appealUrl } : {}),
                   ...(Number.isSafeInteger(attemptUpstreamStatus) ? { upstream_status: attemptUpstreamStatus } : {}),
                 })
               } catch {}
+              pushImmediateUnschedulableTelemetry(id, { schedulable: false, reason: normalizedReason })
               try {
                 boundLifecycleTracker?.onCredentialEnded?.({
                   slotId: `gemini:${id}`,
@@ -6677,6 +6757,29 @@ export function createGeminiScheduler({
                     }
                   }
                 }
+              } catch {}
+            } else if (isVerificationRequired403) {
+              const validationUrl = safeGoogleValidationUrl(failure?.validationUrl || failure?.details?.validation_url)
+              const verifyDetail =
+                String(failure?.message || 'Google 要求完成账号身份验证 (403 VALIDATION_REQUIRED)')
+                  .trim()
+                  .slice(0, 240) || 'Google 要求完成账号身份验证 (403 VALIDATION_REQUIRED)'
+              try {
+                slotPrefs?.markUnschedulable?.(id, 'verification_required', verifyDetail, {
+                  error_code: 'gemini_account_verification_required',
+                  upstream_reason: 'VALIDATION_REQUIRED',
+                  upstream_status: Number.isSafeInteger(attemptUpstreamStatus) ? attemptUpstreamStatus : 403,
+                  ...(validationUrl ? { validation_url: validationUrl } : {}),
+                })
+              } catch {}
+              pushImmediateUnschedulableTelemetry(id, { schedulable: false, reason: 'verification_required' })
+              try {
+                boundLifecycleTracker?.onCredentialStateChange?.({
+                  slotId: `gemini:${id}`,
+                  provider: 'gemini',
+                  isHealthy: false,
+                  state: 'verification_required',
+                })
               } catch {}
             }
             budget.noteHop(accountKey, vmId, 1)
@@ -6799,9 +6902,17 @@ export function createGeminiScheduler({
             ) {
               failureReport = toRequestScopedFailureReport(failureReport)
             }
-            const explicitFailoverAllowed = failure?.failoverable === true
+            const isIndividualQuota429 = isIndividualQuotaReachedFailure(failure)
+            const isUpstream429FailoverBlocked =
+              !failure?.localError &&
+              !isIndividualQuota429 &&
+              (attemptUpstreamStatus === 429 || failureCode === 'gemini_quota_exhausted')
+            const explicitFailoverAllowed =
+              !isUpstream429FailoverBlocked && (failure?.failoverable === true || isIndividualQuota429)
             const explicitFailoverBlocked =
+              isUpstream429FailoverBlocked ||
               failure?.failoverable === false ||
+              classifiedPolicy?.failoverable === false ||
               isGeminiContextOverflowFailure(failure) ||
               failure?.workerCode === 'acp_builtin_tool_denied' ||
               failure?.workerCode === 'partial_output_nonretryable' ||
@@ -6828,24 +6939,22 @@ export function createGeminiScheduler({
               failureCode === 'gemini_inference_timeout' &&
               failureReport.error_class === 'timeout'
 
-            // On Google 429, never force-disconnect the account; put it into a 5-minute cooldown
-            // (rejecting new requests during cooldown) and break session stickiness so the session
-            // reroutes cleanly onto another account. Pre-commit node timeouts (e.g. first_byte_timeout)
-            // also unbind stickiness so subsequent turns do not keep hitting the stalled account (#2877).
-            if (isQuota429Failure || isPreCommitNodeTimeout) {
-              await clearSessionStickiness({
-                convId: attemptConversationId,
-                poolId: activeResolvedPoolId,
-                sessionIds: [resolvedSessionId, activeSessionId],
-              })
-            }
-
             const currentNodeKey = formatNodeKey('gemini_env', id)
             const canSwitchToOther =
               !adminPinNodeKey &&
               continueAllowed &&
               accountSwitches < maxAccountSwitches &&
               excludedNodeKeys.size + 1 < dispatchAccounts.length
+
+            // Break session stickiness on Google 429, pre-commit node timeouts (#2877), and any actual
+            // cross-account failover so stale session/conversation bindings never leak across accounts.
+            if (isQuota429Failure || isPreCommitNodeTimeout || canSwitchToOther) {
+              await clearSessionStickiness({
+                convId: attemptConversationId,
+                poolId: activeResolvedPoolId,
+                sessionIds: [resolvedSessionId, activeSessionId],
+              })
+            }
             // Align pre-commit stream timeout recovery with Anthropic `provider_timeout`:
             // CRAGGemini marks `idle_timeout` / `turn_timeout` with `retryable: false`, but
             // before downstream output commits (`!emittedOutput`) a single-account pool or
@@ -6891,7 +7000,7 @@ export function createGeminiScheduler({
             try {
               attemptsRepoRef?.complete?.(requestId, attempts, attemptResult)
             } catch {}
-            if (willRetryOrFailover) {
+            if (willRetryOrFailover && classifiedPolicy?.exemptAttemptError !== true && !isIndividualQuota429) {
               try {
                 boundLifecycleTracker?.recordAttemptError?.({
                   slotId: vmId,
@@ -6938,11 +7047,11 @@ export function createGeminiScheduler({
               if (isQuota429Failure || classifiedPolicy?.resetInboundFeatures === true) {
                 forceInboundFeatureReset = true
                 featureResetNonce = crypto.randomBytes(12).toString('hex')
-                workerRequestIdBase = `gem_${crypto.randomBytes(12).toString('hex')}`
-                canonicalCache.clear()
-                activeContinuationBinding = null
-                activeResponseIdBinding = null
               }
+              workerRequestIdBase = `gem_${crypto.randomBytes(12).toString('hex')}`
+              canonicalCache.clear()
+              activeContinuationBinding = null
+              activeResponseIdBinding = null
               const switchExclude = new Set(excludedNodeKeys)
               switchExclude.add(currentNodeKey)
               const prevLeaseId = activeLeaseId
@@ -6955,14 +7064,10 @@ export function createGeminiScheduler({
                     failure: failureReport,
                     next_attempt: {
                       ...baseAcquireParams,
-                      ...(forceInboundFeatureReset
-                        ? {
-                            sessionId: activeSessionId,
-                            sessionIdSource: 'failover_feature_reset',
-                            machineId: null,
-                            parentSessionId: null,
-                          }
-                        : {}),
+                      sessionId: activeSessionId,
+                      sessionIdSource: forceInboundFeatureReset ? 'failover_feature_reset' : 'failover_account_switch',
+                      machineId: null,
+                      parentSessionId: null,
                       attemptNo: attempts + 1,
                       excludeNodes: [...switchExclude],
                     },
@@ -7015,7 +7120,9 @@ export function createGeminiScheduler({
                 }
                 if (switchErr instanceof SchedulerApiError && switchErr.code === 'gemini_quota_exhausted') {
                   recordSwitchFailure(switchErr, switchErr.code)
-                  throw attachAttemptMeta(known(switchErr))
+                  const localQuotaErr = known(switchErr)
+                  localQuotaErr.localError = true
+                  throw attachAttemptMeta(localQuotaErr)
                 }
                 const isTerminalSwitch =
                   switchErr instanceof SchedulerApiError &&
@@ -7074,6 +7181,7 @@ export function createGeminiScheduler({
         if (!lastError) {
           const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
           overloaded.retryAfter = 5
+          overloaded.localError = true
           throw attachAttemptMeta(overloaded)
         }
         throw attachAttemptMeta(lastError)
@@ -7167,6 +7275,357 @@ export function createGeminiScheduler({
         upstream_status: result.upstream_status,
         timing: result.timing,
         ...(result.conversation_id ? { conversation_id: result.conversation_id } : {}),
+      }
+    },
+
+    async images({
+      kind = 'generations',
+      body,
+      model = 'gemini-3.1-flash-image',
+      requestId = `gem_img_${crypto.randomBytes(12).toString('hex')}`,
+      ownerScope = PLATFORM_SCOPE,
+      allowedEnvIds = null,
+      apiKeyKind = null,
+      apiKeyRecord = null,
+      poolAccess = null,
+      originPoolId = null,
+      catalogSnapshot = null,
+      schedulerRuntime: callSchedulerRuntime = null,
+      inboundIdentity = null,
+      signal = null,
+      materializeRemoteImages = null,
+    }) {
+      const rt = resolveSchedulerRuntime(callSchedulerRuntime)
+      if (!rt) {
+        throw new SchedulerUnavailableError('Rust scheduler runtime is unavailable for Gemini images', {
+          reason: 'runtime_missing',
+        })
+      }
+      const gate = apiKeyRecord
+        ? typeof apiKeyStore?.acquireAsync === 'function'
+          ? await apiKeyStore.acquireAsync(apiKeyRecord)
+          : apiKeyStore?.acquire?.(apiKeyRecord)
+        : null
+      if (gate && !gate.ok) {
+        const err = fail(gate.status || 429, gate.code, gate.message)
+        const details = apiKeyGateDetails(gate)
+        if (details) err.details = details
+        if (gate.retry_after != null) err.retryAfter = gate.retry_after
+        throw err
+      }
+      let activeLeaseId = null
+      let attempts = 0
+      let lastAccountId = null
+      let lastUpstreamModel = null
+      let lastUpstreamStatus = null
+      const releaseLeaseSafe = async (payload) => {
+        const lid = activeLeaseId
+        activeLeaseId = null
+        if (!lid) return
+        try {
+          await rt.releaseLease(lid, payload)
+        } catch {}
+      }
+      const attachMeta = (err) => {
+        if (!err || typeof err !== 'object') return err
+        if (err.attemptCount == null) err.attemptCount = attempts
+        if (err.accountId == null && lastAccountId) err.accountId = lastAccountId
+        if (err.upstreamModel == null && lastUpstreamModel) err.upstreamModel = lastUpstreamModel
+        if (err.upstreamStatus == null && lastUpstreamStatus != null) err.upstreamStatus = lastUpstreamStatus
+        return err
+      }
+      try {
+        signal?.throwIfAborted()
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw fail(400, 'gemini_invalid_request', 'Images request body must be a JSON object.')
+        }
+        const effectiveModel = String(model || body.model || 'gemini-3.1-flash-image').trim()
+        const activeModelPolicy = getGeminiModelPolicy()
+        const policyAliasMap = getGeminiPolicyAliasMap(activeModelPolicy)
+        if (isBlockedUpstreamGeminiModel(effectiveModel) || !isGeminiModelEnabled(activeModelPolicy, effectiveModel)) {
+          throw fail(404, 'gemini_model_unavailable', `Gemini model '${effectiveModel}' is disabled by model policy.`)
+        }
+        const rootRouting = typeof getRoutingConfig === 'function' ? getRoutingConfig() : null
+        const allowRemote = resolveMaterializeRemoteImages(rootRouting)
+        let outboundBody = body
+        if (kind === 'edits') {
+          if (allowRemote) {
+            const matFn =
+              typeof materializeRemoteImages === 'function'
+                ? materializeRemoteImages
+                : materializeGeminiInboundRemoteImages
+            const mat = await matFn('openai-images', body, { signal })
+            if (mat?.changed && mat.body) outboundBody = mat.body
+          } else {
+            const checkNoExternal = (entry) => {
+              if (typeof entry === 'string') {
+                const t = entry.trim()
+                if (/^data:/i.test(t)) return normalizeInlineImageDataUrl(entry)
+                if (/^[a-z][a-z0-9+.-]*:/i.test(t)) {
+                  const err = fail(
+                    400,
+                    'gemini_invalid_request',
+                    'External image URLs are disabled by gateway policy (compatibility.materialize_remote_images=false).',
+                  )
+                  err.details = { reason: 'unsupported_media_type' }
+                  throw err
+                }
+                return entry
+              }
+              if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+                if (typeof entry.image_url === 'string') {
+                  const next = checkNoExternal(entry.image_url)
+                  return next !== entry.image_url ? { ...entry, image_url: next } : entry
+                }
+                if (typeof entry.url === 'string') {
+                  const next = checkNoExternal(entry.url)
+                  return next !== entry.url ? { ...entry, url: next } : entry
+                }
+              }
+              return entry
+            }
+            const nextBody = { ...outboundBody }
+            if (nextBody.image !== undefined) {
+              nextBody.image = Array.isArray(nextBody.image)
+                ? nextBody.image.map(checkNoExternal)
+                : checkNoExternal(nextBody.image)
+            }
+            if (Array.isArray(nextBody.images)) {
+              nextBody.images = nextBody.images.map(checkNoExternal)
+            }
+            if (nextBody.mask !== undefined) {
+              nextBody.mask = checkNoExternal(nextBody.mask)
+            }
+            outboundBody = nextBody
+          }
+        }
+        const isManagedPool = Boolean(poolAccess && poolAccess.legacy === false)
+        const effectiveAllowedEnvIds = isManagedPool ? null : allowedEnvIds
+        const catalog =
+          catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
+            ? catalogSnapshot
+            : await this.catalog({ ownerScope, allowedEnvIds: effectiveAllowedEnvIds })
+        const dispatchAccounts = []
+        for (const account of catalog?.accounts || []) {
+          if (!account?.id || account.auth_method === 'api_key') continue
+          if (!geminiEnvMatchesOwnerScope(envOwnerOf(account.id), ownerScope)) continue
+          if (Array.isArray(effectiveAllowedEnvIds) && !effectiveAllowedEnvIds.includes(account.id)) continue
+          const enabledModels = (account.models || []).filter((mid) => isGeminiModelEnabled(activeModelPolicy, mid))
+          const resolved = resolveUpstreamModel(effectiveModel, enabledModels, {
+            allowUnprefixedNonGemini: true,
+            catalogIndex: account.catalogIndex,
+            aliasMap: policyAliasMap,
+          })
+          if (!resolved) continue
+          dispatchAccounts.push({ account, resolved })
+        }
+        if (!dispatchAccounts.length) {
+          throw fail(
+            404,
+            'gemini_model_unavailable',
+            `No authorized Antigravity Gemini environment currently serves image model '${effectiveModel}'.`,
+          )
+        }
+        const imgDirectClient =
+          effectiveDirectClient || (typeof callHost === 'function' ? createDirectCragClient({ callHost, now }) : null)
+        if (!imgDirectClient || typeof imgDirectClient.submitDirectImages !== 'function') {
+          throw fail(503, 'gemini_host_unavailable', 'Direct CRAGGemini images transport is unavailable.')
+        }
+        await ensureEnvironmentsSynced(rt, dispatchAccounts)
+        const policy = currentPolicy()
+        const maxSwitches = Math.max(
+          0,
+          Math.min(policy.failover?.max_account_switches ?? 3, dispatchAccounts.length - 1),
+        )
+        const maxTries = maxSwitches + 1
+        const timeoutMs = Math.max(STREAM_TURN_MS, (policy.pool?.timeout_ms || 300_000) + 15_000)
+        const itemByEnvId = new Map(dispatchAccounts.map((item) => [item.account.id, item]))
+        const allowedNodeKeys = dispatchAccounts.map(({ account }) => formatNodeKey('gemini_env', account.id))
+        const resolvedOriginPoolId =
+          originPoolId || poolAccess?.originPool?.id || poolAccess?.effectivePool?.id || VIRTUAL_POOL_IDS.gemini
+        const resolvedDispatchModel = resolveGeminiModelAlias(effectiveModel, { aliasMap: policyAliasMap })
+        const excludedNodeKeys = new Set()
+        let lastError = null
+
+        while (attempts < maxTries) {
+          signal?.throwIfAborted()
+          attempts += 1
+          let acquired
+          try {
+            acquired = await rt.acquireNode(
+              {
+                requestId: crypto.randomUUID(),
+                originPoolId: resolvedOriginPoolId,
+                apiKeyRecord: apiKeyRecord || null,
+                apiKeyKind: apiKeyKind || null,
+                poolAccess: poolAccess || null,
+                ownerScope,
+                allowedNodeKeys,
+                nodeTypes: ['gemini_env'],
+                model: resolvedDispatchModel,
+                quotaGroup: quotaGroupForModel(resolvedDispatchModel),
+                modelFamily: inferModelFamily(effectiveModel, 'google'),
+                modelGroup: quotaGroupForModel(resolvedDispatchModel),
+                protocol: 'openai.images',
+                machineId: inboundIdentity?.machineId || null,
+                sessionId: `img_${crypto.randomBytes(12).toString('hex')}`,
+                isEphemeralProbe: true,
+                attemptNo: attempts,
+                excludeNodes: [...excludedNodeKeys],
+              },
+              { signal },
+            )
+          } catch (acqErr) {
+            if (acqErr instanceof SchedulerApiError && acqErr.code === 'pool_exhausted') {
+              const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
+              overloaded.retryAfter = acqErr.retryAfterSec || 5
+              throw attachMeta(overloaded)
+            }
+            throw attachMeta(acqErr)
+          }
+          activeLeaseId = acquired.lease_id
+          const id = String(acquired.selected_node?.node_id || '')
+          const item = itemByEnvId.get(id)
+          // Error reports belong to this lease even if target resolution fails before dispatch.
+          lastAccountId = id || null
+          lastUpstreamModel = item?.resolved.upstreamModel || null
+          lastUpstreamStatus = null
+          if (!item) {
+            await releaseLeaseSafe({ outcome: 'error', error_class: 'unknown' })
+            throw attachMeta(fail(503, 'gemini_upstream_unavailable', `Selected Gemini environment '${id}' not found.`))
+          }
+          const { account, resolved } = item
+          activeRequests.set(id, (activeRequests.get(id) || 0) + 1)
+          try {
+            const envOwner = envOwnerOf(id)
+            let proxyId = account.proxy_id
+            if (typeof proxyId !== 'string' || !ID.test(proxyId)) {
+              const listed = await callHost('get', { id })
+              proxyId = listed?.proxy_id
+            }
+            if (typeof proxyId !== 'string' || !ID.test(proxyId)) {
+              throw fail(502, 'gemini_host_protocol_error', 'Gemini environment has no valid proxy binding.')
+            }
+            const proxyUrl = resolveProxy ? resolveProxy(proxyId, envOwner) : undefined
+            const egressOptions = resolveProxyEgressOptions ? resolveProxyEgressOptions(proxyId, envOwner) : null
+            const boundRequestIp =
+              (typeof resolveProxyIp === 'function' ? resolveProxyIp(proxyId, envOwner) : null) ||
+              account?.computer_profile?.egress?.request_ip_address ||
+              account?.computer_profile?.egress?.bound_ip ||
+              null
+            const proxySha256 = proxyUrl ? crypto.createHash('sha256').update(proxyUrl).digest('hex') : undefined
+            const directTarget = await imgDirectClient.resolveTarget({
+              id,
+              proxyId,
+              proxyUrl,
+              proxySha256,
+              ...(egressOptions ? { egressOptions } : {}),
+              ...(boundRequestIp ? { requestIp: boundRequestIp } : {}),
+              model: resolved.upstreamModel,
+            })
+            if (!directTarget) {
+              const err = fail(503, 'gemini_host_unavailable', 'Unable to resolve direct CRAGGemini target for images.')
+              err.failoverable = true
+              throw err
+            }
+            const attemptRequestId = buildAttemptRequestId(
+              `gem_img_${crypto.randomBytes(10).toString('hex')}`,
+              attempts,
+            )
+            const { account_id: _dropAcc, env_id: _dropEnv, ...forwardBody } = outboundBody
+            const outcome = await imgDirectClient.submitDirectImages({
+              target: directTarget,
+              kind,
+              bodyObj: { ...forwardBody, model: resolved.upstreamModel },
+              requestId: attemptRequestId,
+              timeoutMs,
+              signal,
+            })
+            if (outcome.ok) {
+              lastUpstreamStatus = outcome.status || 200
+              await releaseLeaseSafe({ outcome: 'ok' })
+              recordAccountUsage(apiKeyRecord, resolved.upstreamModel || effectiveModel, outcome.body?.usage || {}, {
+                via: 'gemini-images',
+              })
+              return {
+                ok: true,
+                status: outcome.status || 200,
+                body: outcome.body,
+                account_id: id,
+                model: effectiveModel,
+                upstream_model: resolved.upstreamModel,
+                attempt_count: attempts,
+                upstream_status: outcome.status || 200,
+                usage: outcome.body?.usage || null,
+                request_id: requestId,
+              }
+            }
+            const err = outcome.error || fail(502, 'gemini_inference_failed', 'Gemini image request failed.')
+            lastUpstreamStatus = outcome.status ?? err.upstreamStatus ?? err.status ?? 502
+            throw err
+          } catch (err) {
+            lastError = err
+            const aborted = Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+            if (aborted) {
+              await releaseLeaseSafe({ outcome: 'aborted' })
+            } else {
+              const attemptStatus = Number.isInteger(err?.upstreamStatus)
+                ? err.upstreamStatus
+                : Number.isInteger(lastUpstreamStatus)
+                  ? lastUpstreamStatus
+                  : Number.isInteger(err?.status)
+                    ? err.status
+                    : null
+              const classifiedPolicy = classifyGeminiFailure(err, {
+                attemptUpstreamStatus: attemptStatus,
+                committed: false,
+                model: resolved.publicId,
+                quotaGroup: resolved.quotaGroup || null,
+                quotaCooldownMs: policy?.failover?.quota_cooldown_ms ?? null,
+                now: now(),
+              })
+              const failureReport = buildGeminiFailureReport(err, attemptStatus, classifiedPolicy, {
+                model: resolved.publicId,
+                quotaGroup: resolved.quotaGroup || null,
+                quotaCooldownMs: policy?.failover?.quota_cooldown_ms ?? null,
+              })
+              await releaseLeaseSafe({
+                outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+                http_status: failureReport.http_status || undefined,
+                error_class: failureReport.error_class,
+                error_signature: failureReport.error_signature,
+                error_message: failureReport.error_message,
+                retry_after_sec: failureReport.retry_after_sec,
+                ...(failureReport.cooldown_scope ? { cooldown_scope: failureReport.cooldown_scope } : {}),
+              })
+            }
+            const canFailover =
+              !signal?.aborted &&
+              err?.failoverable !== false &&
+              err?.localError !== true &&
+              !NON_RETRYABLE_GEMINI_CODES.has(err?.code) &&
+              (err?.status >= 500 || err?.failoverable === true)
+            if (canFailover && attempts < maxTries) {
+              excludedNodeKeys.add(formatNodeKey('gemini_env', id))
+              continue
+            }
+            throw attachMeta(err)
+          } finally {
+            const remaining = (activeRequests.get(id) || 1) - 1
+            if (remaining > 0) activeRequests.set(id, remaining)
+            else activeRequests.delete(id)
+          }
+        }
+        throw attachMeta(
+          lastError || fail(503, 'gemini_upstream_unavailable', 'Gemini image request exhausted retries.'),
+        )
+      } finally {
+        await releaseLeaseSafe({ outcome: signal?.aborted ? 'aborted' : 'error' })
+        if (apiKeyRecord) {
+          try {
+            apiKeyStore?.release?.(apiKeyRecord)
+          } catch {}
+        }
       }
     },
   }

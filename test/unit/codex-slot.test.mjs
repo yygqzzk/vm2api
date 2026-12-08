@@ -268,6 +268,8 @@ test('panel import replaces credentials and returns the current account email', 
     const handlePanel = createPanelHandler({
       cfg: { paths: { project: root } },
       routingConfig: { codex: { catalog_client_version: '0.160.0' } },
+      // This case asserts ABI 1's on-disk replacement semantics.
+      codexKernelOps: { getCodexKernelMode: () => 'per-slot' },
       requireAuth(req) {
         req.apiKeyKind = 'master'
         req.panelRole = 'admin'

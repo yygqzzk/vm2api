@@ -1,6 +1,7 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import {
   applyModelRequestRules,
@@ -46,8 +47,8 @@ test('haiku 5.5 is in the panel seed and keeps forced tool choice', () => {
   assert.deepEqual(blocked.thinking, { type: 'adaptive' })
 })
 
-test('loading old Haiku 5.5 seed migrates only the old 1M defaults to 100K', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('loading old Haiku 5.5 seed migrates only the old 1M defaults to 100K', async (t) => {
+  await useTestDatabase(t, { global: true })
   try {
     const repo = new SettingsRepo()
     repo.set('model_policy', {
@@ -76,8 +77,8 @@ test('loading old Haiku 5.5 seed migrates only the old 1M defaults to 100K', () 
   }
 })
 
-test('a panel effort edit is what Node reads back', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('a panel effort edit is what Node reads back', async (t) => {
+  await useTestDatabase(t, { global: true })
   try {
     const seed = seedDefaultPolicy()
     seed.models['claude-haiku-5-5'].params.default_effort = 'high'
@@ -101,8 +102,8 @@ test('a panel effort edit is what Node reads back', () => {
   }
 })
 
-test('logged effort uses the caller value, then the panel or catalog default', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('logged effort uses the caller value, then the panel or catalog default', async (t) => {
+  await useTestDatabase(t, { global: true })
   try {
     saveModelPolicy(seedDefaultPolicy())
     loadModelPolicy({ force: true })

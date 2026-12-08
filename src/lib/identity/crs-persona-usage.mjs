@@ -36,8 +36,10 @@ import {
 import { CRS_OFFICIAL_CONTINUATION } from './official-cc-system-2.1.241.mjs'
 import { OFFICIAL_303_GUIDANCE, OFFICIAL_321_ALL_GUIDANCE_CHUNKS } from './official-profiles.mjs'
 import { agentStandingVar, isOfficialIdentityText, templatePresetFor } from './persona-template.mjs'
+import { isOfficialCcBoilerplateSystemBlock, stripBillingLinesFromText } from '../protocol/third-party-system.mjs'
 
 const SYSTEM_REMINDER_RE = /<system-reminder>\n[\s\S]*?<\/system-reminder>\n?/
+const SYSTEM_REMINDER_GLOBAL_RE = /<system-reminder>\s*[\s\S]*?<\/system-reminder>/gi
 
 /** Calibrated so rewrite 3-block (~1668 chars) ≥ observed short-request 554. */
 export const PERSONA_TOKEN_CHAR_DIVISOR = 3
@@ -46,6 +48,47 @@ export function estimateClaudeInputTokens(text) {
   const s = String(text || '')
   if (!s) return 0
   return Math.ceil(s.length / PERSONA_TOKEN_CHAR_DIVISOR)
+}
+
+/**
+ * Conservative lower-bound token estimator (~4.2 chars/token) for `usage_passthrough_presets`
+ * deduction so gateway-injected persona prompts are never overestimated at the expense of
+ * caller-owned `input_tokens` or billing accuracy.
+ */
+export const PERSONA_HIDE_TOKEN_CHAR_DIVISOR = 4.2
+
+export function estimatePersonaHideTokens(text) {
+  const s = String(text || '')
+  if (!s) return 0
+  return Math.floor(s.length / PERSONA_HIDE_TOKEN_CHAR_DIVISOR)
+}
+
+function estimateCallerMinInputTokens(baseline) {
+  if (!baseline || typeof baseline !== 'object') return 0
+  let chars = 0
+  for (const t of extractSystemTexts(baseline.system)) chars += t.length
+  if (Array.isArray(baseline.messages)) {
+    for (const msg of baseline.messages) {
+      if (!msg || typeof msg !== 'object') continue
+      if (typeof msg.content === 'string') {
+        chars += msg.content.length
+      } else if (Array.isArray(msg.content)) {
+        for (const blk of msg.content) {
+          if (typeof blk === 'string') chars += blk.length
+          else if (typeof blk?.text === 'string') chars += blk.text.length
+          else if (typeof blk?.content === 'string') chars += blk.content.length
+          else if (blk && typeof blk === 'object') chars += 32
+        }
+      }
+    }
+  }
+  if (Array.isArray(baseline.tools) && baseline.tools.length > 0) {
+    try {
+      chars += JSON.stringify(baseline.tools).length
+    } catch {}
+  }
+  if (chars <= 0) return 0
+  return Math.max(1, Math.floor(chars / 5))
 }
 
 function isBlankIdentitySlot(text) {
@@ -80,17 +123,61 @@ function firstUserRaw(messages) {
   return ''
 }
 
-function extractParkedReminder(messages) {
+function extractParkedReminders(messages) {
   const raw = firstUserRaw(messages)
-  const m = raw.match(SYSTEM_REMINDER_RE)
-  return m ? m[0].trim() : ''
+  if (!raw) return []
+  const matches = raw.match(SYSTEM_REMINDER_GLOBAL_RE)
+  if (!matches) return []
+  return matches.map((m) => m.trim()).filter(Boolean)
 }
 
-function extractSystemRoleTexts(messages) {
+function unwrapReminderInner(text) {
+  return String(text || '')
+    .trim()
+    .replace(/^<system-reminder>\s*/i, '')
+    .replace(/\s*<\/system-reminder>$/i, '')
+    .trim()
+}
+
+function extractCallerRelocatedKnownTexts(before) {
+  const known = new Set()
+  const addText = (value) => {
+    const trimmed = String(value || '').trim()
+    if (!trimmed) return
+    known.add(trimmed)
+    const stripped = stripBillingLinesFromText(trimmed).trim()
+    if (stripped) known.add(stripped)
+    const unwrapped = unwrapReminderInner(stripped || trimmed)
+    if (unwrapped) known.add(unwrapped)
+  }
+  for (const t of extractSystemTexts(before?.system)) addText(t)
+  for (const t of extractSystemRoleTexts(before?.messages, { includeDeveloper: true })) addText(t)
+  return known
+}
+
+function extractInjectedParkedReminders(before, after) {
+  const afterReminders = extractParkedReminders(after?.messages)
+  if (!afterReminders.length) return []
+  const beforeReminders = new Set(extractParkedReminders(before?.messages))
+  const callerKnown = extractCallerRelocatedKnownTexts(before)
+  const callerKnownArr = [...callerKnown]
+  const injected = []
+  for (const reminder of afterReminders) {
+    if (beforeReminders.has(reminder)) continue
+    const inner = unwrapReminderInner(reminder)
+    if (!inner) continue
+    if (callerKnown.has(reminder) || callerKnown.has(inner)) continue
+    if (callerKnownArr.length > 0 && !stripKnownTexts(inner, callerKnownArr)) continue
+    injected.push(reminder)
+  }
+  return injected
+}
+
+function extractSystemRoleTexts(messages, { includeDeveloper = false } = {}) {
   if (!Array.isArray(messages)) return []
   const out = []
   for (const message of messages) {
-    if (message?.role !== 'system') continue
+    if (message?.role !== 'system' && !(includeDeveloper && message?.role === 'developer')) continue
     out.push(...extractSystemTexts(message.content))
   }
   return out
@@ -112,6 +199,7 @@ function isOfficialPersonaText(text) {
     !t.includes('# Doing tasks')
   )
     return true
+  if (isOfficialCcBoilerplateSystemBlock(t)) return true
   return false
 }
 
@@ -187,9 +275,9 @@ export function injectedOverlayText(before, after) {
     ])
     if (rest && !isOfficialPersonaText(rest)) parts.push(rest)
   }
-  const afterReminder = extractParkedReminder(after.messages)
-  const beforeReminder = extractParkedReminder(before?.messages)
-  if (afterReminder && afterReminder !== beforeReminder) parts.push(afterReminder)
+  for (const reminder of extractInjectedParkedReminders(before, after)) {
+    parts.push(reminder)
+  }
   return parts.join('\n\n')
 }
 
@@ -303,7 +391,7 @@ export function personaHideBreakdown(before, after) {
   }
 }
 
-function boxHideTokens({ official, uncached, cacheHide = 0, overlay, tools, wipeCache }) {
+function boxHideTokens({ official, uncached, cacheHide = 0, overlay, tools, wipeCache, minInputTokens = 0 }) {
   const inputHide = uncached + overlay + tools
   const total = Math.max(official + overlay + tools, inputHide + cacheHide)
   if (!total && !cacheHide && !wipeCache) return 0
@@ -315,6 +403,7 @@ function boxHideTokens({ official, uncached, cacheHide = 0, overlay, tools, wipe
   boxed.tools = tools
   boxed.wipeCache = !!wipeCache
   boxed.inputHide = inputHide
+  if (minInputTokens > 0) boxed.minInputTokens = minInputTokens
   return boxed
 }
 
@@ -438,14 +527,25 @@ function parseHideTokens(hideTokens) {
     const wipeCache = hideTokens.wipeCache != null ? !!hideTokens.wipeCache : false
     const uncached = hideTokens.uncached != null ? Math.max(0, Math.floor(num(hideTokens.uncached))) : 0
     const cacheHide = hideTokens.cacheHide != null ? Math.max(0, Math.floor(num(hideTokens.cacheHide))) : 0
+    const minInputTokens =
+      hideTokens.minInputTokens != null ? Math.max(0, Math.floor(num(hideTokens.minInputTokens))) : 0
     const inputHide =
       hideTokens.inputHide != null ? Math.max(0, Math.floor(num(hideTokens.inputHide))) : uncached + overlay + tools
     if (official || overlay || tools || wipeCache || inputHide || cacheHide) {
-      return { official, overlay, tools, uncached, cacheHide, wipeCache, inputHide }
+      return { official, overlay, tools, uncached, cacheHide, wipeCache, inputHide, minInputTokens }
     }
   }
   const official = Math.max(0, Math.floor(num(hideTokens)))
-  return { official, overlay: 0, tools: 0, uncached: official, cacheHide: 0, wipeCache: false, inputHide: official }
+  return {
+    official,
+    overlay: 0,
+    tools: 0,
+    uncached: official,
+    cacheHide: 0,
+    wipeCache: false,
+    inputHide: official,
+    minInputTokens: 0,
+  }
 }
 
 function wipeOfficialCache(out) {
@@ -550,7 +650,7 @@ function deductCacheTokens(out, cacheHide, cacheTtl = '1h') {
 export function hidePersonaUsage(usage, hideTokens = 0, cacheTtl = '1h') {
   if (!usage || typeof usage !== 'object') return usage
   const parsed = parseHideTokens(hideTokens)
-  const { official, overlay, tools, wipeCache, inputHide, cacheHide } = parsed
+  const { official, overlay, tools, wipeCache, inputHide, cacheHide, minInputTokens } = parsed
   if (!official && !overlay && !tools && !wipeCache && !inputHide && !cacheHide) return usage
   const out = { ...usage }
   if (usage.cache_creation && typeof usage.cache_creation === 'object') {
@@ -565,17 +665,21 @@ export function hidePersonaUsage(usage, hideTokens = 0, cacheTtl = '1h') {
   let totalInputHide = inputHide
   if (cacheHide > 0 && !wipeCache) {
     if (hasUpstreamCache) {
-      totalInputHide += deductCacheTokens(out, cacheHide, cacheTtl)
+      // Cached injected blocks were accounted in cache buckets; never overflow
+      // estimation overshoot remainder into caller's uncached `input_tokens`.
+      deductCacheTokens(out, cacheHide, cacheTtl)
     } else {
       totalInputHide += cacheHide
     }
   }
   if (totalInputHide > 0) {
-    const take = Math.min(num(out[inputKey]), totalInputHide)
+    const curInput = num(out[inputKey])
+    const floor = minInputTokens > 0 ? Math.min(curInput, minInputTokens) : 0
+    const take = Math.min(Math.max(0, curInput - floor), totalInputHide)
     if (take > 0) {
-      out[inputKey] = num(out[inputKey]) - take
+      out[inputKey] = curInput - take
       if (inputKey === 'input_tokens' && out.prompt_tokens != null) {
-        out.prompt_tokens = Math.max(0, num(out.prompt_tokens) - take)
+        out.prompt_tokens = Math.max(floor, num(out.prompt_tokens) - take)
       }
     }
   }
@@ -1135,7 +1239,7 @@ export function resolvePersonaHideAndMask({
     ) {
       continue
     }
-    const tokens = estimateClaudeInputTokens(text)
+    const tokens = estimatePersonaHideTokens(text)
     if (block && typeof block === 'object' && block.cache_control != null) {
       cacheHide += tokens
     } else {
@@ -1149,17 +1253,15 @@ export function resolvePersonaHideAndMask({
   for (const t of extractSystemRoleTexts(outbound.messages)) {
     const trimmed = String(t || '').trim()
     if (!trimmed || baselineSysMsgs.has(trimmed) || callerTexts.has(trimmed)) continue
-    uncached += estimateClaudeInputTokens(t)
+    uncached += estimatePersonaHideTokens(t)
     injectedTexts.push(t)
   }
 
-  // Overlay / parked standing reminder
-  const afterReminder = extractParkedReminder(outbound.messages)
-  const beforeReminder = extractParkedReminder(baseline.messages)
+  // Overlay / parked standing reminder (skip caller system/role=system blocks relocated into <system-reminder>)
   let overlay = 0
-  if (afterReminder && afterReminder !== beforeReminder) {
-    overlay += estimateClaudeInputTokens(afterReminder)
-    injectedTexts.push(afterReminder)
+  for (const reminder of extractInjectedParkedReminders(baseline, outbound)) {
+    overlay += estimatePersonaHideTokens(reminder)
+    injectedTexts.push(reminder)
   }
 
   const standingText = agentStandingVar(settings.switches, preset).trim()
@@ -1185,11 +1287,11 @@ export function resolvePersonaHideAndMask({
       callerTexts,
     })
     for (const text of specParts.uncachedBlocks) {
-      uncached += estimateClaudeInputTokens(text)
+      uncached += estimatePersonaHideTokens(text)
       injectedTexts.push(text)
     }
     for (const text of specParts.cachedBlocks) {
-      cacheHide += estimateClaudeInputTokens(text)
+      cacheHide += estimatePersonaHideTokens(text)
       injectedTexts.push(text)
     }
   }
@@ -1207,6 +1309,7 @@ export function resolvePersonaHideAndMask({
     overlay,
     tools,
     wipeCache: false,
+    minInputTokens: estimateCallerMinInputTokens(baseline),
   })
 
   const zeroReplacement = renderZeroPersonaTemplateText({

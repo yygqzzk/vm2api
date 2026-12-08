@@ -4,18 +4,22 @@
  */
 import { setSlotDesktopEnabled, slotDesktopStatus } from '../vm/slot-desktop.mjs'
 import { validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
+import {
+  previewAnthropicBrandSanitizer,
+  validateAnthropicRoutingPatch,
+} from '../protocol/anthropic-brand-sanitizer.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import {
   verifyPanelLogin,
-  createPanelSession,
+  createPanelSessionAsync,
   extractPanelToken,
   panelSessionCookie,
   panelCookieSecure,
   clearPanelSessionCookie,
-  revokePanelSession,
-  revokePanelSessionsForUser,
+  revokePanelSessionAsync,
+  revokeUserSessionsAsync,
   getPanelAdmin,
 } from '../core/security.mjs'
 import {
@@ -24,10 +28,12 @@ import {
   confirmTwoFactorSetup,
   consumeTwoFactorChallenge,
   disableTwoFactor,
+  disableTwoFactorAsync,
   isTwoFactorEnabled,
   issueTwoFactorChallenge,
   regenerateRecoveryCodes,
   twoFactorEnabledFor,
+  twoFactorEnabledForAsync,
   twoFactorStatus,
   verifyTwoFactorCode,
 } from '../core/panel-2fa.mjs'
@@ -142,7 +148,13 @@ import {
   standardSeedPolicy,
 } from '../protocol/seed-policy.mjs'
 
-import { resolveSelfLoopbackBaseUrl, resolveTestModels, runVmTestChat, syncCodexCatalog } from './vm-test-chat.mjs'
+import {
+  resolveSelfLoopbackBaseUrl,
+  resolveTestModels,
+  runVmCountTokensLoopback,
+  runVmTestChat,
+  syncCodexCatalog,
+} from './vm-test-chat.mjs'
 import { VmTestScheduleError } from './vm-test-schedule.mjs'
 import { handleTestReports } from '../fork/test-reports/routes.mjs'
 import { BROWSER_PATH } from '../fork/slot-browser/service.mjs'
@@ -162,9 +174,13 @@ import {
 } from './key-scope.mjs'
 import {
   assertVmPoolExists,
+  assertVmPoolExistsAsync,
   createVmPool,
+  createVmPoolAsync,
   deleteVmPool,
+  deleteVmPoolAsync,
   updateVmPool,
+  updateVmPoolAsync,
   vmPoolHttpStatus,
   vmPoolsFor,
 } from './vm-pools.mjs'
@@ -198,6 +214,7 @@ import {
 import {
   denyIfUserCannotDeleteVm,
   denyIfUserMissesKey,
+  denyIfUserMissesKeyAsync,
   panelOwnsKey,
   denyIfUserMissesProxy,
   denyIfUserMissesVm,
@@ -275,6 +292,7 @@ import { validateInferenceWebsocketPatch } from '../protocol/codex-route.mjs'
 import { validateRedactionPatch } from '../redaction/policy.mjs'
 import { ensureRedaction, redactionStatus } from '../redaction/runtime.mjs'
 import {
+  activeCragManifestForSlot,
   normalizeInferenceConfig,
   normalizeSessionSlots,
   parseKernelDataplanePatch,
@@ -306,7 +324,7 @@ import { getUsageCache } from '../oauth/usage-cache.mjs'
 import { DB_INSTANCE_ID, getDb, getDbEngine, getDbPath, getPgPool, isDbOpen } from '../db/database.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
-import { computeEtag, matchesEtag } from '../cache/cache-client.mjs'
+import { PANEL_STATUS_SYM, createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import {
   readLocalVersion,
@@ -329,7 +347,7 @@ import {
 } from '../vm/kernel-install.mjs'
 import { withSlotMaintenance } from '../vm/slot-maintenance.mjs'
 import { clearActiveVmFromDb, removeVmFromDb } from '../vm/vm-db-sync.mjs'
-import { renameVmId } from '../vm/vm-rename.mjs'
+import { renameVmIdAsync } from '../vm/vm-rename.mjs'
 import { normalizeCredentialMode } from '../oauth/credential-mode.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, reloadActiveVm } from '../core/config.mjs'
 import {
@@ -375,6 +393,8 @@ import { initializeSlotSeedFiles, writeSlotSeedFiles } from '../vm/slot-seed.mjs
 import {
   egressEnabled,
   ensureProxyEgress,
+  reloadSharedEgress,
+  sharedDnsEmptyTypes,
   stopProxyEgress,
   hasBoundExit,
   isLocalEgressId,
@@ -383,6 +403,8 @@ import {
   boundProxyUrl,
   dnsUpstreamChain,
 } from '../vm/egress.mjs'
+import { sharedEgressId } from '../vm/shared-egress.mjs'
+import { socksEndpoint } from '../vm/socks-address.mjs'
 import { collectSlotIdentity } from '../vm/guest-identity.mjs'
 import { applyOfficialFingerprintToVm, reconcileOfficialFingerprints } from '../identity/official-fingerprint.mjs'
 import { personaPreviewVars } from '../identity/crs-persona.mjs'
@@ -435,17 +457,14 @@ import { createArtifactDownloadHandler } from './artifact-routes.mjs'
 import { listPurchasedArtifactReleases } from './artifact-download.mjs'
 import { restartRustKernel, syncClaudeKernelConfigs, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
 
-import {
-  countTokensViaWorker,
-  syncClaudeClientCredentials,
-  withCredentialRefreshLock,
-} from '../transport/go-worker-client.mjs'
-import { apiKeyBetaHeader, setupTokenBetaHeader } from '../protocol/claude-code-betas.mjs'
+import { syncClaudeClientCredentials, withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
 import { countTokensEnabled } from '../protocol/user-count-tokens.mjs'
 import {
   fetchCragTelemetryLog,
+  readCragTelemetryAudit,
   rustKernelHealth,
   sanitizeCragTelemetryStatus,
+  supportsCragTelemetryAudit,
   toPublicKernelHealth,
 } from '../transport/rust-kernel-client.mjs'
 import {
@@ -505,9 +524,13 @@ import {
   normalizeRange,
 } from '../db/repos/statistics-repo.mjs'
 
-/** Tenants always see their own rows; other roles may narrow by `user_id`. */
+/** Tenants always see their own rows; missing tenant ID fails closed instead of widening to admin scope. */
 function logsOwner(req, u) {
-  return panelIdentity(req).role === 'user' ? req.panelUserId : u.searchParams.get('user_id') || null
+  if (panelIdentity(req).role === 'user') {
+    const uid = String(req.panelUserId || '').trim()
+    return uid || '__missing_tenant_id__'
+  }
+  return u.searchParams.get('user_id') || null
 }
 
 const LOCAL_PROXY_MISMATCH_MESSAGE = '本地代理只能绑定到它所在 VPS 上的槽位'
@@ -602,7 +625,7 @@ function usageLogFilters(req, u) {
     start_time: get('start_time'),
     end_time: get('end_time'),
     q: get('q'),
-    owner_user_id: isUser ? req.panelUserId : null,
+    owner_user_id: isUser ? String(req.panelUserId || '').trim() || '__missing_tenant_id__' : null,
   }
 }
 
@@ -629,10 +652,10 @@ function codexComputerDir(projectRoot, vmId) {
 async function tryUpsertSharedCodex(projectRoot, vm, { routingConfig = {}, ops = {}, force = false } = {}) {
   const modeFn = ops?.getCodexKernelMode || getCodexKernelMode
   if (modeFn() !== 'shared') {
-    return { available: false, reason: 'per_slot_mode' }
+    return { available: false, reason: 'per_slot_mode', fallbackToPerSlot: true }
   }
   if (!ops?.upsertSharedCodexAccount && process.env.KIN_CRS_MOCK === '1') {
-    return { available: false, reason: 'mock_mode' }
+    return { available: false, reason: 'mock_mode', fallbackToPerSlot: true }
   }
   const upsertFn = ops?.upsertSharedCodexAccount || upsertSharedCodexAccount
   const upserted = await upsertFn(vm, { projectRoot, routing: routingConfig, force })
@@ -652,7 +675,8 @@ async function tryUpsertSharedCodex(projectRoot, vm, { routingConfig = {}, ops =
   return {
     available: false,
     reason: upserted?.reason || upserted?.code || 'shared_unavailable',
-    fallbackToPerSlot: Boolean(upserted?.fallbackToPerSlot),
+    fallbackToPerSlot: upserted?.fallbackToPerSlot === true,
+    status: upserted?.status,
   }
 }
 
@@ -713,6 +737,12 @@ async function commitImportedCodexVm({
     routingConfig,
     ops: codexKernelOps,
   })
+  if (!shared.available && !shared.fallbackToPerSlot) {
+    throw Object.assign(new Error(shared.reason), {
+      code: shared.reason,
+      status: Number.isInteger(shared.status) && shared.status >= 400 && shared.status < 600 ? shared.status : 502,
+    })
+  }
   let saved
   if (shared.available) {
     // ABI 2 single-writer red line: hand credentials to the shared Rust kernel instead of
@@ -731,9 +761,54 @@ async function commitImportedCodexVm({
         ? { chatgpt_subscription_active_until: enriched.chatgpt_subscription_active_until }
         : {}),
     }
+    const healthFn = codexKernelOps?.getSharedCodexAccountHealth || getSharedCodexAccountHealth
+    let accountHealth
+    try {
+      accountHealth = await healthFn(shared.target, existing.id)
+    } catch (e) {
+      const err = new Error(e?.message || 'codex_account_health_failed')
+      err.code = e?.code || 'codex_account_health_failed'
+      err.status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 502
+      throw err
+    }
+    // codexUdsRequest spreads JSON fields over { ok: true, status: 200 }; an empty or
+    // expired/failing slot can return HTTP 200 with ok=false while still carrying its generation.
+    const healthHttpOk =
+      accountHealth &&
+      typeof accountHealth === 'object' &&
+      accountHealth.code !== 'invalid_json' &&
+      (accountHealth.status != null
+        ? accountHealth.status >= 200 && accountHealth.status < 300
+        : accountHealth.ok === true)
+    // ABI 2 reports an explicit null for a registered slot with no credential file.
+    const credentialGeneration =
+      accountHealth?.credential === 'missing' && accountHealth.credential_generation === null
+        ? 0
+        : accountHealth?.credential_generation
+    if (
+      !healthHttpOk ||
+      typeof credentialGeneration !== 'number' ||
+      !Number.isSafeInteger(credentialGeneration) ||
+      credentialGeneration < 0
+    ) {
+      const err = new Error(
+        accountHealth?.error ||
+          accountHealth?.code ||
+          (healthHttpOk ? 'codex_credential_generation_unavailable' : 'codex_account_health_failed'),
+      )
+      err.code = healthHttpOk
+        ? 'codex_credential_generation_unavailable'
+        : accountHealth?.code || 'codex_account_health_failed'
+      err.status =
+        Number.isInteger(accountHealth?.status) && accountHealth.status >= 400 && accountHealth.status < 600
+          ? accountHealth.status
+          : 502
+      throw err
+    }
     const importFn = codexKernelOps?.importCodexAccountCredential || importCodexAccountCredential
     const imported = await importFn(shared.target, existing.id, {
       env_generation: shared.envGeneration,
+      expected_credential_generation: credentialGeneration,
       credential,
     })
     if (!imported?.ok) {
@@ -954,6 +1029,43 @@ async function forgetNodeSlot(vm, subscription, manager) {
   return gone.ok ? { ...gone, node } : gone
 }
 
+function refreshSyncedCragInstallation(project, vmId, vm) {
+  const manifest = activeCragManifestForSlot(project, vm)
+  const catalog = describeKernelCatalog(project)?.find((entry) => entry?.id === 'crag') || null
+  const version = manifest?.software_version || catalog?.version || vm?.kernel_installation?.version || null
+  const catalogMatchesManifest =
+    !manifest?.software_version || !catalog?.version || manifest.software_version === catalog.version
+  const payloadTag =
+    (catalogMatchesManifest ? catalog?.payload_tag : '') ||
+    (manifest?.software_version &&
+    vm?.kernel_installation?.version &&
+    manifest.software_version !== vm.kernel_installation.version
+      ? ''
+      : vm?.kernel_installation?.payload_tag || '')
+  const caps =
+    Array.isArray(manifest?.capabilities) && manifest.capabilities.length
+      ? manifest.capabilities
+      : Array.isArray(catalog?.capabilities) && catalog.capabilities.length
+        ? catalog.capabilities
+        : null
+  const gen = Number.isInteger(manifest?.kernel_generation)
+    ? manifest.kernel_generation
+    : Number.isInteger(catalog?.kernel_generation)
+      ? catalog.kernel_generation
+      : null
+  patchVmRecord(project, vmId, (record) => {
+    record.kernel_installation = {
+      kernel: 'crag',
+      version,
+      ...(payloadTag ? { payload_tag: payloadTag } : {}),
+      ...(caps ? { capabilities: [...caps] } : {}),
+      ...(gen != null ? { kernel_generation: gen } : {}),
+      ...(caps?.includes('headless_claude_bridge_v1') ? { transport: 'headless_bridge' } : {}),
+      installed_at: new Date().toISOString(),
+    }
+  })
+}
+
 async function runKernelSync({
   project,
   routingConfig,
@@ -981,6 +1093,7 @@ async function runKernelSync({
       if (!item.ok || item.kernel_changed !== true) continue
       const vm = getVm(project, item.id)
       if (!vm || vm.status !== 'running') {
+        if (vm && item.dataplane === 'crag') refreshSyncedCragInstallation(project, item.id, vm)
         item.kernel = { ok: true, skipped: true, reason: 'vm_stopped' }
         continue
       }
@@ -1001,6 +1114,7 @@ async function runKernelSync({
         item.error = item.kernel?.error || item.kernel?.reason || 'kernel restart failed'
       } else {
         clearKernelRestartPending(project, item.id)
+        if (item.dataplane === 'crag') refreshSyncedCragInstallation(project, item.id, vm)
       }
     }
   }
@@ -1055,8 +1169,6 @@ function slotProxyHint(px = {}, label = null) {
   return label ? `${label} · ${endpoint}` : endpoint
 }
 
-const PANEL_STATUS_SYM = Symbol('panelStatus')
-
 // VM ids taken by creates that have not written their record yet, per vms dir.
 // A create awaits (placement preflight, KVM probe) between choosing the id and
 // writing the file, so the on-disk check alone lets two creates share an id.
@@ -1100,29 +1212,7 @@ export function createPanelHandler(ctx) {
     }
     return db?.[DB_INSTANCE_ID] || ctx.cfg?.paths?.project || 'isolated'
   }
-  const sendCachedJson = (req, res, status, payload, { etag = null, cacheStatus = null } = {}) => {
-    const tag = etag || computeEtag(payload)
-    if (typeof res?.setHeader === 'function') {
-      res.setHeader('ETag', tag)
-      res.setHeader('Cache-Control', 'private, no-cache')
-      if (cacheStatus) res.setHeader('X-Snapshot-Cache', cacheStatus)
-    }
-    const inm = req?.headers?.['if-none-match']
-    if (inm && matchesEtag(inm, tag) && typeof res?.writeHead === 'function' && typeof res?.end === 'function') {
-      if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = 304
-      res.writeHead(
-        304,
-        corsHeadersForRequest(req, {
-          ETag: tag,
-          'Cache-Control': 'private, no-cache',
-          ...(cacheStatus ? { 'X-Snapshot-Cache': cacheStatus } : {}),
-        }),
-      )
-      res.end()
-      return true
-    }
-    return json(res, status, payload)
-  }
+  const sendCachedJson = createSendCachedJson({ json })
   const integrationTokenStore = ctx.integrationTokenStore || new IntegrationTokenStore()
   const isolatedDb = ctx.apiKeyStore?.db || null
   const afoBackendModeStore = ctx.afoBackendModeStore || new AfoBackendModeStore(isolatedDb ? { db: isolatedDb } : {})
@@ -1132,6 +1222,7 @@ export function createPanelHandler(ctx) {
   const lifecycleTracker = ctx.lifecycleTracker || null
   const geminiPanel = createGeminiPanelHandler({
     json,
+    sendCachedJson,
     readBody,
     proxyPool: () => ctx.proxyPool,
     poolScheduler: () => ctx.poolScheduler,
@@ -1191,7 +1282,8 @@ export function createPanelHandler(ctx) {
   }
   const readRawBody = (...args) => (ctx.readRawBody || defaultReadRawBody)(...args)
   const refreshCluster = ctx.refreshClusterSlotPayloads || refreshClusterSlotPayloads
-  const requireAuth = (...args) => ctx.requireAuth(...args)
+  const requireAuthAsync = async (...args) =>
+    typeof ctx.requireAuthAsync === 'function' ? ctx.requireAuthAsync(...args) : ctx.requireAuth(...args)
   const cfg = ctx.cfg
   const isShopCurrentAdmin = (req) => {
     const record = ctx.panelUsers.getByUsername(req.panelUser)
@@ -1268,6 +1360,7 @@ export function createPanelHandler(ctx) {
     schedulerRuntime: resolveSchedulerRuntime,
     writeSSEHeaders: ctx.writeSSEHeaders || null,
     json,
+    sendCachedJson,
     readBody,
   })
   const routingConfigPath = ctx.routingConfigPath
@@ -1432,6 +1525,7 @@ export function createPanelHandler(ctx) {
       routingConfig: ctx.routingConfig,
       slotRegistry,
       lifecycleTracker,
+      applyVmConcurrency,
     })
     const probe = probed?.status
       ? { ok: false, error: probed.body?.error?.message || probed.body?.error?.code || 'probe_failed' }
@@ -1673,12 +1767,18 @@ export function createPanelHandler(ctx) {
    * Account scope chips for the risk page: one entry per live platform+plan,
    * plus any selected pair that currently has no slot.
    */
-  function jevScopeInventory(selectedKeys = []) {
+  async function jevScopeInventory(selectedKeys = []) {
     let vms = []
     try {
       vms = listVms(cfg.paths.project)
     } catch {
       vms = []
+    }
+    let geminiEnvs =
+      typeof ctx.geminiScheduler?.listEnvironments === 'function' ? ctx.geminiScheduler.listEnvironments() : []
+    if ((!Array.isArray(geminiEnvs) || geminiEnvs.length === 0) && typeof ctx.geminiScheduler?.catalog === 'function') {
+      const cat = await ctx.geminiScheduler.catalog({ includeUnschedulable: true }).catch(() => null)
+      if (Array.isArray(cat?.accounts)) geminiEnvs = cat.accounts
     }
     // One snapshot for every slot in the inventory: the risk page only reads each
     // slot's quota, and resolving them one at a time re-read the account table
@@ -1687,6 +1787,7 @@ export function createPanelHandler(ctx) {
     const inventory = buildScopeInventory(
       vms.map((vm) => ({ ...vm, quota: panel.findAccount(accountQuota, vm, accountSnap)?.unified || null })),
       selectedKeys,
+      Array.isArray(geminiEnvs) ? geminiEnvs : [],
     )
     return inventory
   }
@@ -1716,7 +1817,7 @@ export function createPanelHandler(ctx) {
     }
   }
 
-  function jevInterceptSnapshot() {
+  async function jevInterceptSnapshot() {
     let config
     try {
       const settings = new SettingsRepo()
@@ -1726,7 +1827,7 @@ export function createPanelHandler(ctx) {
     }
     return {
       ...withJevEndpointStatus(config),
-      account_scope: jevScopeInventory(config.account_platform_plans),
+      account_scope: await jevScopeInventory(config.account_platform_plans),
     }
   }
 
@@ -2380,6 +2481,13 @@ export function createPanelHandler(ctx) {
     ])
 
     if (
+      pathname === '/api/panel/probe' ||
+      pathname === '/api/panel/health-probe' ||
+      pathname === '/api/panel/usage-probe'
+    ) {
+      tables = ['account_runtime']
+      namespaces = ['panel']
+    } else if (
       pathname === '/api/panel/vms' ||
       pathname.startsWith('/api/panel/vms/') ||
       pathname.startsWith('/admin/vms/') ||
@@ -2387,10 +2495,7 @@ export function createPanelHandler(ctx) {
       pathname === '/api/panel/dataplane' ||
       pathname === '/api/panel/fleet/reconcile' ||
       pathname.startsWith('/api/panel/kernels/') ||
-      pathname.startsWith('/api/panel/wrap-cli/') ||
-      pathname === '/api/panel/probe' ||
-      pathname === '/api/panel/health-probe' ||
-      pathname === '/api/panel/usage-probe'
+      pathname.startsWith('/api/panel/wrap-cli/')
     ) {
       tables = ['vms', 'accounts', 'account_runtime']
       namespaces = ['panel', 'overview', 'stats', 'filter-options']
@@ -2414,7 +2519,7 @@ export function createPanelHandler(ctx) {
       clearNamesTable = 'api_keys'
     } else if (pathname === '/api/panel/vm-pools' || pathname.startsWith('/api/panel/vm-pools/')) {
       tables = ['vm_pools', 'scheduler_pools', 'scheduler_pool_members']
-      namespaces = ['panel']
+      namespaces = ['panel', 'filter-options']
       clearPoolAccess = true
     } else if (pathname === '/api/panel/api-endpoints' || pathname.startsWith('/api/panel/api-endpoints/')) {
       tables = ['api_endpoints', 'api_endpoint_keys']
@@ -2487,7 +2592,7 @@ export function createPanelHandler(ctx) {
       namespaces = ['panel']
     }
 
-    notifyDbTablesMutated(tables)
+    notifyDbTablesMutated(tables, { skipDashboard: namespaces.length > 0 })
     if (clearBilling) requestLog?.repo?.invalidateBillingCache?.()
     if (namespaces.length) cache.dashboard.invalidateNamespaces(namespaces).catch(() => {})
     if (tables.includes('settings')) cache.entity.invalidateSettings().catch(() => {})
@@ -2521,6 +2626,7 @@ export function createPanelHandler(ctx) {
       }
       validateInferenceWebsocketPatch(body)
       validateGeminiRoutingPatch(body)
+      validateAnthropicRoutingPatch(body)
       validateQuotaRoutingPatch(body, ctx.routingConfig?.quota)
       validateLoggingRoutingPatch(body, ctx.routingConfig?.logging)
       validateRedactionPatch(body)
@@ -2629,7 +2735,7 @@ export function createPanelHandler(ctx) {
     if (!p.startsWith('/admin') && !p.startsWith('/api/panel')) return false
 
     if (p.startsWith('/admin')) {
-      if (!requireAuth(req, res)) return true
+      if (!(await requireAuthAsync(req, res))) return true
       if (panelIdentity(req).role !== 'admin') {
         json(
           res,
@@ -2647,7 +2753,7 @@ export function createPanelHandler(ctx) {
     if (p === '/admin/models/refresh') return false
 
     if (p === '/admin/routing' && req.method === 'GET') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const [sticky, liveSnap] = await Promise.all([
         panel.readStickyStatsAsync({
           schedulerRuntime: ctx.schedulerRuntime,
@@ -2665,7 +2771,7 @@ export function createPanelHandler(ctx) {
       })
     }
     if (p === '/admin/routing' && (req.method === 'PUT' || req.method === 'POST')) {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const body = await readBody(req, cfg.limits.max_body_bytes)
       const result = await applyValidatedRoutingPatch(body)
       if (!result.ok) return json(res, result.status, result.body)
@@ -2677,19 +2783,19 @@ export function createPanelHandler(ctx) {
       })
     }
     if (p === '/admin/quota' && req.method === 'GET') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       return json(res, 200, accountQuota.snapshot())
     }
 
     // ---- Multi-VM + usage management ----
     if (req.method === 'GET' && p === '/admin/vms') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const active = getActiveVmId(cfg.paths.project)
       const vms = listVms(cfg.paths.project, ctx.routingConfig).map((v) => ({ ...v, active: v.id === active }))
       return json(res, 200, { vms, active_vm: active, total: vms.length })
     }
     if (req.method === 'GET' && p.startsWith('/admin/vms/') && !p.includes('/probe') && !p.endsWith('/activate')) {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const id = p.split('/')[3]
       const vm = getVm(cfg.paths.project, id)
       if (!vm) return json(res, 404, { error: { message: 'vm not found' } })
@@ -2699,19 +2805,19 @@ export function createPanelHandler(ctx) {
       })
     }
     if (req.method === 'POST' && /^\/admin\/vms\/[^/]+\/activate$/.test(p)) {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const id = p.split('/')[3]
       if (!getVm(cfg.paths.project, id)) return json(res, 404, { error: { message: 'vm not found' } })
       return json(res, 200, activateVmSlot(id))
     }
     if (req.method === 'POST' && /^\/admin\/vms\/[^/]+\/deactivate$/.test(p)) {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const id = p.split('/')[3]
       if (!getVm(cfg.paths.project, id)) return json(res, 404, { error: { message: 'vm not found' } })
       return json(res, 200, deactivateVmSlot(id))
     }
     if (req.method === 'POST' && /^\/admin\/vms\/[^/]+\/probe$/.test(p)) {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const id = p.split('/')[3]
       const hop = (await readBody(req, 4096).catch(() => ({})))?.hop !== false
       const result = await panel.buildProbeOne({
@@ -2722,18 +2828,25 @@ export function createPanelHandler(ctx) {
         routingConfig: ctx.routingConfig,
         slotRegistry,
         lifecycleTracker,
+        applyVmConcurrency,
       })
       if (result.status) return json(res, result.status, result.body)
       return json(res, 200, { vm_id: id, account_uuid: result.data?.account_uuid, probe: result.data })
     }
     if (req.method === 'POST' && p === '/admin/vms/probe-all') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const hop = (await readBody(req, 4096).catch(() => ({})))?.hop === true
-      const result = await panel.buildProbeAll({ cfg, accountQuota, hop, routingConfig: ctx.routingConfig })
+      const result = await panel.buildProbeAll({
+        cfg,
+        accountQuota,
+        hop,
+        routingConfig: ctx.routingConfig,
+        applyVmConcurrency,
+      })
       return json(res, 200, result)
     }
     if (req.method === 'GET' && p === '/admin/usage/summary') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const snap = accountQuota.snapshot()
       const vms = listVms(cfg.paths.project, ctx.routingConfig)
       const accounts = snap.accounts || []
@@ -2767,7 +2880,7 @@ export function createPanelHandler(ctx) {
     // ========== Panel login (public) ==========
     // Hands out the session cookie. Shared by the password-only path and by the
     // second step of two-factor sign-in, which has no password to replay.
-    const grantPanelSession = (authed, { password = '' } = {}) => {
+    const grantPanelSession = async (authed, { password = '' } = {}) => {
       let buyerId = authed?.id
       if (authed.source === 'env' && password) {
         try {
@@ -2775,7 +2888,7 @@ export function createPanelHandler(ctx) {
         } catch {}
       }
       const buyer = buyerId ? { id: buyerId } : authed.source === 'env' ? { configuredAdmin: true } : undefined
-      const token = createPanelSession(authed.username, { role: authed.role, buyer })
+      const token = await createPanelSessionAsync(authed.username, { role: authed.role, buyer, userId: buyerId })
       const secure = panelCookieSecure(req)
       res.setHeader('Set-Cookie', panelSessionCookie(token, { secure }))
       const me = { user: authed.username, role: authed.role }
@@ -2867,7 +2980,7 @@ export function createPanelHandler(ctx) {
     }
     if (req.method === 'POST' && p === '/api/panel/logout') {
       const tok = extractPanelToken(req)
-      if (tok) revokePanelSession(tok)
+      if (tok) await revokePanelSessionAsync(tok)
       const secure = panelCookieSecure(req)
       res.setHeader('Set-Cookie', clearPanelSessionCookie({ secure }))
       return json(res, 200, { ok: true })
@@ -2879,11 +2992,11 @@ export function createPanelHandler(ctx) {
       if (isCragDeviceShopPath(p)) return handleCragShop(req, res, url, route)
       if (route === 'plans') {
         // A valid buyer session gets the pilot catalogue; everyone else gets the public view.
-        requireAuth(req, res, { buyer: true, optionalBuyer: true })
+        await requireAuthAsync(req, res, { buyer: true, optionalBuyer: true })
         if (res.headersSent) return true
         return handleCragShop(req, res, url, route)
       }
-      if (!requireAuth(req, res, { buyer: true })) return true
+      if (!(await requireAuthAsync(req, res, { buyer: true }))) return true
       if (route && !authorizePanelRoute(req.method, p, panelIdentity(req).role).ok) {
         return json(res, 403, { ok: false, error: { code: 'forbidden', message: 'Forbidden' } })
       }
@@ -2894,11 +3007,11 @@ export function createPanelHandler(ctx) {
       res.setHeader('Cache-Control', 'no-store')
       const route = geminiCragShopRoute(req.method, p)
       if (route === 'plans') {
-        requireAuth(req, res, { buyer: true, optionalBuyer: true })
+        await requireAuthAsync(req, res, { buyer: true, optionalBuyer: true })
         if (res.headersSent) return true
         return handleGeminiCragShop(req, res, url, route)
       }
-      if (!requireAuth(req, res, { buyer: true })) return true
+      if (!(await requireAuthAsync(req, res, { buyer: true }))) return true
       if (route && !authorizePanelRoute(req.method, p, panelIdentity(req).role).ok) {
         return json(res, 403, { ok: false, error: { code: 'forbidden', message: 'Forbidden' } })
       }
@@ -2912,7 +3025,7 @@ export function createPanelHandler(ctx) {
         req.panelRole = 'admin'
         req.panelUser = 'integration'
       } else {
-        if (!requireAuth(req, res)) return
+        if (!(await requireAuthAsync(req, res))) return
         // Managed client keys may only call protocol endpoints — never panel/admin.
         // Only panel session or master KIN_API_KEY may administer.
         const isPanelOperator = !!req.panelUser || req.apiKeyKind === 'master'
@@ -2966,7 +3079,7 @@ export function createPanelHandler(ctx) {
             const body = await readBody(req, 4096).catch(() => ({}))
             const result = confirmTwoFactorSetup(self, body?.code || body?.totp || body?.otp || '')
             // Other sessions were opened without a second factor; make them re-authenticate.
-            revokePanelSessionsForUser(self, { exceptToken: extractPanelToken(req) })
+            await revokeUserSessionsAsync(self, { exceptToken: extractPanelToken(req) })
             return json(res, 200, panel.ok({ ...twoFactorStatus(self), ...result }))
           }
           if (req.method === 'POST' && p === '/api/panel/2fa/disable') {
@@ -3239,15 +3352,19 @@ export function createPanelHandler(ctx) {
       if (p.startsWith('/api/panel/cluster/')) return ctx.clusterRoutes.handle(req, res, url)
       if (req.method === 'GET' && p === '/api/panel/database/metrics') {
         const bypass = url.searchParams.get('refresh') === '1'
-        const snapshot = await snapshotDatabaseMetricsAsync({
+        const entry = await snapshotDatabaseMetricsAsync({
           db: getDb(),
           dbPath: getDbPath(),
           pgPool: getPgPool(),
           usageCache: getUsageCache(),
           cacheRuntime: getCacheRuntime(),
           bypass,
+          withMeta: true,
         })
-        return sendCachedJson(req, res, 200, panel.ok(snapshot))
+        return sendCachedJson(req, res, 200, panel.ok(entry.value), {
+          etag: entry.etag,
+          cacheStatus: entry.cacheStatus,
+        })
       }
       if (req.method === 'GET' && p === '/api/panel/version') {
         const refresh = ['1', 'true'].includes(String(url.searchParams.get('refresh') || '').toLowerCase())
@@ -3282,8 +3399,8 @@ export function createPanelHandler(ctx) {
         return json(res, result.status, panel.ok(result.data))
       }
       if (req.method === 'GET' && p === '/api/panel/users') {
-        const items = panelUsers.list()
-        const twoFactor = twoFactorEnabledFor(items.map((item) => item.username))
+        const items = typeof panelUsers.listAsync === 'function' ? await panelUsers.listAsync() : panelUsers.list()
+        const twoFactor = await twoFactorEnabledForAsync(items.map((item) => item.username))
         return json(
           res,
           200,
@@ -3292,14 +3409,20 @@ export function createPanelHandler(ctx) {
       }
       // GET /api/panel/users/vms — admin-only (panel ACL denies other roles): one row per user, paged by user.
       if (req.method === 'GET' && p === '/api/panel/users/vms') {
+        const [users, geminiOwners] = await Promise.all([
+          typeof panelUsers.listAsync === 'function' ? panelUsers.listAsync() : panelUsers.list(),
+          typeof ctx.geminiOwnersRepo?.ownerMapAsync === 'function'
+            ? ctx.geminiOwnersRepo.ownerMapAsync()
+            : ctx.geminiOwnersRepo?.ownerMap?.() || null,
+        ])
         return json(
           res,
           200,
           panel.ok(
             buildUserVmDirectory({
-              users: panelUsers.list(),
+              users,
               vms: listVms(cfg.paths.project, ctx.routingConfig),
-              geminiOwners: ctx.geminiOwnersRepo?.ownerMap?.() || null,
+              geminiOwners,
               q: url.searchParams.get('q'),
               ...parseUserVmPage(url.searchParams),
             }),
@@ -3309,14 +3432,18 @@ export function createPanelHandler(ctx) {
       if (req.method === 'POST' && p === '/api/panel/users') {
         const body = await readBody(req, 8192).catch(() => ({}))
         try {
-          const rec = panelUsers.create({
+          const createInput = {
             username: body.username || body.user,
             password: body.password || body.pass,
             role: body.role || 'user',
             enabled: body.enabled !== false,
             vm_create_quota: body.vm_create_quota,
             concurrency: body.concurrency,
-          })
+          }
+          const rec =
+            typeof panelUsers.createAsync === 'function'
+              ? await panelUsers.createAsync(createInput)
+              : panelUsers.create(createInput)
           return json(res, 201, panel.ok({ item: publicUserView(rec) }))
         } catch (e) {
           const status = e.code === 'username_exists' ? 409 : 400
@@ -3330,14 +3457,18 @@ export function createPanelHandler(ctx) {
         const id = p.split('/').pop()
         const body = await readBody(req, 8192).catch(() => ({}))
         try {
-          const before = panelUsers.getById(id)
-          const rec = panelUsers.update(id, body || {}, { actorId: req.panelUserId })
+          const before =
+            typeof panelUsers.getByIdAsync === 'function' ? await panelUsers.getByIdAsync(id) : panelUsers.getById(id)
+          const rec =
+            typeof panelUsers.updateAsync === 'function'
+              ? await panelUsers.updateAsync(id, body || {}, { actorId: req.panelUserId })
+              : panelUsers.update(id, body || {}, { actorId: req.panelUserId })
           if (!rec) return json(res, 404, { ok: false, error: { message: 'user not found' } })
           // Sessions cache the role from login time, so a role or enable change must log them out.
           if (before && (before.role !== rec.role || !!before.enabled !== !!rec.enabled)) {
-            revokePanelSessionsForUser(rec.username)
+            await revokeUserSessionsAsync(rec.username)
           } else if (body?.password) {
-            revokePanelSessionsForUser(rec.username, { exceptToken: extractPanelToken(req) })
+            await revokeUserSessionsAsync(rec.username, { exceptToken: extractPanelToken(req) })
           }
           return json(res, 200, panel.ok({ item: publicUserView(rec) }))
         } catch (e) {
@@ -3350,11 +3481,15 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/users\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        const existing = panelUsers.getById(id)
+        const existing =
+          typeof panelUsers.getByIdAsync === 'function' ? await panelUsers.getByIdAsync(id) : panelUsers.getById(id)
         try {
-          const ok = panelUsers.remove(id, { actorId: req.panelUserId })
+          const ok =
+            typeof panelUsers.removeAsync === 'function'
+              ? await panelUsers.removeAsync(id, { actorId: req.panelUserId })
+              : panelUsers.remove(id, { actorId: req.panelUserId })
           if (!ok) return json(res, 404, { ok: false, error: { message: 'user not found' } })
-          if (existing?.username) revokePanelSessionsForUser(existing.username)
+          if (existing?.username) await revokeUserSessionsAsync(existing.username)
           return json(res, 200, { ok: true, deleted: id })
         } catch (e) {
           const status = e.code === 'last_admin' || e.code === 'self_delete' ? 409 : 400
@@ -3368,22 +3503,23 @@ export function createPanelHandler(ctx) {
         // Admin unlock for a user who lost both the authenticator and the
         // recovery codes. 2FA is cleared, so the next sign-in is password-only.
         const id = p.split('/')[4]
-        const target = panelUsers.getById(id)
+        const target =
+          typeof panelUsers.getByIdAsync === 'function' ? await panelUsers.getByIdAsync(id) : panelUsers.getById(id)
         if (!target) return json(res, 404, { ok: false, error: { message: 'user not found', code: 'not_found' } })
-        const reset = disableTwoFactor(target.username)
+        const reset = await disableTwoFactorAsync(target.username)
         // Sessions predating the reset keep a second factor the account no
         // longer has; make the user sign in again.
-        revokePanelSessionsForUser(target.username)
+        await revokeUserSessionsAsync(target.username)
         return json(res, 200, panel.ok({ username: target.username, reset }))
       }
       if (req.method === 'GET' && p === '/api/panel/vm-pools') {
-        return json(res, 200, panel.ok({ pools: vmPoolsFor(apiKeyStore.db).list() }))
+        return json(res, 200, panel.ok({ pools: await vmPoolsFor(apiKeyStore.db).listAsync() }))
       }
       if (req.method === 'POST' && p === '/api/panel/vm-pools') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
         try {
           const allVms = listVms(cfg.paths.project)
-          const pool = createVmPool(vmPoolsFor(apiKeyStore.db), body || {}, allVms)
+          const pool = await createVmPoolAsync(vmPoolsFor(apiKeyStore.db), body || {}, allVms)
           syncVmPoolToSchedulerPool(apiKeyStore.db, 'upsert', pool, allVms)
           notifySchedulerConfigChanged('panel_vm_pool_create')
           return json(res, 201, panel.ok({ pool }))
@@ -3399,7 +3535,7 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
         try {
           const allVms = listVms(cfg.paths.project)
-          const pool = updateVmPool(vmPoolsFor(apiKeyStore.db), id, body || {}, allVms)
+          const pool = await updateVmPoolAsync(vmPoolsFor(apiKeyStore.db), id, body || {}, allVms)
           if (!pool) return json(res, 404, { ok: false, error: { message: '账号池不存在', code: 'vm_pool_not_found' } })
           syncVmPoolToSchedulerPool(apiKeyStore.db, 'upsert', pool, allVms)
           notifySchedulerConfigChanged('panel_vm_pool_update')
@@ -3413,7 +3549,7 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/vm-pools\/[^/]+$/.test(p)) {
         const id = decodeURIComponent(p.split('/').pop())
-        const result = deleteVmPool(vmPoolsFor(apiKeyStore.db), id)
+        const result = await deleteVmPoolAsync(vmPoolsFor(apiKeyStore.db), id)
         if (!result.ok) {
           return json(res, vmPoolHttpStatus(result.error), {
             ok: false,
@@ -3432,7 +3568,7 @@ export function createPanelHandler(ctx) {
         const ident = panelIdentity(req)
         const filterOwner = ident.role === 'admin' ? normalizeOwnerId(url.searchParams.get('owner_id')) : null
         const bypass = url.searchParams.get('refresh') === '1'
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
           {
             ep: 'api-keys',
@@ -3443,17 +3579,22 @@ export function createPanelHandler(ctx) {
             panelUserId: normalizeOwnerId(req.panelUserId),
             filterOwner,
           },
-          () => {
+          async () => {
             let mine
             let rawById = null
-            if (typeof apiKeyStore?.repo?.list === 'function') {
-              const rawList = apiKeyStore.repo.list()
+            if (typeof apiKeyStore?.repo?.listAsync === 'function' || typeof apiKeyStore?.repo?.list === 'function') {
+              const rawList =
+                typeof apiKeyStore.repo.listAsync === 'function'
+                  ? await apiKeyStore.repo.listAsync()
+                  : apiKeyStore.repo.list()
               let vmPoolNames = null
-              const getVmPoolNames = () => {
+              const getVmPoolNames = async () => {
                 if (vmPoolNames) return vmPoolNames
                 vmPoolNames = new Map()
                 try {
-                  for (const pool of new VmPoolsRepo(apiKeyStore.db).list()) vmPoolNames.set(pool.id, pool.name)
+                  for (const pool of await new VmPoolsRepo(apiKeyStore.db).listAsync()) {
+                    vmPoolNames.set(pool.id, pool.name)
+                  }
                 } catch {}
                 return vmPoolNames
               }
@@ -3465,12 +3606,15 @@ export function createPanelHandler(ctx) {
                 const view = publicKeyView(rec, { reveal: false })
                 if (filterOwner && normalizeOwnerId(view.owner_id) !== filterOwner) continue
                 view.inflight = apiKeyStore.inflight?.get?.(rec.id) || 0
-                if (view.vm_pool_id) view.vm_pool_name = getVmPoolNames().get(view.vm_pool_id) || null
+                if (view.vm_pool_id) view.vm_pool_name = (await getVmPoolNames()).get(view.vm_pool_id) || null
                 rawById.set(rec.id, rec)
                 mine.push(view)
               }
             } else {
-              const snap = apiKeyStore.snapshot()
+              const snap =
+                typeof apiKeyStore.snapshotAsync === 'function'
+                  ? await apiKeyStore.snapshotAsync()
+                  : apiKeyStore.snapshot()
               mine = (snap.keys || []).filter(
                 (key) => panelOwnsKey(req, key) && (!filterOwner || normalizeOwnerId(key.owner_id) === filterOwner),
               )
@@ -3485,12 +3629,13 @@ export function createPanelHandler(ctx) {
           },
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
-        return sendCachedJson(req, res, 200, payload)
+        return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
       }
       if (req.method === 'GET' && /^\/api\/panel\/api-keys\/[^/]+\/stats$/.test(p)) {
         const id = p.split('/')[4]
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
-        const rec = apiKeyStore.getById(id)
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        const rec =
+          typeof apiKeyStore.getByIdAsync === 'function' ? await apiKeyStore.getByIdAsync(id) : apiKeyStore.getById(id)
         if (!rec) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         const usage_stats = requestLog?.keyUsageStats?.({ apiKeyId: id, days: 30 }) || null
         const [item] = enrichApiKeyViewsWithPools(
@@ -3579,7 +3724,7 @@ export function createPanelHandler(ctx) {
           const validEndpointId = validateKeyEndpoint(input.api_endpoint_id, allowsEndpoint)
           if (!isApi) {
             if (scope.vm_pool_id && !schedPoolsRepo.get(scope.vm_pool_id)) {
-              assertVmPoolExists(pools, scope.vm_pool_id)
+              await assertVmPoolExistsAsync(pools, scope.vm_pool_id)
             } else if (!scope.vm_pool_id && !poolBinding?.default_pool_id) {
               assertVmScope(keyScopeVms(req), scope)
             }
@@ -3607,10 +3752,18 @@ export function createPanelHandler(ctx) {
               { owner_id: policy.owner_id, user_id: input.user_id, permission_tier: policy.permission_tier },
               { ownerRole: ident.role },
             )
+            const [endpointsList, geminiOwnerMap] = await Promise.all([
+              typeof apiEndpointStore?.listRawAsync === 'function'
+                ? apiEndpointStore.listRawAsync()
+                : apiEndpointStore?.listRaw?.() || [],
+              typeof ctx.geminiOwnersRepo?.ownerMapAsync === 'function'
+                ? ctx.geminiOwnersRepo.ownerMapAsync()
+                : ctx.geminiOwnersRepo?.ownerMap?.() || null,
+            ])
             assertKeyResourceOwnership({
               vms: listVms(cfg.paths.project),
-              endpoints: apiEndpointStore?.listRaw?.() || [],
-              geminiOwnerMap: ctx.geminiOwnersRepo?.ownerMap?.() || null,
+              endpoints: endpointsList,
+              geminiOwnerMap,
               policy: {
                 ...policy,
                 default_pool_id: poolBinding?.default_pool_id ?? null,
@@ -3624,7 +3777,7 @@ export function createPanelHandler(ctx) {
               ctx.routingConfig?.concurrency?.default_max_per_account ??
               20,
           )
-          const rec = apiKeyStore.create({
+          const createInput = {
             name: body?.name,
             key: body?.key || body?.custom_key || undefined,
             category: tierCfg.category,
@@ -3652,7 +3805,11 @@ export function createPanelHandler(ctx) {
               (body?.expires_in_days
                 ? new Date(Date.now() + Number(body.expires_in_days) * 86400_000).toISOString()
                 : null),
-          })
+          }
+          const rec =
+            typeof apiKeyStore.createAsync === 'function'
+              ? await apiKeyStore.createAsync(createInput)
+              : apiKeyStore.create(createInput)
           if (ident.role === 'admin' && poolBinding) {
             schedPoolsRepo.setKeyBindings(rec.id, poolBinding.allowed_pool_ids, {
               defaultPoolId: poolBinding.default_pool_id,
@@ -3666,7 +3823,10 @@ export function createPanelHandler(ctx) {
             })
             apiKeyStore.reload()
           }
-          const latestRec = apiKeyStore.getById(rec.id) || rec
+          const latestRec =
+            (typeof apiKeyStore.getByIdAsync === 'function'
+              ? await apiKeyStore.getByIdAsync(rec.id)
+              : apiKeyStore.getById(rec.id)) || rec
           const baseView = publicKeyView({ ...latestRec, _plain_key: rec._plain_key }, { reveal: true })
           const [item] = enrichApiKeyViewsWithPools(apiKeyStore.db, [baseView], new Map([[latestRec.id, latestRec]]))
           return json(res, 201, {
@@ -3684,10 +3844,11 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'PATCH' && /^\/api\/panel\/api-keys\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
         const body = await readBody(req, API_KEY_BODY_MAX).catch(() => ({}))
         const ident = panelIdentity(req)
-        const currentRec = apiKeyStore.getById(id)
+        const currentRec =
+          typeof apiKeyStore.getByIdAsync === 'function' ? await apiKeyStore.getByIdAsync(id) : apiKeyStore.getById(id)
         if (
           ident.role !== 'admin' &&
           (normalizeGroupType(body?.group_type) === 'gemini' || currentRec?.group_type === 'gemini')
@@ -3776,7 +3937,7 @@ export function createPanelHandler(ctx) {
             const pools = vmPoolsFor(apiKeyStore.db)
             if (!isApi) {
               if (scope.vm_pool_id && !schedPoolsRepo.get(scope.vm_pool_id)) {
-                assertVmPoolExists(pools, scope.vm_pool_id)
+                await assertVmPoolExistsAsync(pools, scope.vm_pool_id)
               } else if (!scope.vm_pool_id && !poolBinding?.default_pool_id) {
                 assertVmScope(keyScopeVms(req), scope)
               }
@@ -3815,10 +3976,18 @@ export function createPanelHandler(ctx) {
                 { owner_id: policy.owner_id, user_id: currentRec?.user_id, permission_tier: policy.permission_tier },
                 { ownerRole: ident.role },
               )
+              const [endpointsList, geminiOwnerMap] = await Promise.all([
+                typeof apiEndpointStore?.listRawAsync === 'function'
+                  ? apiEndpointStore.listRawAsync()
+                  : apiEndpointStore?.listRaw?.() || [],
+                typeof ctx.geminiOwnersRepo?.ownerMapAsync === 'function'
+                  ? ctx.geminiOwnersRepo.ownerMapAsync()
+                  : ctx.geminiOwnersRepo?.ownerMap?.() || null,
+              ])
               assertKeyResourceOwnership({
                 vms: listVms(cfg.paths.project),
-                endpoints: apiEndpointStore?.listRaw?.() || [],
-                geminiOwnerMap: ctx.geminiOwnersRepo?.ownerMap?.() || null,
+                endpoints: endpointsList,
+                geminiOwnerMap,
                 policy: {
                   ...policy,
                   default_pool_id: poolBinding?.default_pool_id ?? currentRec?.default_pool_id ?? null,
@@ -3828,7 +3997,10 @@ export function createPanelHandler(ctx) {
               })
             }
           }
-          const rec = apiKeyStore.update(id, input)
+          const rec =
+            typeof apiKeyStore.updateAsync === 'function'
+              ? await apiKeyStore.updateAsync(id, input)
+              : apiKeyStore.update(id, input)
           if (!rec) {
             return json(res, 404, { ok: false, error: { message: 'api key not found' } })
           }
@@ -3854,7 +4026,10 @@ export function createPanelHandler(ctx) {
               apiKeyStore.reload()
             }
           }
-          const latestRec = apiKeyStore.getById(rec.id) || rec
+          const latestRec =
+            (typeof apiKeyStore.getByIdAsync === 'function'
+              ? await apiKeyStore.getByIdAsync(rec.id)
+              : apiKeyStore.getById(rec.id)) || rec
           const [item] = enrichApiKeyViewsWithPools(
             apiKeyStore.db,
             [publicKeyView(latestRec, { reveal: false })],
@@ -3871,8 +4046,9 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && /^\/api\/panel\/api-keys\/[^/]+\/reveal$/.test(p)) {
         const id = p.split('/')[4]
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
-        const out = apiKeyStore.reveal(id)
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        const out =
+          typeof apiKeyStore.revealAsync === 'function' ? await apiKeyStore.revealAsync(id) : apiKeyStore.reveal(id)
         if (!out) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         if (!out.ok) {
           return json(res, 409, {
@@ -3884,9 +4060,10 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && /^\/api\/panel\/api-keys\/[^/]+\/rotate$/.test(p)) {
         const id = p.split('/')[4]
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
         try {
-          const rec = apiKeyStore.rotate(id)
+          const rec =
+            typeof apiKeyStore.rotateAsync === 'function' ? await apiKeyStore.rotateAsync(id) : apiKeyStore.rotate(id)
           if (!rec) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
           return json(res, 200, { ok: true, item: publicKeyView(rec, { reveal: true }) })
         } catch (e) {
@@ -3898,15 +4075,19 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && /^\/api\/panel\/api-keys\/[^/]+\/reset-quota$/.test(p)) {
         const id = p.split('/')[4]
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
-        const rec = apiKeyStore.update(id, { reset_quota: true })
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        const rec =
+          typeof apiKeyStore.updateAsync === 'function'
+            ? await apiKeyStore.updateAsync(id, { reset_quota: true })
+            : apiKeyStore.update(id, { reset_quota: true })
         if (!rec) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         return json(res, 200, { ok: true, item: publicKeyView(rec, { reveal: false }) })
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/api-keys\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        if (denyIfUserMissesKey(req, res, { apiKeyStore, json, keyId: id })) return true
-        const ok = apiKeyStore.remove(id)
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        const ok =
+          typeof apiKeyStore.removeAsync === 'function' ? await apiKeyStore.removeAsync(id) : apiKeyStore.remove(id)
         if (!ok) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         try {
           new SchedulerPoolsRepo(apiKeyStore.db).deleteBindingsForKey(id)
@@ -3916,7 +4097,10 @@ export function createPanelHandler(ctx) {
 
       if (req.method === 'GET' && p === '/api/panel/api-endpoints') {
         const filterOwner = normalizeOwnerId(url.searchParams.get('owner_user_id'))
-        const allItems = apiEndpointStore.list({ reveal: false })
+        const allItems =
+          typeof apiEndpointStore.listAsync === 'function'
+            ? await apiEndpointStore.listAsync({ reveal: false })
+            : apiEndpointStore.list({ reveal: false })
         const items = filterOwner ? allItems.filter((ep) => endpointOwnerId(ep) === filterOwner) : allItems
         return json(res, 200, {
           ok: true,
@@ -3960,8 +4144,15 @@ export function createPanelHandler(ctx) {
               if (body?.proxy_id != null) entry.proxy_id = String(body.proxy_id || '').trim()
             }
           }
-          const rec = apiEndpointStore.create(body || {})
-          apiScheduler.reload(apiEndpointStore.listRaw())
+          const rec =
+            typeof apiEndpointStore.createAsync === 'function'
+              ? await apiEndpointStore.createAsync(body || {})
+              : apiEndpointStore.create(body || {})
+          const rawEndpoints =
+            typeof apiEndpointStore.listRawAsync === 'function'
+              ? await apiEndpointStore.listRawAsync()
+              : apiEndpointStore.listRaw()
+          apiScheduler.reload(rawEndpoints)
           return json(res, 201, {
             ok: true,
             item: publicEndpointView(rec, { reveal: req[INTEGRATION_DELEGATED] !== true }),
@@ -3978,41 +4169,77 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 1 << 20).catch(() => ({}))
         try {
           const proxyUrl = body?.proxy_id ? resolveConsoleProxyUrl(proxyPool, body.proxy_id) : ''
-          const rec = apiEndpointStore.update(id, body || {})
+          const rec =
+            typeof apiEndpointStore.updateAsync === 'function'
+              ? await apiEndpointStore.updateAsync(id, body || {})
+              : apiEndpointStore.update(id, body || {})
           if (!rec) return json(res, 404, { ok: false, error: { message: 'endpoint not found' } })
-          if (Array.isArray(body?.fetched_models)) apiEndpointStore.mergeFetchedModels(id, body.fetched_models)
+          if (Array.isArray(body?.fetched_models)) {
+            if (typeof apiEndpointStore.mergeFetchedModelsAsync === 'function') {
+              await apiEndpointStore.mergeFetchedModelsAsync(id, body.fetched_models)
+            } else {
+              apiEndpointStore.mergeFetchedModels(id, body.fetched_models)
+            }
+          }
           const keyId = String(body?.key_id || '').trim()
           const apiKey = String(body?.api_key || '').trim()
           if (keyId) {
-            apiEndpointStore.updateKey(keyId, {
+            const keyPatch = {
               ...(apiKey ? { api_key: apiKey } : {}),
               ...(body?.proxy_id != null ? { proxy_url: proxyUrl, proxy_id: String(body.proxy_id || '').trim() } : {}),
-            })
+            }
+            if (typeof apiEndpointStore.updateKeyAsync === 'function') {
+              await apiEndpointStore.updateKeyAsync(keyId, keyPatch)
+            } else {
+              apiEndpointStore.updateKey(keyId, keyPatch)
+            }
           } else if (apiKey) {
-            apiEndpointStore.addKey(id, {
+            const keyInput = {
               api_key: apiKey,
               proxy_url: proxyUrl,
               proxy_id: String(body?.proxy_id || '').trim(),
-            })
+            }
+            if (typeof apiEndpointStore.addKeyAsync === 'function') {
+              await apiEndpointStore.addKeyAsync(id, keyInput)
+            } else {
+              apiEndpointStore.addKey(id, keyInput)
+            }
           }
-          apiScheduler.reload(apiEndpointStore.listRaw())
-          const saved = apiEndpointStore.getRaw(id) || rec
-          return json(res, 200, { ok: true, item: publicEndpointView(saved) })
+          const [rawEndpoints, saved] = await Promise.all([
+            typeof apiEndpointStore.listRawAsync === 'function'
+              ? apiEndpointStore.listRawAsync()
+              : apiEndpointStore.listRaw(),
+            typeof apiEndpointStore.getRawAsync === 'function'
+              ? apiEndpointStore.getRawAsync(id)
+              : apiEndpointStore.getRaw(id),
+          ])
+          apiScheduler.reload(rawEndpoints)
+          return json(res, 200, { ok: true, item: publicEndpointView(saved || rec) })
         } catch (e) {
           return json(res, 400, { ok: false, error: { message: String(e.message || e), code: e.code } })
         }
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/api-endpoints\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        const ok = apiEndpointStore.remove(id)
+        const ok =
+          typeof apiEndpointStore.removeAsync === 'function'
+            ? await apiEndpointStore.removeAsync(id)
+            : apiEndpointStore.remove(id)
         if (!ok) return json(res, 404, { ok: false, error: { message: 'endpoint not found' } })
-        apiScheduler.reload(apiEndpointStore.listRaw())
+        const rawEndpoints =
+          typeof apiEndpointStore.listRawAsync === 'function'
+            ? await apiEndpointStore.listRawAsync()
+            : apiEndpointStore.listRaw()
+        apiScheduler.reload(rawEndpoints)
         return json(res, 200, { ok: true, deleted: id })
       }
       if (req.method === 'POST' && /^\/api\/panel\/api-endpoints\/[^/]+\/fetch-models$/.test(p)) {
         const id = p.split('/')[4]
         const body = await readBody(req, 8192).catch(() => ({}))
-        const ep = apiEndpointStore.getRaw(id)
+        const ep =
+          typeof apiEndpointStore.getRawAsync === 'function'
+            ? await apiEndpointStore.getRawAsync(id)
+            : apiEndpointStore.getRaw(id)
         if (!ep) return json(res, 404, { ok: false, error: { message: 'endpoint not found' } })
         const key = (ep.api_key_entries || []).find((k) => !k.disabled && (body?.key_id ? k.id === body.key_id : true))
         if (!key)
@@ -4030,7 +4257,10 @@ export function createPanelHandler(ctx) {
           })
           const apply = body?.apply !== false
           if (apply) {
-            const current = apiEndpointStore.getRaw(id)
+            const current =
+              typeof apiEndpointStore.getRawAsync === 'function'
+                ? await apiEndpointStore.getRawAsync(id)
+                : apiEndpointStore.getRaw(id)
             if (!current) return json(res, 404, { ok: false, error: { message: 'endpoint not found' } })
             const currentKey = current.api_key_entries.find((item) => item.id === key.id && !item.disabled)
             if (
@@ -4047,8 +4277,18 @@ export function createPanelHandler(ctx) {
               })
             }
           }
-          const rec = apply ? apiEndpointStore.mergeFetchedModels(id, result.models) : ep
-          if (apply) apiScheduler.reload(apiEndpointStore.listRaw())
+          const rec = apply
+            ? typeof apiEndpointStore.mergeFetchedModelsAsync === 'function'
+              ? await apiEndpointStore.mergeFetchedModelsAsync(id, result.models)
+              : apiEndpointStore.mergeFetchedModels(id, result.models)
+            : ep
+          if (apply) {
+            const rawEndpoints =
+              typeof apiEndpointStore.listRawAsync === 'function'
+                ? await apiEndpointStore.listRawAsync()
+                : apiEndpointStore.listRaw()
+            apiScheduler.reload(rawEndpoints)
+          }
           return json(res, 200, {
             ok: true,
             fetched: result.models.length,
@@ -4066,9 +4306,20 @@ export function createPanelHandler(ctx) {
         const id = p.split('/')[4]
         const body = await readBody(req, 8192).catch(() => ({}))
         try {
-          const key = apiEndpointStore.addKey(id, body || {})
-          apiScheduler.reload(apiEndpointStore.listRaw())
-          const view = publicEndpointView(apiEndpointStore.getRaw(id), {
+          const key =
+            typeof apiEndpointStore.addKeyAsync === 'function'
+              ? await apiEndpointStore.addKeyAsync(id, body || {})
+              : apiEndpointStore.addKey(id, body || {})
+          const [rawEndpoints, rawEp] = await Promise.all([
+            typeof apiEndpointStore.listRawAsync === 'function'
+              ? apiEndpointStore.listRawAsync()
+              : apiEndpointStore.listRaw(),
+            typeof apiEndpointStore.getRawAsync === 'function'
+              ? apiEndpointStore.getRawAsync(id)
+              : apiEndpointStore.getRaw(id),
+          ])
+          apiScheduler.reload(rawEndpoints)
+          const view = publicEndpointView(rawEp, {
             reveal: req[INTEGRATION_DELEGATED] !== true,
           })
           return json(res, 201, { ok: true, item: view?.api_key_entries?.find((k) => k.id === key.id) || key })
@@ -4079,18 +4330,35 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/api-endpoints\/[^/]+\/keys\/[^/]+$/.test(p)) {
         const kid = p.split('/').pop()
-        const ok = apiEndpointStore.removeKey(kid)
+        const ok =
+          typeof apiEndpointStore.removeKeyAsync === 'function'
+            ? await apiEndpointStore.removeKeyAsync(kid)
+            : apiEndpointStore.removeKey(kid)
         if (!ok) return json(res, 404, { ok: false, error: { message: 'key not found' } })
-        apiScheduler.reload(apiEndpointStore.listRaw())
+        const rawEndpoints =
+          typeof apiEndpointStore.listRawAsync === 'function'
+            ? await apiEndpointStore.listRawAsync()
+            : apiEndpointStore.listRaw()
+        apiScheduler.reload(rawEndpoints)
         return json(res, 200, { ok: true, deleted: kid })
       }
       if (req.method === 'PATCH' && /^\/api\/panel\/api-endpoints\/[^/]+\/keys\/[^/]+$/.test(p)) {
         const kid = p.split('/').pop()
         const body = await readBody(req, 8192).catch(() => ({}))
-        const rec = apiEndpointStore.updateKey(kid, body || {})
+        const rec =
+          typeof apiEndpointStore.updateKeyAsync === 'function'
+            ? await apiEndpointStore.updateKeyAsync(kid, body || {})
+            : apiEndpointStore.updateKey(kid, body || {})
         if (!rec) return json(res, 404, { ok: false, error: { message: 'key not found' } })
-        apiScheduler.reload(apiEndpointStore.listRaw())
-        const ep = apiEndpointStore.getRaw(rec.endpoint_id)
+        const [rawEndpoints, ep] = await Promise.all([
+          typeof apiEndpointStore.listRawAsync === 'function'
+            ? apiEndpointStore.listRawAsync()
+            : apiEndpointStore.listRaw(),
+          typeof apiEndpointStore.getRawAsync === 'function'
+            ? apiEndpointStore.getRawAsync(rec.endpoint_id)
+            : apiEndpointStore.getRaw(rec.endpoint_id),
+        ])
+        apiScheduler.reload(rawEndpoints)
         const item = publicEndpointView(ep)?.api_key_entries?.find((k) => k.id === kid)
         return json(res, 200, { ok: true, item })
       }
@@ -4216,7 +4484,7 @@ export function createPanelHandler(ctx) {
         const owner_user_id = tenant ? req.panelUserId : u.searchParams.get('user_id') || null
         const bypass = u.searchParams.get('refresh') === '1'
         const snapCfg = requestLog.snapshot()
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'stats',
           {
             ep: 'request-logs-stats',
@@ -4230,10 +4498,23 @@ export function createPanelHandler(ctx) {
             muted: snapCfg?.muted_error_classes || [],
           },
           async () => {
+            const hasAsyncStats =
+              typeof requestLog?.aggregateAsync === 'function' &&
+              typeof requestLog?.windowStatsAsync === 'function' &&
+              (tenant || typeof requestLog?.totalsAsync === 'function')
             let totals
             let buckets
             let window
-            if (usagePoolEnabled()) {
+            if (hasAsyncStats) {
+              const jobs = [
+                requestLog.aggregateAsync({ since, until, bucket, owner_user_id }),
+                requestLog.windowStatsAsync({ since, until, owner_user_id, useCache: false }),
+              ]
+              if (!tenant) jobs.unshift(requestLog.totalsAsync({ useCache: false }))
+              const out = await Promise.all(jobs)
+              if (tenant) [buckets, window] = out
+              else [totals, buckets, window] = out
+            } else if (usagePoolEnabled()) {
               try {
                 const jobs = [
                   usageRead({ kind: 'repo', method: 'aggregate', args: [{ since, until, bucket, owner_user_id }] }),
@@ -4267,19 +4548,7 @@ export function createPanelHandler(ctx) {
           },
           { freshTtlMs: 15_000, ttlMs: 30_000, bypass },
         )
-        let responsePayload = payload
-        if (!tenant && payload && typeof payload === 'object') {
-          const liveCfg = requestLog.snapshot()
-          responsePayload = {
-            ...payload,
-            config: {
-              ...(payload.config || liveCfg),
-              inflight_count: liveCfg.inflight_count,
-              pg_log_writer: liveCfg.pg_log_writer,
-            },
-          }
-        }
-        return sendCachedJson(req, res, 200, responsePayload)
+        return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
       }
       if (p === '/api/panel/evidence' || p.startsWith('/api/panel/evidence/')) {
         // Full request bodies of problem requests: operator-only, every read/pin change is audited.
@@ -4296,13 +4565,14 @@ export function createPanelHandler(ctx) {
         const actor = req.panelUser || 'admin'
         if (req.method === 'GET' && p === '/api/panel/evidence') {
           const pinnedRaw = url.searchParams.get('pinned')
-          const items = store.list({
+          const listOpts = {
             accountId: url.searchParams.get('account_id') || null,
             vmId: url.searchParams.get('vm_id') || null,
             kind: url.searchParams.get('kind') || null,
             pinned: pinnedRaw === '1' ? true : pinnedRaw === '0' ? false : null,
             limit: Number(url.searchParams.get('limit') || 50),
-          })
+          }
+          const items = typeof store.listAsync === 'function' ? await store.listAsync(listOpts) : store.list(listOpts)
           return json(res, 200, panel.ok({ items, stats: store.stats(), config: store.config }))
         }
         const pinMatch = /^\/api\/panel\/evidence\/([^/]+)\/pin$/.exec(p)
@@ -4318,7 +4588,11 @@ export function createPanelHandler(ctx) {
           }
           if (pinMatch) {
             const evidenceId = decodeURIComponent(pinMatch[1])
-            const changed = store.pin(evidenceId, { reason: `manual:${actor}`, days: body.days ?? null })
+            const pinOpts = { reason: `manual:${actor}`, days: body.days ?? null }
+            const changed =
+              typeof store.pinAsync === 'function'
+                ? await store.pinAsync(evidenceId, pinOpts)
+                : store.pin(evidenceId, pinOpts)
             console.warn(`[evidence-audit] pin evidence=${evidenceId} by=${actor} changed=${changed}`)
             return json(res, 200, panel.ok({ changed }))
           }
@@ -4333,7 +4607,10 @@ export function createPanelHandler(ctx) {
               error: { code: 'invalid_request', message: 'evidence_id, account_id or vm_id required' },
             })
           }
-          const changed = store.unpin({ ...target, by: actor })
+          const changed =
+            typeof store.unpinAsync === 'function'
+              ? await store.unpinAsync({ ...target, by: actor })
+              : store.unpin({ ...target, by: actor })
           console.warn(
             `[evidence-audit] unpin evidence=${target.evidenceId || '-'} account=${target.accountId || '-'} vm=${target.vmId || '-'} by=${actor} changed=${changed}`,
           )
@@ -4369,9 +4646,11 @@ export function createPanelHandler(ctx) {
             return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
           }
         }
+        const attemptsRepo = typeof ctx.getAttemptsRepo === 'function' ? ctx.getAttemptsRepo() : ctx.attemptsRepo
         const liveAttempts =
-          (typeof ctx.getAttemptsRepo === 'function' ? ctx.getAttemptsRepo() : ctx.attemptsRepo)?.list?.(requestId) ||
-          []
+          (typeof attemptsRepo?.listAsync === 'function'
+            ? await attemptsRepo.listAsync(requestId)
+            : attemptsRepo?.list?.(requestId)) || []
         const attempts = liveAttempts.length
           ? liveAttempts
           : getRefusalEvidenceAttempts(resolvePanelDb(), requestId).map(rowToAttempt).filter(Boolean)
@@ -4399,13 +4678,17 @@ export function createPanelHandler(ctx) {
       const readView = async (method, ...args) =>
         (await readUsage('view', method, args)) ?? usageLogsView()[method](...args)
       const tenantId = () => (panelIdentity(req).role === 'user' ? req.panelUserId : null)
+      const useNativePgView = () => getDbEngine() === 'postgres' && Boolean(getPgPool())
       if (req.method === 'GET' && p === '/api/panel/usage-logs') {
         const u = new URL(req.url, 'http://x')
         const filters = usageLogFilters(req, u)
         const view = usageLogsView()
         const data =
           typeof view.listBatchAsync === 'function'
-            ? await view.listBatchAsync(filters, { baseLoader: (f) => readView('listBatch', f) })
+            ? await view.listBatchAsync(
+                filters,
+                useNativePgView() ? {} : { baseLoader: (f) => readView('listBatch', f) },
+              )
             : await readView('listBatch', filters)
         return json(res, 200, panel.ok(data))
       }
@@ -4422,7 +4705,14 @@ export function createPanelHandler(ctx) {
             filters,
             muted: requestLog?.mutedErrorClasses || [],
           },
-          async () => panel.ok(await readView('summary', filters)),
+          async () => {
+            const view = usageLogsView()
+            return panel.ok(
+              useNativePgView() && typeof view.summaryAsync === 'function'
+                ? await view.summaryAsync(filters)
+                : await readView('summary', filters),
+            )
+          },
           { ttlMs: 15_000, bypass },
         )
         return sendCachedJson(req, res, 200, snap.value, { etag: snap.etag, cacheStatus: snap.cacheStatus })
@@ -4431,20 +4721,32 @@ export function createPanelHandler(ctx) {
         const u = new URL(req.url, 'http://x')
         const bypass = u.searchParams.get('refresh') === '1'
         const view = usageLogsView()
-        const data =
-          typeof view.filterOptionsAsync === 'function'
-            ? await view.filterOptionsAsync(
-                { owner_user_id: tenantId(), bypass },
-                { baseLoader: (o) => readView('filterOptions', o) },
-              )
-            : await readView('filterOptions', { owner_user_id: tenantId() })
-        return json(res, 200, panel.ok(data))
+        if (typeof view.filterOptionsAsync === 'function') {
+          const entry = await view.filterOptionsAsync(
+            { owner_user_id: tenantId(), bypass },
+            useNativePgView()
+              ? { withMeta: true }
+              : { baseLoader: (o) => readView('filterOptions', o), withMeta: true },
+          )
+          return sendCachedJson(req, res, 200, panel.ok(entry.value), {
+            etag: entry.etag,
+            cacheStatus: entry.cacheStatus,
+          })
+        }
+        const data = await readView('filterOptions', { owner_user_id: tenantId() })
+        return sendCachedJson(req, res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/session-suggestions') {
         const u = new URL(req.url, 'http://x')
         const q = u.searchParams.get('q') || ''
         const limit = u.searchParams.get('limit')
-        return json(res, 200, panel.ok(await readView('sessionSuggestions', { q, limit, owner_user_id: tenantId() })))
+        const opts = { q, limit, owner_user_id: tenantId() }
+        const view = usageLogsView()
+        const data =
+          useNativePgView() && typeof view.sessionSuggestionsAsync === 'function'
+            ? await view.sessionSuggestionsAsync(opts)
+            : await readView('sessionSuggestions', opts)
+        return json(res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/active-sessions') {
         const u = new URL(req.url, 'http://x')
@@ -4456,10 +4758,10 @@ export function createPanelHandler(ctx) {
           typeof view.activeSessionsAsync === 'function'
             ? await view.activeSessionsAsync(
                 { minutes, limit, owner_user_id: tenantId(), bypass },
-                { baseLoader: (o) => readView('activeSessions', o) },
+                useNativePgView() ? {} : { baseLoader: (o) => readView('activeSessions', o) },
               )
             : await readView('activeSessions', { minutes, limit, owner_user_id: tenantId() })
-        return json(res, 200, panel.ok(data))
+        return sendCachedJson(req, res, 200, panel.ok(data))
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/overview') {
         const u = new URL(req.url, 'http://x')
@@ -4471,10 +4773,10 @@ export function createPanelHandler(ctx) {
           typeof view.overviewAsync === 'function'
             ? await view.overviewAsync(
                 { tz, owner_user_id: owner, bypass },
-                { baseLoader: (o) => readView('overview', o) },
+                useNativePgView() ? {} : { baseLoader: (o) => readView('overview', o) },
               )
             : await readView('overview', { tz, owner_user_id: owner })
-        return json(res, 200, panel.ok(data))
+        return sendCachedJson(req, res, 200, panel.ok(data))
       }
 
       // ---- Statistics page ----
@@ -4494,11 +4796,15 @@ export function createPanelHandler(ctx) {
           tz,
           owner_user_id: owner_user_id == null ? null : String(owner_user_id),
         }
-        const load = async () =>
-          panel.ok(
+        const load = async () => {
+          if (getDbEngine() === 'postgres' && getPgPool()) {
+            return panel.ok(await new StatisticsRepo(getDb()).statisticsAsync({ range, dimension, tz, owner_user_id }))
+          }
+          return panel.ok(
             (await readUsage('stats', 'statistics', [{ range, dimension, tz, owner_user_id }])) ??
               new StatisticsRepo(getDb()).statistics({ range, dimension, tz, owner_user_id }),
           )
+        }
         if (owner_user_id) {
           const snap = await getCacheRuntime().dashboard.getOrLoadSnapshot('stats-filtered', cacheKey, load, {
             ttlMs: 30_000,
@@ -4506,19 +4812,21 @@ export function createPanelHandler(ctx) {
           })
           return sendCachedJson(req, res, 200, snap.value, { etag: snap.etag, cacheStatus: snap.cacheStatus })
         }
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR('stats', cacheKey, load, {
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta('stats', cacheKey, load, {
           freshTtlMs: 15_000,
           ttlMs: 30_000,
           bypass,
         })
-        return sendCachedJson(req, res, 200, payload)
+        return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
       }
       if (req.method === 'GET' && p === '/api/panel/statistics/leaderboard') {
         const u = new URL(req.url, 'http://x')
         const q = statsParams(req, u, 'scope')
         if (q.error) return json(res, 400, { ok: false, error: { message: q.error } })
         const { range, dimension: scope, tz, owner_user_id } = q
-        const limit = u.searchParams.get('limit')
+        const rawLimit = u.searchParams.get('limit')
+        const requestedLimit = Math.min(100, Math.max(1, Math.trunc(Number(rawLimit)) || 20))
+        const cacheLimit = 100
         const ident = panelIdentity(req)
         const bypass = u.searchParams.get('refresh') === '1'
         const cacheKey = {
@@ -4527,29 +4835,51 @@ export function createPanelHandler(ctx) {
           role: ident.role,
           range,
           lbScope: scope,
-          limit,
+          limit: cacheLimit,
           tz,
           owner_user_id: owner_user_id == null ? null : String(owner_user_id),
         }
-        const load = async () =>
-          panel.ok(
-            (await readUsage('stats', 'leaderboard', [{ range, scope, limit, tz, owner_user_id }])) ??
-              new StatisticsRepo(getDb()).leaderboard({ range, scope, limit, tz, owner_user_id }),
+        const load = async () => {
+          if (getDbEngine() === 'postgres' && getPgPool()) {
+            return panel.ok(
+              await new StatisticsRepo(getDb()).leaderboardAsync({
+                range,
+                scope,
+                limit: cacheLimit,
+                tz,
+                owner_user_id,
+              }),
+            )
+          }
+          return panel.ok(
+            (await readUsage('stats', 'leaderboard', [{ range, scope, limit: cacheLimit, tz, owner_user_id }])) ??
+              new StatisticsRepo(getDb()).leaderboard({ range, scope, limit: cacheLimit, tz, owner_user_id }),
           )
-        const customLimit = limit != null && limit !== '' && !['10', '20'].includes(String(limit))
-        if (owner_user_id || customLimit) {
-          const snap = await getCacheRuntime().dashboard.getOrLoadSnapshot('stats-filtered', cacheKey, load, {
-            ttlMs: 30_000,
-            bypass,
-          })
-          return sendCachedJson(req, res, 200, snap.value, { etag: snap.etag, cacheStatus: snap.cacheStatus })
         }
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR('stats', cacheKey, load, {
-          freshTtlMs: 15_000,
-          ttlMs: 30_000,
-          bypass,
+        const entry = owner_user_id
+          ? await getCacheRuntime().dashboard.getOrLoadSnapshot('stats-filtered', cacheKey, load, {
+              ttlMs: 30_000,
+              bypass,
+            })
+          : await getCacheRuntime().dashboard.getOrSetSWRWithMeta('stats', cacheKey, load, {
+              freshTtlMs: 15_000,
+              ttlMs: 30_000,
+              bypass,
+            })
+        const baseVal = entry.value
+        const baseEntries = Array.isArray(baseVal?.data?.entries) ? baseVal.data.entries : null
+        const needsSlice = baseEntries != null && baseEntries.length > requestedLimit
+        const responseVal = needsSlice
+          ? { ...baseVal, data: { ...baseVal.data, entries: baseEntries.slice(0, requestedLimit) } }
+          : baseVal
+        const responseEtag =
+          needsSlice && entry.etag && entry.etag.endsWith('"')
+            ? `${entry.etag.slice(0, -1)}-l${requestedLimit}"`
+            : entry.etag
+        return sendCachedJson(req, res, 200, responseVal, {
+          etag: responseEtag,
+          cacheStatus: entry.cacheStatus,
         })
-        return sendCachedJson(req, res, 200, payload)
       }
 
       if (req.method === 'GET' && p === '/api/panel/billing') {
@@ -4570,12 +4900,42 @@ export function createPanelHandler(ctx) {
         }
         const bypass = u.searchParams.get('refresh') === '1'
         let data
+        let etag = null
+        let cacheStatus = null
         if (typeof requestLog?.ownerBillingAsync === 'function') {
-          data = await requestLog.ownerBillingAsync({ ownerUserId, since, until, groupBy, bypass })
+          const resBilling = await requestLog.ownerBillingAsync({
+            ownerUserId,
+            since,
+            until,
+            groupBy,
+            bypass,
+            withMeta: true,
+          })
+          if (resBilling && typeof resBilling === 'object' && 'value' in resBilling && 'etag' in resBilling) {
+            data = resBilling.value
+            etag = resBilling.etag
+            cacheStatus = resBilling.cacheStatus
+          } else {
+            data = resBilling
+          }
         } else if (typeof requestLog?.repo?.ownerBillingAsync === 'function') {
-          data = await requestLog.repo.ownerBillingAsync({ ownerUserId, since, until, groupBy, bypass })
+          const resBilling = await requestLog.repo.ownerBillingAsync({
+            ownerUserId,
+            since,
+            until,
+            groupBy,
+            bypass,
+            withMeta: true,
+          })
+          if (resBilling && typeof resBilling === 'object' && 'value' in resBilling && 'etag' in resBilling) {
+            data = resBilling.value
+            etag = resBilling.etag
+            cacheStatus = resBilling.cacheStatus
+          } else {
+            data = resBilling
+          }
         } else {
-          data = await getCacheRuntime().dashboard.getOrSetSWR(
+          const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
             'stats',
             {
               ep: 'billing',
@@ -4589,18 +4949,30 @@ export function createPanelHandler(ctx) {
             () => requestLog.ownerBilling({ ownerUserId, since, until, groupBy }),
             { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
           )
+          data = entry.value
+          etag = entry.etag
+          cacheStatus = entry.cacheStatus
         }
-        return sendCachedJson(req, res, 200, panel.ok(data))
+        return sendCachedJson(req, res, 200, panel.ok(data), { etag, cacheStatus })
       }
 
       // ---- Backups (local auto/manual, download, restore) ----
       if (req.method === 'GET' && p === '/api/panel/backups') {
+        const [items, config, nextAutoAt] = await Promise.all([
+          typeof backupService.listAsync === 'function' ? backupService.listAsync() : backupService.list(),
+          typeof backupService.getScheduleAsync === 'function'
+            ? backupService.getScheduleAsync()
+            : backupService.getSchedule(),
+          typeof backupService.nextAutoAtAsync === 'function'
+            ? backupService.nextAutoAtAsync()
+            : backupService.nextAutoAt(),
+        ])
         return json(res, 200, {
           ok: true,
           engine: getDbEngine(),
-          items: backupService.list(),
-          config: backupService.getSchedule(),
-          next_auto_at: backupService.nextAutoAt(),
+          items,
+          config,
+          next_auto_at: nextAutoAt,
           restoring: backupService.isRestoring,
         })
       }
@@ -4617,24 +4989,40 @@ export function createPanelHandler(ctx) {
         }
       }
       if (req.method === 'GET' && p === '/api/panel/backups/config') {
+        const [config, nextAutoAt] = await Promise.all([
+          typeof backupService.getScheduleAsync === 'function'
+            ? backupService.getScheduleAsync()
+            : backupService.getSchedule(),
+          typeof backupService.nextAutoAtAsync === 'function'
+            ? backupService.nextAutoAtAsync()
+            : backupService.nextAutoAt(),
+        ])
         return json(res, 200, {
           ok: true,
-          config: backupService.getSchedule(),
-          next_auto_at: backupService.nextAutoAt(),
+          config,
+          next_auto_at: nextAutoAt,
         })
       }
       if (req.method === 'PUT' && p === '/api/panel/backups/config') {
         const body = await readBody(req, 8192).catch(() => ({}))
         try {
-          const config = backupService.updateSchedule(body || {})
-          return json(res, 200, { ok: true, config, next_auto_at: backupService.nextAutoAt() })
+          const config =
+            typeof backupService.updateScheduleAsync === 'function'
+              ? await backupService.updateScheduleAsync(body || {})
+              : backupService.updateSchedule(body || {})
+          const nextAutoAt =
+            typeof backupService.nextAutoAtAsync === 'function'
+              ? await backupService.nextAutoAtAsync()
+              : backupService.nextAutoAt()
+          return json(res, 200, { ok: true, config, next_auto_at: nextAutoAt })
         } catch (e) {
           return json(res, 400, { ok: false, error: { message: String(e.message || e), code: e.code } })
         }
       }
       if (req.method === 'GET' && /^\/api\/panel\/backups\/[^/]+\/download$/.test(p)) {
         const id = p.split('/')[4]
-        const rec = backupService.get(id)
+        const rec =
+          typeof backupService.getAsync === 'function' ? await backupService.getAsync(id) : backupService.get(id)
         if (!rec || !rec.file_path || !fs.existsSync(rec.file_path)) {
           return json(res, 404, { ok: false, error: { message: 'backup file not found' } })
         }
@@ -4683,14 +5071,18 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/backups\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        if (!backupService.remove(id)) return json(res, 404, { ok: false, error: { message: 'backup not found' } })
+        const removed =
+          typeof backupService.removeAsync === 'function'
+            ? await backupService.removeAsync(id)
+            : backupService.remove(id)
+        if (!removed) return json(res, 404, { ok: false, error: { message: 'backup not found' } })
         return json(res, 200, { ok: true, deleted: id })
       }
 
       // GET /api/panel/dashboard
       if (req.method === 'GET' && p === '/api/panel/dashboard') {
         const bypass = url.searchParams.get('refresh') === '1'
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
           {
             ep: 'dashboard',
@@ -4716,7 +5108,7 @@ export function createPanelHandler(ctx) {
             }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
-        return sendCachedJson(req, res, 200, payload)
+        return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
       }
       // GET /api/panel/credentials/lifecycles — query active + historical credential lifecycles with SQL tenant isolation
       if (req.method === 'GET' && p === '/api/panel/credentials/lifecycles') {
@@ -4872,7 +5264,7 @@ export function createPanelHandler(ctx) {
         const filterSupplier =
           ident.role === 'admin' ? String(url.searchParams.get('supplier_id') || '').trim() || null : null
         const bypass = url.searchParams.get('refresh') === '1'
-        const built = await getCacheRuntime().dashboard.getOrSetSWR(
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
           {
             ep: 'vms',
@@ -4901,7 +5293,9 @@ export function createPanelHandler(ctx) {
             }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
+        const built = entry.value
         let payload = built
+        let responseEtag = entry.etag
         if ((filterOwner || filterSupplier) && built?.data && Array.isArray(built.data.items)) {
           const matches = (v) => {
             if (filterOwner && vmOwnerId(v) !== filterOwner) return false
@@ -4919,30 +5313,34 @@ export function createPanelHandler(ctx) {
               total: filteredItems.length,
             },
           }
+          responseEtag = deriveEtag(entry.etag, 'f', [filterOwner || '', filterSupplier || ''])
         }
-        return sendCachedJson(req, res, 200, payload)
+        return sendCachedJson(req, res, 200, payload, { etag: responseEtag, cacheStatus: entry.cacheStatus })
       }
       // GET /api/panel/pool/stream — live seat / queue snapshots (SSE over fetch).
       if (req.method === 'GET' && p === '/api/panel/pool/stream') {
         const ident = panelIdentity(req)
         const ownerUserId = ident.role === 'user' ? req.panelUserId : null
+        const isTenant = ident.role === 'user'
         return servePoolSeatStream({
           req,
           res,
+          hubKey: ctx,
           getScheduler: () => ctx.poolScheduler,
           getSchedulerRuntime: resolveSchedulerRuntime,
           proxyPool,
           writeSSEHeaders: ctx.writeSSEHeaders,
-          visibleVmIds:
-            ident.role === 'user'
-              ? () =>
-                  new Set(
-                    filterVmsForPanel(listVms(cfg.paths.project, ctx.routingConfig), {
-                      role: ident.role,
-                      userId: ownerUserId,
-                    }).map((vm) => vm.id),
-                  )
-              : null,
+          visibleVmIds: isTenant
+            ? () =>
+                new Set(
+                  filterVmsForPanel(listVms(cfg.paths.project, ctx.routingConfig), {
+                    role: ident.role,
+                    userId: ownerUserId,
+                  }).map((vm) => vm.id),
+                )
+            : null,
+          visibleVmIdsCacheKey: isTenant ? `user:${ownerUserId || ''}` : null,
+          visibleVmIdsCacheTtlMs: isTenant ? 5_000 : 0,
         })
       }
       // GET /api/panel/vms/fleet-status — must be before /vms/:id
@@ -5918,7 +6316,7 @@ export function createPanelHandler(ctx) {
           const requestedId =
             body && Object.prototype.hasOwnProperty.call(body, 'id') ? String(body.id ?? '').trim() : ''
           if (requestedId && requestedId !== id) {
-            const renamed = renameVmId(cfg.paths.project, id, requestedId, {
+            const renamed = await renameVmIdAsync(cfg.paths.project, id, requestedId, {
               discardContainer: discardSlotContainer,
             })
             if (!renamed.ok) {
@@ -6542,7 +6940,7 @@ export function createPanelHandler(ctx) {
       // POST /api/panel/vms/:id/warmup — start (or restart) the ramp manually.
       // body { target_rpm? } optional; codex slots are out of scope.
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/warmup$/.test(p)) {
-        if (!requireAuth(req, res)) return
+        if (!(await requireAuthAsync(req, res))) return
         const id = p.split('/')[4]
         const body = await readBody(req).catch(() => ({}))
         if (isCodexVm(getVm(cfg.paths.project, id) || { id }))
@@ -6580,7 +6978,7 @@ export function createPanelHandler(ctx) {
 
       // POST /api/panel/vms/:id/warmup/graduate — drop the ramp now (operator override).
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/warmup\/graduate$/.test(p)) {
-        if (!requireAuth(req, res)) return
+        if (!(await requireAuthAsync(req, res))) return
         const id = p.split('/')[4]
         const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
         const result = await withVmLock(vmPath, async () => {
@@ -6610,6 +7008,7 @@ export function createPanelHandler(ctx) {
           routingConfig: ctx.routingConfig,
           slotRegistry,
           lifecycleTracker,
+          applyVmConcurrency,
         })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
@@ -6756,8 +7155,6 @@ export function createPanelHandler(ctx) {
             },
           })
         }
-        const exec = workerExecForVm(id)
-        if (!exec) return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
         const reqBody = await readBody(req, 256 * 1024).catch(() => ({}))
         const model = String(reqBody.model || reqBody.model_id || '').trim()
         const messages = Array.isArray(reqBody.messages) ? reqBody.messages : null
@@ -6770,13 +7167,13 @@ export function createPanelHandler(ctx) {
         const anthropicBody = { model, messages }
         if (reqBody.system != null) anthropicBody.system = reqBody.system
         if (Array.isArray(reqBody.tools)) anthropicBody.tools = reqBody.tools
-        const hop = await countTokensViaWorker(exec, {
+        // Route through public `/v1/messages/count_tokens` loopback so panel probes never bypass
+        // gateway prompt policy or dial the worker directly.
+        const hop = await runVmCountTokensLoopback({
+          baseUrl: resolveSelfLoopbackBaseUrl(cfg),
+          apiKey: cfg.api_key,
+          vmId: id,
           body: anthropicBody,
-          headers: {
-            'user-agent': 'kin-inference/1.0',
-            'anthropic-version': '2023-06-01',
-            'anthropic-beta': isApiKeyMode(mode) ? apiKeyBetaHeader('') : setupTokenBetaHeader(model),
-          },
           timeoutMs: Math.min(Math.max(Number(reqBody.timeout_ms || reqBody.timeoutMs) || 45000, 5000), 120000),
         })
         if (!hop.ok) {
@@ -9495,6 +9892,12 @@ export function createPanelHandler(ctx) {
             }),
           )
         } catch (e) {
+          if (Number.isInteger(e?.status) && e.status >= 400 && e.status < 600) {
+            return json(res, e.status, {
+              ok: false,
+              error: { code: e.code || 'import_failed', message: String(e.message || e).slice(0, 240) },
+            })
+          }
           const fail = panelImportErrorPayload(e)
           return json(res, fail.status, { ok: false, error: fail.error })
         }
@@ -9720,6 +10123,12 @@ export function createPanelHandler(ctx) {
             return json(res, 400, {
               ok: false,
               error: { code: e.code, message: String(e.message || e).slice(0, 240) },
+            })
+          }
+          if (Number.isInteger(e?.status) && e.status >= 400 && e.status < 600) {
+            return json(res, e.status, {
+              ok: false,
+              error: { code: e.code || 'import_failed', message: String(e.message || e).slice(0, 240) },
             })
           }
           // An exchange failure carries an upstream class — throttled (429),
@@ -10105,7 +10514,14 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 4096).catch(() => ({}))
         const hop = body?.hop ?? true
         const force = body?.force ?? true
-        const result = await panel.buildProbeAll({ cfg, accountQuota, hop, force })
+        const result = await panel.buildProbeAll({
+          cfg,
+          accountQuota,
+          hop,
+          force,
+          routingConfig: ctx.routingConfig,
+          applyVmConcurrency,
+        })
         return json(res, 200, result)
       }
       if (req.method === 'GET' && p === '/api/panel/health-probe') {
@@ -10183,7 +10599,7 @@ export function createPanelHandler(ctx) {
       // GET /api/panel/usage
       if (req.method === 'GET' && p === '/api/panel/usage') {
         const bypass = url.searchParams.get('refresh') === '1'
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+        const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
           {
             ep: 'usage',
@@ -10193,7 +10609,7 @@ export function createPanelHandler(ctx) {
           () => panel.buildUsageAsync({ accountQuota, cfg, requestLog, bypass }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
-        return sendCachedJson(req, res, 200, payload)
+        return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
       }
       // GET /api/panel/models
       if (req.method === 'GET' && p === '/api/panel/models') {
@@ -10449,14 +10865,18 @@ export function createPanelHandler(ctx) {
       }
       // POST /api/panel/model-policy/sync-gemini — latest Google Gemini models from slots, Gemini API endpoints & models.dev
       if (req.method === 'POST' && p === '/api/panel/model-policy/sync-gemini') {
+        const geminiOwnerMap =
+          typeof ctx.geminiOwnersRepo?.ownerMapAsync === 'function'
+            ? await ctx.geminiOwnersRepo.ownerMapAsync()
+            : ctx.geminiOwnersRepo?.ownerMap?.() || null
         const result = await syncGeminiCatalog({
           callGeminiHost,
           resolveGeminiProxy: (proxyId, envId) => {
-            const ownerUserId = ctx.geminiOwnersRepo?.getOwner?.(envId) ?? null
+            const ownerUserId = geminiOwnerMap?.get?.(envId) ?? ctx.geminiOwnersRepo?.getOwner?.(envId) ?? null
             return geminiProxyFor(ctx.proxyPool, proxyId, { ownerUserId })
           },
           resolveGeminiProxyEgressOptions: (proxyId, envId) => {
-            const ownerUserId = ctx.geminiOwnersRepo?.getOwner?.(envId) ?? null
+            const ownerUserId = geminiOwnerMap?.get?.(envId) ?? ctx.geminiOwnersRepo?.getOwner?.(envId) ?? null
             return geminiProxyEgressOptionsFor(ctx.proxyPool, proxyId, { ownerUserId })
           },
           apiEndpointStore: ctx.apiEndpointStore,
@@ -10515,6 +10935,33 @@ export function createPanelHandler(ctx) {
         const model = /^[a-z0-9][a-z0-9._:/\[\]-]{0,127}$/i.test(rawModel) ? rawModel : 'claude-sonnet-5-5'
         return json(res, 200, panel.ok({ vars: personaPreviewVars({ timezone, model }) }))
       }
+      // POST /api/panel/anthropic/brand-sanitizer/preview — admin-only read-only Dry-Run preview (never mutates routingConfig)
+      if (req.method === 'POST' && p === '/api/panel/anthropic/brand-sanitizer/preview') {
+        const body = await readBody(req, 512 * 1024).catch(() => null)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: 'invalid_request',
+              message: '预览请求体必须是 JSON 对象',
+            },
+          })
+        }
+        try {
+          const result = previewAnthropicBrandSanitizer(body, ctx.routingConfig || {})
+          return json(res, 200, panel.ok(result))
+        } catch (err) {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: err?.code || 'invalid_anthropic_brand_sanitizer',
+              message: err?.message || '预览参数无效',
+            },
+          })
+        }
+      }
       // PUT /api/panel/routing
       if (req.method === 'PUT' && p === '/api/panel/routing') {
         const body = await readBody(req, cfg.limits.max_body_bytes)
@@ -10565,16 +11012,16 @@ export function createPanelHandler(ctx) {
         try {
           dashboard = getCacheRuntime()?.dashboard || null
         } catch {}
-        const payload =
-          dashboard && typeof dashboard.getOrSetSWR === 'function'
-            ? await dashboard.getOrSetSWR(
-                'panel',
-                { ep: 'refusal-guards', scope: cacheScopeOf(resolvePanelDb()) },
-                load,
-                { freshTtlMs: 10_000, ttlMs: 30_000, bypass },
-              )
-            : await load()
-        return sendCachedJson(req, res, 200, payload)
+        if (dashboard && typeof dashboard.getOrSetSWRWithMeta === 'function') {
+          const entry = await dashboard.getOrSetSWRWithMeta(
+            'panel',
+            { ep: 'refusal-guards', scope: cacheScopeOf(resolvePanelDb()) },
+            load,
+            { freshTtlMs: 10_000, ttlMs: 30_000, bypass },
+          )
+          return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
+        }
+        return sendCachedJson(req, res, 200, await load())
       }
       if (req.method === 'PUT' && p === '/api/panel/refusal-guards') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -10702,19 +11149,19 @@ export function createPanelHandler(ctx) {
         try {
           dashboard = getCacheRuntime()?.dashboard || null
         } catch {}
-        const payload =
-          dashboard && typeof dashboard.getOrSetSWR === 'function'
-            ? await dashboard.getOrSetSWR(
-                'panel',
-                {
-                  ep: 'protocol-entry',
-                  scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
-                },
-                load,
-                { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
-              )
-            : await load()
-        return sendCachedJson(req, res, 200, payload)
+        if (dashboard && typeof dashboard.getOrSetSWRWithMeta === 'function') {
+          const entry = await dashboard.getOrSetSWRWithMeta(
+            'panel',
+            {
+              ep: 'protocol-entry',
+              scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
+            },
+            load,
+            { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
+          )
+          return sendCachedJson(req, res, 200, entry.value, { etag: entry.etag, cacheStatus: entry.cacheStatus })
+        }
+        return sendCachedJson(req, res, 200, await load())
       }
       if (req.method === 'GET' && p === '/api/panel/jev-usage') {
         if (panelIdentity(req).role !== 'admin')
@@ -10758,7 +11205,7 @@ export function createPanelHandler(ctx) {
         )
       }
       if (req.method === 'GET' && p === '/api/panel/jev-intercept') {
-        return json(res, 200, panel.ok(jevInterceptSnapshot()))
+        return json(res, 200, panel.ok(await jevInterceptSnapshot()))
       }
       if (req.method === 'PUT' && p === '/api/panel/jev-intercept') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
@@ -10778,13 +11225,13 @@ export function createPanelHandler(ctx) {
           200,
           panel.ok({
             ...withJevEndpointStatus(patched.config),
-            account_scope: jevScopeInventory(patched.config.account_platform_plans),
+            account_scope: await jevScopeInventory(patched.config.account_platform_plans),
           }),
         )
       }
       if (req.method === 'POST' && p === '/api/panel/jev-intercept/models') {
         const body = await readBody(req, 8192).catch(() => ({}))
-        const current = jevInterceptSnapshot()
+        const current = await jevInterceptSnapshot()
         const baseUrl = String(body?.base_url || current.base_url || '').trim()
         const typedKey = String(body?.api_key || '').trim()
         const stored = readJevConfig((key, fallback) => new SettingsRepo().get(key, fallback))
@@ -10874,7 +11321,9 @@ export function createPanelHandler(ctx) {
           res,
           200,
           panel.ok(
-            ctx.notifyMonitor?.getStatus?.() || {
+            (typeof ctx.notifyMonitor?.getStatusAsync === 'function'
+              ? await ctx.notifyMonitor.getStatusAsync()
+              : ctx.notifyMonitor?.getStatus?.()) || {
               config: publicNotifyConfig(ctx.routingConfig.notify),
               snapshot: null,
             },
@@ -10883,7 +11332,9 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && p === '/api/panel/notify/efficiency') {
         const range = url.searchParams.get('range') || '24h'
-        const data = ctx.notifyMonitor?.getEfficiency?.(range) || {
+        const data = (typeof ctx.notifyMonitor?.getEfficiencyAsync === 'function'
+          ? await ctx.notifyMonitor.getEfficiencyAsync(range)
+          : ctx.notifyMonitor?.getEfficiency?.(range)) || {
           range,
           kpi: null,
           series: [],
@@ -10900,7 +11351,10 @@ export function createPanelHandler(ctx) {
         const channel = url.searchParams.get('channel') || ''
         const limit = Number(url.searchParams.get('limit') || 50)
         const cursor = url.searchParams.get('cursor') || ''
-        const data = ctx.notifyMonitor?.listDeliveries?.({ decision, category, channel, limit, cursor }) || {
+        const queryParams = { decision, category, channel, limit, cursor }
+        const data = (typeof ctx.notifyMonitor?.listDeliveriesAsync === 'function'
+          ? await ctx.notifyMonitor.listDeliveriesAsync(queryParams)
+          : ctx.notifyMonitor?.listDeliveries?.(queryParams)) || {
           items: [],
           next_cursor: null,
           has_more: false,
@@ -11038,6 +11492,28 @@ export function createPanelHandler(ctx) {
           nodes: clusterNodesOf(ctx),
         })
         if (ident.role !== 'admin') delete snap.config.dns_primary
+        const rawLimit = url.searchParams.get('limit')
+        const rawOffset = url.searchParams.get('offset')
+        const hasLimit = rawLimit != null && rawLimit.trim() !== ''
+        const hasOffset = rawOffset != null && rawOffset.trim() !== ''
+        if (hasLimit || hasOffset) {
+          const total = snap.proxies.length
+          const parsedOffset = hasOffset ? Number(rawOffset) : 0
+          const offset = Number.isFinite(parsedOffset) && parsedOffset > 0 ? Math.floor(parsedOffset) : 0
+          const parsedLimit = hasLimit ? Number(rawLimit) : total
+          const limit = hasLimit
+            ? Number.isFinite(parsedLimit) && parsedLimit >= 1
+              ? Math.min(1000, Math.floor(parsedLimit))
+              : 1
+            : Math.max(0, total - offset)
+          snap.proxies = snap.proxies.slice(offset, offset + limit)
+          snap.pagination = {
+            total,
+            limit,
+            offset,
+            has_more: offset + snap.proxies.length < total,
+          }
+        }
         return json(res, 200, panel.ok(snap))
       }
       if (req.method === 'POST' && p === '/api/panel/proxies/local') {
@@ -11129,13 +11605,14 @@ export function createPanelHandler(ctx) {
         return json(res, 200, panel.ok(result))
       }
       if (req.method === 'GET' && p === '/api/panel/proxies/config') {
-        const config = proxyPool.snapshot().config
+        const config = typeof proxyPool.getConfig === 'function' ? proxyPool.getConfig() : proxyPool.snapshot().config
         if (panelIdentity(req).role !== 'admin') delete config.dns_primary
         return json(res, 200, panel.ok(config))
       }
       if (req.method === 'PUT' && p === '/api/panel/proxies/config') {
         const body = await readBody(req, 64 * 1024)
-        const previousConfig = proxyPool.snapshot().config
+        const previousConfig =
+          typeof proxyPool.getConfig === 'function' ? proxyPool.getConfig() : proxyPool.snapshot().config
         const result = proxyPool.updateConfig(body)
         if (!result.ok)
           return json(res, 400, {
@@ -11151,7 +11628,8 @@ export function createPanelHandler(ctx) {
         const flipped = new Set(result.dns_disable_svcb_https_changed || [])
         if ((upstreamChanged || flipped.size) && egressEnabled() && process.env.KIN_CRS_MOCK !== '1') {
           const dnsUpstream = dnsUpstreamChain(result.config.dns_primary)
-          for (const proxy of proxyPool.snapshot().proxies) {
+          const poolProxies = proxyPool.snapshot().proxies
+          for (const proxy of poolProxies) {
             if (isLocalEgressProxy(proxy) || !proxy.bound_vm_ids?.length) continue
             if (!upstreamChanged && !flipped.has(proxy.id)) continue
             // dnsEmptyTypes is deliberately NOT passed: startProxyEgress reads
@@ -11161,6 +11639,23 @@ export function createPanelHandler(ctx) {
               dnsUpstream,
             })
             egress.push({ proxy_id: proxy.id, ok: r.ok, error: r.ok ? null : r.error })
+          }
+          const sharedId = sharedEgressId('')
+          const blockedEndpoints = new Set()
+          for (const proxy of poolProxies) {
+            if (proxy?.dns_disable_svcb_https !== true) continue
+            const endpoint = socksEndpoint(proxy.host, proxy.port)
+            if (endpoint) blockedEndpoints.add(endpoint)
+          }
+          const sharedReload = ctx.reloadSharedEgress || reloadSharedEgress
+          const r = await sharedReload(cfg.paths.project, {
+            nodeId: '',
+            dnsUpstream,
+            resolveDnsEmptyTypes: (members) => sharedDnsEmptyTypes(members, blockedEndpoints),
+            ...(ctx.ensureSharedEgress ? { start: ctx.ensureSharedEgress } : {}),
+          })
+          if (!r?.skipped) {
+            egress.push({ proxy_id: sharedId, ok: r.ok, error: r.ok ? null : r.error })
           }
         }
         if (body.ipv6_enabled != null && process.env.KIN_CRS_MOCK !== '1') {
@@ -11452,7 +11947,10 @@ export function createPanelHandler(ctx) {
         const id = p.split('/')[4]
         const body = await readBody(req, 64 * 1024)
         const vmId = String(body.vm_id || '').trim()
-        const snap = proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
+        const snap =
+          typeof proxyPool.getById === 'function'
+            ? proxyPool.getById(id)
+            : proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
         const targets = vmId
           ? [vmId]
           : snap?.bound_vm_ids?.length
@@ -11478,7 +11976,10 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/proxies\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        const snap = proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
+        const snap =
+          typeof proxyPool.getById === 'function'
+            ? proxyPool.getById(id)
+            : proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
         const targets = snap?.bound_vm_ids?.length ? snap.bound_vm_ids : snap?.bound_vm_id ? [snap.bound_vm_id] : []
         const result = proxyPool.remove(id)
         if (!result.ok)
@@ -11539,7 +12040,7 @@ export function createPanelHandler(ctx) {
 
     // ---- intercept rules admin ----
     if (p === '/admin/intercept/rules') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       if (req.method === 'GET') {
         return json(res, 200, { rules: reloadRules() })
       }
@@ -11561,11 +12062,11 @@ export function createPanelHandler(ctx) {
     }
 
     if (req.method === 'GET' && p === '/admin/vm/oauth') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       return json(res, 200, await oauthStatusWithWorker())
     }
     if (req.method === 'POST' && p === '/admin/vm/oauth/refresh') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       const body = await readBody(req, 4096).catch(() => ({}))
       const id = String(body.vm_id || getActiveVmId(cfg.paths.project) || '').trim()
       const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
@@ -11584,13 +12085,13 @@ export function createPanelHandler(ctx) {
 
     // Claude CLI inference/update was removed; workers are built and deployed separately.
     if (req.method === 'GET' && p === '/admin/vm/claude-code/version') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       return json(res, 410, {
         error: { code: 'claude_cli_removed', message: 'Claude CLI runtime was replaced by the Go slot worker' },
       })
     }
     if (req.method === 'POST' && p === '/admin/vm/claude-code/update') {
-      if (!requireAuth(req, res)) return
+      if (!(await requireAuthAsync(req, res))) return
       return json(res, 410, {
         error: { code: 'claude_cli_removed', message: 'Build and roll out the Go slot worker instead' },
       })
@@ -11694,12 +12195,14 @@ async function readTelemetryUploadLogWithStatus(
   projectRoot,
   vm,
   routing = {},
-  { fetchKernelLog = fetchCragTelemetryLog } = {},
+  { fetchKernelLog = fetchCragTelemetryLog, health = rustKernelHealth, readAudit = readCragTelemetryAudit } = {},
 ) {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/.test(String(vm?.id || ''))) return { entries: [], status: null }
+  const exec = slotExec(projectRoot, vm)
+  let text = null
   if (mayRunLiveCragSlot(vm, routing)) {
     try {
-      const live = await fetchKernelLog(slotExec(projectRoot, vm), 2500)
+      const live = await fetchKernelLog(exec, 2500)
       if (live?.ok && Array.isArray(live.entries)) {
         const entries = live.entries.slice(-40).filter((line) => typeof line === 'string' && line.length > 0)
         return {
@@ -11708,8 +12211,16 @@ async function readTelemetryUploadLogWithStatus(
         }
       }
     } catch {}
+    try {
+      const observed = await health(exec, { timeoutMs: 2500 })
+      if (supportsCragTelemetryAudit(observed)) {
+        text = await readAudit(exec, 2500)
+      }
+    } catch {}
   }
-  const text = await slotHost(vm).telemetryLog(vm, path.join(projectRoot, 'vms', vm.id))
+  if (text == null) {
+    text = await slotHost(vm).telemetryLog(vm, path.join(projectRoot, 'vms', vm.id))
+  }
   const entries = String(text)
     .split(/\r?\n/)
     .filter(Boolean)

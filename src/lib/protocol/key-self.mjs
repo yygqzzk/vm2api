@@ -8,6 +8,7 @@
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
 import { createRateLimiter } from '../core/security.mjs'
 import { reportTimezone, zonedDayStartMs } from '../core/timezone.mjs'
+import { getDbEngine } from '../db/database.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 
 export const KEY_SELF_PATHS = new Set(['/v1/me/quota', '/v1/me/usage'])
@@ -56,7 +57,15 @@ function publicRecentRow(row) {
   }
 }
 
-export function createKeySelfHandler({ json, requireAuth, apiKeyStore, getUsageLogs, rate = SELF_RATE } = {}) {
+export function createKeySelfHandler({
+  json,
+  requireAuth,
+  requireAuthAsync,
+  apiKeyStore,
+  getUsageLogs,
+  rate = SELF_RATE,
+} = {}) {
+  const authFn = typeof requireAuthAsync === 'function' ? requireAuthAsync : requireAuth
   const allow = createRateLimiter(rate)
   const retryAfter = String(Math.max(1, Math.ceil(1 / (Number(rate.refillPerSec) || 1))))
 
@@ -64,8 +73,16 @@ export function createKeySelfHandler({ json, requireAuth, apiKeyStore, getUsageL
     return json(res, err.status, err.body)
   }
 
-  // Same read-only worker pool as the panel log scans; the main-thread repo is the fallback.
+  // On PostgreSQL read directly via native async pgPool (0 PgSyncDb / worker hops);
+  // on SQLite use the read-only worker pool without touching main-thread getUsageLogs().
   async function read(method, args) {
+    if (getDbEngine() === 'postgres') {
+      const repo = getUsageLogs()
+      const asyncMethod = `${method}Async`
+      if (repo && typeof repo[asyncMethod] === 'function') {
+        return await repo[asyncMethod](args)
+      }
+    }
     if (usagePoolEnabled()) {
       try {
         return await usageRead({ kind: 'repo', method, args: [args] })
@@ -76,9 +93,9 @@ export function createKeySelfHandler({ json, requireAuth, apiKeyStore, getUsageL
     return getUsageLogs()[method](args)
   }
 
-  function authorize(req, res) {
+  async function authorize(req, res) {
     // Skip the key gate: expired / exhausted keys must still read why they are refused.
-    if (!requireAuth(req, res, { keyGate: false })) return null
+    if (!(await authFn(req, res, { keyGate: false }))) return null
     const rec = req.apiKeyKind === 'managed' ? req.apiKeyRecord : null
     if (!rec) {
       fail(
@@ -121,7 +138,7 @@ export function createKeySelfHandler({ json, requireAuth, apiKeyStore, getUsageL
   }
 
   return async function handleKeySelf(req, res, url, now = Date.now()) {
-    const rec = authorize(req, res)
+    const rec = await authorize(req, res)
     if (!rec) return
     if (url.pathname === '/v1/me/quota') {
       return json(res, 200, {

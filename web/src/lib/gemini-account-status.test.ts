@@ -7,6 +7,7 @@ import {
   geminiAccountStatus,
   geminiAuthorizationLabel,
   geminiEligibilityNotice,
+  geminiGoogleAccountBadge,
   geminiHostBlocker,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
@@ -86,7 +87,7 @@ describe('Gemini account presentation', () => {
         tone: { cls: 'none', text: '待验证' },
         modelsLabel: '已发现 1 个模型',
       })
-      expect(geminiInferenceLabel(environment)).toBe('尚无宿主推理记录')
+      expect(geminiInferenceLabel(environment)).toBe('尚无测试或推理记录')
       expect(accountUsable(slot(environment))).toBe(false)
     }
   })
@@ -201,10 +202,10 @@ describe('Gemini account presentation', () => {
   })
 
   it.each([
-    ['running', 'available', '宿主推理进行中', '宿主推理进行中'],
-    ['completed', 'available', '上次宿主推理成功', '可用'],
-    ['failed', 'available', '上次宿主推理失败', '上次宿主推理失败'],
-    ['cancelled', 'available', '上次宿主推理已取消', '待验证'],
+    ['running', 'available', '连通推理进行中', '连通推理进行中'],
+    ['completed', 'available', '最近连通测试通过', '可用'],
+    ['failed', 'available', '最近连通测试失败', '最近连通测试失败'],
+    ['cancelled', 'available', '最近连通测试已取消', '待验证'],
   ] as const)(
     'projects %s as %s with scoped evidence',
     (state, group, text, toneText) => {
@@ -234,18 +235,18 @@ describe('Gemini account presentation', () => {
     })
     expect(accountStatus(failed)).toMatchObject({
       cls: 'caution',
-      text: '上次宿主推理失败',
+      text: '最近连通测试失败',
     })
     expect(vmCredDead(failed)).toBe(false)
     expect(
       vmCredDead(slot({ ...candidate, auth_state: 'reauth_required' }))
     ).toBe(true)
     expect(geminiInferenceErrorLabel('gemini_location_unsupported')).toBe(
-      'Google 403：地区或账号受限'
+      'Google 403：地区不受支持或账号受限'
     )
     expect(
       geminiInferenceErrorLabel('gemini_account_verification_required')
-    ).toBe('Google 账号需先完成浏览器验证')
+    ).toBe('Google 账号需完成身份验证')
     expect(geminiInferenceErrorLabel('gemini_account_ineligible')).toBe(
       'Google 账号不符合资格或可能已停用'
     )
@@ -253,19 +254,19 @@ describe('Gemini account presentation', () => {
       '未绑定 CRAGGemini 订阅席位'
     )
     expect(geminiInferenceErrorLabel('gemini_native_worker_unavailable')).toBe(
-      'CRAGGemini 常驻内核不可用'
+      'CRAGGemini 常驻内核未就绪'
     )
     expect(geminiInferenceErrorLabel('gemini_authorization_unavailable')).toBe(
       'Google 授权服务暂不可用'
     )
     expect(geminiInferenceErrorLabel('gemini_native_tty_unavailable')).toBe(
-      '宿主机虚拟终端资源耗尽'
+      '宿主机虚拟终端资源不足'
     )
     expect(geminiInferenceErrorLabel('gemini_native_bridge_timeout')).toBe(
-      'CRAGGemini 桥接握手超时'
+      'CRAGGemini 通道握手超时'
     )
     expect(geminiInferenceErrorLabel('gemini_inference_start_failed')).toBe(
-      '本地推理进程启动失败'
+      '本地运行进程启动失败'
     )
     expect(geminiInferenceErrorLabel('gemini_host_unavailable')).toBe(
       'Gemini 宿主服务暂不可用'
@@ -296,10 +297,10 @@ describe('Gemini account presentation', () => {
       '上游请求失败'
     )
     expect(geminiInferenceErrorLabel('gemini_upstream_unavailable')).toBe(
-      '上游服务暂时不可用（503）'
+      'Google 上游暂时不可用（503）'
     )
     expect(geminiInferenceErrorLabel('gemini_pool_overloaded')).toBe(
-      '号池高负载（全部账号不可调度）'
+      'Google 号池暂无可用账号（429）'
     )
     expect(geminiInferenceErrorLabel('raw upstream failure or secret')).toBe(
       '未知原因'
@@ -340,7 +341,7 @@ describe('Gemini account presentation', () => {
       cls: 'none',
       text: '待验证',
     })
-    expect(geminiInferenceLabel(rebound)).toBe('尚无宿主推理记录')
+    expect(geminiInferenceLabel(rebound)).toBe('尚无测试或推理记录')
     expect(accountUsable(verified)).toBe(false)
     const claude: Vm = { id: 'vm-01', has_token: true }
     const codex: Vm = { id: 'vm-02', platform: 'openai', has_token: true }
@@ -580,7 +581,7 @@ describe('Gemini account presentation', () => {
 describe('gemini_native_config_invalid status copy', () => {
   it('renders dedicated label and alignment action', () => {
     expect(geminiInferenceErrorLabel('gemini_native_config_invalid')).toBe(
-      'CRAGGemini 配置被载荷拒绝'
+      'CRAGGemini 配置校验未通过'
     )
     expect(
       geminiInferenceErrorAction('gemini_native_config_invalid')
@@ -1019,7 +1020,81 @@ it('does not mark account unavailable on retryable proxy/timeout inference error
   expect(geminiUnschedulableLabel('account_suspended')).toContain('封禁')
   expect(geminiUnschedulableLabel('account_tos_disabled')).toContain('服务条款')
   expect(geminiUnschedulableLabel('permanent_ban')).toContain('永久封禁')
+  expect(geminiUnschedulableLabel('verification_required')).toBe('需验证')
   expect(geminiUnschedulableLabel('quota_exhausted_paused')).toContain(
     '配额耗尽'
   )
+})
+
+describe('geminiGoogleAccountBadge and verification/ban blocking', () => {
+  it('returns 需验证 badge with sanitized Google validation link and marks unavailable', () => {
+    const env: Environment = {
+      ...candidate,
+      schedulable: false,
+      google_account_status: 'verification_required',
+      validation_url: 'https://accounts.google.com/v3/signin/challenge?id=xyz',
+      unschedulable: {
+        reason: 'verification_required',
+        detail: '需要浏览器验证',
+        upstream_reason: 'VALIDATION_REQUIRED',
+        validation_url:
+          'https://accounts.google.com/v3/signin/challenge?id=xyz',
+      },
+    }
+    const badge = geminiGoogleAccountBadge(env)
+    expect(badge?.kind).toBe('verification_required')
+    expect(badge?.label).toBe('需验证')
+    expect(badge?.url).toBe(
+      'https://accounts.google.com/v3/signin/challenge?id=xyz'
+    )
+    expect(badge?.urlLabel).toBe('去验证')
+
+    const status = geminiAccountStatus(env)
+    expect(status.group).toBe('unavailable')
+    expect(status.tone.text).toBe('需验证')
+
+    const slot = geminiSlot(env)
+    expect(slot.schedule_state).toBe('unschedulable')
+
+    // Reject untrusted phishing URLs
+    const evilBadge = geminiGoogleAccountBadge({
+      ...env,
+      validation_url: 'https://evil.example/phish',
+      unschedulable: {
+        reason: 'verification_required',
+        validation_url: 'https://evil.example/phish',
+      },
+    })
+    expect(evilBadge?.kind).toBe('verification_required')
+    expect(evilBadge?.url).toBeNull()
+  })
+
+  it('returns 已封禁 badge with sanitized appeal link and TOS detail and marks unavailable', () => {
+    const tosDetail =
+      'Google 因违反服务条款已停用该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交复核或更换其他健康账号 (gemini_account_ineligible)'
+    const env: Environment = {
+      ...candidate,
+      schedulable: false,
+      google_account_status: 'banned',
+      appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      unschedulable: {
+        reason: 'account_tos_disabled',
+        detail: tosDetail,
+        upstream_reason: 'TOS_VIOLATION',
+        appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      },
+    }
+    const badge = geminiGoogleAccountBadge(env)
+    expect(badge?.kind).toBe('banned')
+    expect(badge?.label).toBe('已封禁')
+    expect(badge?.url).toBe('https://forms.gle/hGzM9MEUv2azZsrb9')
+    expect(badge?.urlLabel).toBe('申诉')
+    expect(badge?.title).toContain('403 TOS_VIOLATION')
+
+    const status = geminiAccountStatus(env)
+    expect(status.group).toBe('unavailable')
+
+    const okEnv: Environment = { ...candidate, schedulable: true }
+    expect(geminiGoogleAccountBadge(okEnv)).toBeNull()
+  })
 })

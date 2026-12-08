@@ -1,24 +1,29 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { AFO_BACKEND_MODE_KEY, AfoBackendModeStore } from '../../src/lib/afo/backend-mode.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { powerOnSlot } from '../../src/lib/vm/slot-recovery.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 
-function fixture(t, { fallback }) {
+async function fixture(t, { fallback }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-owned-proxy-'))
-  const db = openDatabase({ dbPath: ':memory:' })
+  const fixture = await openTestDatabase({ global: true })
+  const { db } = fixture
   new SettingsRepo(db).set(AFO_BACKEND_MODE_KEY, { allow_platform_proxy_fallback: fallback })
   const pool = new ProxyPool({ db, geoLookup: async () => ({ ok: false, error: 'offline' }) })
   pool.updateConfig({ enabled: false })
-  t.after(() => {
+  t.after(async () => {
     pool.stopScheduler()
-    closeDatabase()
+    try {
+      await pool.flush()
+    } finally {
+      await fixture.close()
+    }
     fs.rmSync(root, { recursive: true, force: true })
   })
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
@@ -36,7 +41,7 @@ function fixture(t, { fallback }) {
 }
 
 test('starting an owned slot without an exit never takes a platform proxy', async (t) => {
-  const { pool, start } = fixture(t, { fallback: false })
+  const { pool, start } = await fixture(t, { fallback: false })
   pool.importLines('192.0.2.1:1080')
 
   const refused = await start('vm-owned', 'supplier-1')
@@ -50,7 +55,7 @@ test('starting an owned slot without an exit never takes a platform proxy', asyn
 })
 
 test('platform slots and an enabled fallback still draw from the platform pool', async (t) => {
-  const { pool, start } = fixture(t, { fallback: true })
+  const { pool, start } = await fixture(t, { fallback: true })
   const platform = pool.importLines('192.0.2.1:1080').items[0].id
   assert.equal((await start('vm-platform', null)).ok, true)
   assert.equal((await start('vm-owned', 'supplier-1')).ok, true)
@@ -59,7 +64,7 @@ test('platform slots and an enabled fallback still draw from the platform pool',
 })
 
 test('resetting an owned slot without an exit never takes a platform proxy', async (t) => {
-  const { root, pool } = fixture(t, { fallback: false })
+  const { root, pool } = await fixture(t, { fallback: false })
   pool.importLines('192.0.2.1:1080')
   const id = 'vm-owned'
   fs.writeFileSync(
@@ -90,7 +95,7 @@ test('resetting an owned slot without an exit never takes a platform proxy', asy
 
 test('start and recover follow the fallback policy configured on the panel handler', async (t) => {
   // The process-wide setting allows the fallback; the handler's own store does not.
-  const { root, pool } = fixture(t, { fallback: true })
+  const { root, pool } = await fixture(t, { fallback: true })
   pool.importLines('192.0.2.1:1080')
   const id = 'vm-owned'
   fs.writeFileSync(

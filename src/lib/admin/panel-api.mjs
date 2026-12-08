@@ -13,6 +13,7 @@ import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { getGeminiWafCatalog } from '../gemini/waf-prompt-sanitizer.mjs'
+import { getAnthropicBrandCatalog, normalizeAnthropicRouting } from '../protocol/anthropic-brand-sanitizer.mjs'
 import {
   CRAGGEMINI_PERSONA_PRESETS,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
@@ -65,7 +66,13 @@ import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { pickScheduleFields, projectTwoStateStatus } from '../pool/schedule-state.mjs'
 import { warmupSummary } from '../pool/account-warmup.mjs'
 import { socksProxyFamily, normalizeSocksHost } from '../vm/socks-address.mjs'
-import { accountTierKey, isNearLimit, normalizeTiers, resolveTierPolicy } from '../pool/quota-tiers.mjs'
+import {
+  accountTierKey,
+  isNearLimit,
+  normalizeTiers,
+  resolveTierPolicy,
+  syncTierConcurrencyIfInherited,
+} from '../pool/quota-tiers.mjs'
 import { isOrganizationDisabledUsageResult } from '../pool/upstream-error-policy.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { applyVmQuotaConfig, applyVmQuotaPolicy, vmQuotaOverrideOf, vmQuotaView } from '../pool/vm-quota-override.mjs'
@@ -144,6 +151,7 @@ import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
 import { readComputerProfile, sanitizeComputerProfileForApi } from '../identity/unified-identity.mjs'
 import {
+  telemetryAuditRetentionDays,
   telemetryDefaultEnabled,
   telemetryDisableNonessentialTraffic,
   telemetryUploadInterval,
@@ -374,14 +382,7 @@ export function publicPhysicalFeatures(vm) {
 }
 
 /** Clear runtime cooldown, leftover /usage 429 flag, and sticky pins for a slot. */
-export function clearVmCooldown({
-  cfg,
-  accountQuota,
-  stickyRouter: _stickyRouter = null,
-  poolScheduler = null,
-  schedulerRuntime = null,
-  id,
-} = {}) {
+export function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, schedulerRuntime = null, id } = {}) {
   const vm = getVm(cfg?.paths?.project, id)
   if (!vm) {
     return fail(
@@ -939,7 +940,6 @@ async function prefetchCodexObservabilityAsync(vms = [], { fresh = false } = {})
 export async function buildDashboard({
   cfg,
   accountQuota,
-  stickyRouter: _stickyRouter = null,
   routingConfig,
   stats,
   requestLog = null,
@@ -971,7 +971,7 @@ export async function buildDashboard({
     includeSessions: false,
   })
   const [liveById, snap, codexObs, liveSnap] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed),
+    collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false }),
     typeof accountQuota?.snapshotAsync === 'function'
       ? accountQuota.snapshotAsync({ fresh: bypass })
       : accountQuota.snapshot(),
@@ -1098,6 +1098,11 @@ export async function buildDashboard({
     db_totals: dbTotals,
     billing,
     ops: opsWindow,
+    ...(Array.isArray(requestLog?.mutedErrorClasses ?? requestLog?.snapshot?.()?.muted_error_classes)
+      ? {
+          muted_error_classes: (requestLog?.mutedErrorClasses ?? requestLog?.snapshot?.()?.muted_error_classes).slice(),
+        }
+      : {}),
   })
 }
 
@@ -1127,10 +1132,16 @@ export async function buildVmList({
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = filterVmsForPanel(listVms(cfg.paths.project, routingConfig), { role, userId: ownerUserId })
-  const [liveById, snap, codexObs] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed),
+  const [liveById, snap, codexObs, slotIdentityById, lifecycleById] = await Promise.all([
+    collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
+    typeof slotRegistry?.prefetchSlotIdentitiesAsync === 'function'
+      ? Promise.resolve(slotRegistry.prefetchSlotIdentitiesAsync(listed, { force: Boolean(bypass) })).catch(() => null)
+      : null,
+    typeof lifecycleTracker?.prefetchSlotLifecycleSummariesAsync === 'function'
+      ? Promise.resolve(lifecycleTracker.prefetchSlotLifecycleSummariesAsync(listed)).catch(() => null)
+      : null,
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const supplierById = supplierTagStore?.mapFor?.('vm') || null
@@ -1157,8 +1168,14 @@ export async function buildVmList({
       codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
       dailySessionGate,
-      slotIdentity: slotRegistry?.resolveSlotIdentity?.(v.id) || null,
-      credentialLifecycle: lifecycleTracker ? (lifecycleTracker.getSlotLifecycleSummary?.(v.id) ?? null) : undefined,
+      slotIdentity: slotIdentityById
+        ? (slotIdentityById.get(v.id) ?? null)
+        : slotRegistry?.resolveSlotIdentity?.(v.id) || null,
+      credentialLifecycle: lifecycleTracker
+        ? lifecycleById
+          ? (lifecycleById.get(v.id) ?? null)
+          : (lifecycleTracker.getSlotLifecycleSummary?.(v.id) ?? null)
+        : undefined,
     }),
   )
   const accounts = snap?.accounts || []
@@ -1226,7 +1243,7 @@ export async function buildVmDetail({
   const poolSnap = snapshotPool(proxyPool)
   const listed = [summarizeVm(vm, cfg.paths.project, routingConfig)]
   const [liveById, snap, codexObs, lcDetail] = await Promise.all([
-    collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0 }),
+    collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0, mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
     lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
@@ -1260,9 +1277,27 @@ export async function buildVmDetail({
     credentialHistory: lcDetail ? lcDetail.credential_history : lifecycleTracker ? [] : undefined,
   })
   const acc = findAccount(accountQuota, summary, snap)
+  const billingVms = (() => {
+    try {
+      const fleet = listVms(cfg.paths.project, routingConfig)
+      if (!Array.isArray(fleet) || fleet.length === 0) return [summary]
+      let replaced = false
+      const mapped = fleet.map((item) => {
+        if (item.id === summary.id) {
+          replaced = true
+          return summary
+        }
+        return item
+      })
+      if (!replaced) mapped.push(summary)
+      return mapped
+    } catch {
+      return [summary]
+    }
+  })()
   const billing = await (async () => {
     try {
-      return await panelBillingStatsAsync(requestLog, accountQuota, [summary], snap, { bypass })
+      return await panelBillingStatsAsync(requestLog, accountQuota, billingVms, snap, { bypass })
     } catch {
       return null
     }
@@ -1563,6 +1598,7 @@ export async function buildProbeOne({
   slotRegistry = null,
   lifecycleTracker = null,
   includeResetCreditDetails = true,
+  applyVmConcurrency = null,
 } = {}) {
   const vm = getVm(cfg.paths.project, id)
   if (!vm) {
@@ -1820,11 +1856,14 @@ export async function buildProbeOne({
     (completeUsage && ['pro', 'max'].includes(result.account_tier)
       ? guardUsageTier(result.account_tier, rateLimitTier)
       : inferredTier)
+  let persistedTier = null
   if (profile) {
+    persistedTier = profile.account_tier
     accountQuota.setAccountTier(accountId, profile.account_tier, { source: 'profile' })
     persistAccountTier(cfg.paths.project, id, profile.account_tier, { source: 'profile' })
   } else if (completeUsage && (result.account_tier === 'pro' || result.account_tier === 'max')) {
     const usageTier = guardUsageTier(result.account_tier, rateLimitTier)
+    persistedTier = usageTier
     accountQuota.setAccountTier(accountId, usageTier, { source: 'usage' })
     persistAccountTier(cfg.paths.project, id, usageTier, { source: 'usage' })
   } else if (
@@ -1832,12 +1871,26 @@ export async function buildProbeOne({
     (result.usage_has_fable != null || result.seven_day_oi) &&
     (tier === 'pro' || tier === 'max')
   ) {
+    persistedTier = tier
     accountQuota.setAccountTier(accountId, tier, { source: 'usage' })
     persistAccountTier(cfg.paths.project, id, tier, { source: 'usage' })
   }
-  // The org-refusal park above rewrote vm.json; re-read so the probe response
-  // does not report the just-parked slot as still schedulable.
-  const vmFresh = organizationDisabledProbe(result) ? getVm(cfg.paths.project, id) : null
+  let syncedConcurrency = false
+  if (persistedTier) {
+    try {
+      syncedConcurrency = syncTierConcurrencyIfInherited({
+        vm: getVm(cfg.paths.project, id) || vm,
+        vmId: id,
+        tier: persistedTier,
+        routingConfig,
+        accountQuota,
+        applyVmConcurrency,
+      })
+    } catch {}
+  }
+  // The org-refusal park above (or tier concurrency sync) rewrote vm.json;
+  // re-read so the probe response reflects the updated slot state.
+  const vmFresh = organizationDisabledProbe(result) || syncedConcurrency ? getVm(cfg.paths.project, id) : null
   const vmView = vmFresh || vm
   const availability = evaluateAccount({
     vm: vmView,
@@ -1860,7 +1913,14 @@ export async function buildProbeOne({
         ),
         vmQuotaOverrideOf(vm),
       ),
-      ...gatePolicyFields(applyVmQuotaConfig(accountQuota?.config || {}, vmQuotaOverrideOf(vm))),
+      ...(() => {
+        const vmQ = applyVmQuotaConfig(accountQuota?.config || {}, vmQuotaOverrideOf(vm))
+        return {
+          ...gatePolicyFields(vmQ),
+          block_on_5h: vmQ.block_on_5h !== false,
+          block_on_7d: vmQ.block_on_7d !== false,
+        }
+      })(),
     },
   })
   const data = {
@@ -1941,11 +2001,18 @@ export async function buildProbeOne({
   return ok(data)
 }
 
-export async function buildProbeAll({ cfg, accountQuota, hop = true, force = true, routingConfig = {} } = {}) {
+export async function buildProbeAll({
+  cfg,
+  accountQuota,
+  hop = true,
+  force = true,
+  routingConfig = {},
+  applyVmConcurrency = null,
+} = {}) {
   const vms = listVms(cfg.paths.project, routingConfig)
   const items = []
   for (const s of vms) {
-    const one = await buildProbeOne({ cfg, accountQuota, id: s.id, hop, force, routingConfig })
+    const one = await buildProbeOne({ cfg, accountQuota, id: s.id, hop, force, routingConfig, applyVmConcurrency })
     if (one.ok === false || one.status) {
       const err = one.body?.error || one
       items.push({ vm_id: s.id, ok: false, error: err?.message || err?.code || String(err || 'probe_failed') })
@@ -2095,12 +2162,7 @@ function presentInference(inference) {
   return out
 }
 
-export async function buildRouting({
-  routingConfig,
-  stickyRouter: _stickyRouter = null,
-  schedulerRuntime = null,
-  poolScheduler = null,
-} = {}) {
+export async function buildRouting({ routingConfig, schedulerRuntime = null, poolScheduler = null } = {}) {
   const tiers = normalizeTiers(routingConfig?.tiers, routingConfig?.quota, routingConfig?.concurrency)
   const sessions = await readStickyStatsAsync({
     schedulerRuntime,
@@ -2126,6 +2188,8 @@ export async function buildRouting({
     codex: normalizeCodexRouting(routingConfig?.codex),
     gemini: normalizeGeminiRouting(routingConfig?.gemini),
     gemini_waf_catalog: getGeminiWafCatalog(),
+    anthropic: normalizeAnthropicRouting(routingConfig?.anthropic),
+    anthropic_brand_catalog: getAnthropicBrandCatalog(),
     official_cc: normalizeOfficialCcConfig(routingConfig?.official_cc),
     oauth: { captcha_solver: publicCaptchaSolverConfig(routingConfig?.oauth?.captcha_solver) },
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),
@@ -2135,6 +2199,7 @@ export async function buildRouting({
     notify: publicNotifyConfig(routingConfig?.notify),
     vm: normalizeVmConfig(routingConfig?.vm),
     telemetry: {
+      audit_retention_days: telemetryAuditRetentionDays(routingConfig),
       upload_interval_seconds: telemetryUploadInterval(routingConfig),
       default_enabled: telemetryDefaultEnabled(routingConfig),
       disable_nonessential_traffic: telemetryDisableNonessentialTraffic(routingConfig),
@@ -2164,7 +2229,7 @@ export async function snapshotAccountPool({
   const [liveById, snap, codexObs, liveSnap] = await Promise.all([
     (async () => {
       try {
-        return await collectLivePanelCredentials(cfg.paths.project, listed)
+        return await collectLivePanelCredentials(cfg.paths.project, listed, { mirror: false })
       } catch {
         return null
       }
@@ -2561,7 +2626,12 @@ function enrichVm(v, accountQuota, active, extras = {}) {
       )
   const policy = isCodex
     ? openAIGlobalPolicy
-    : { ...applyVmQuotaPolicy(inheritedPolicy, quotaOverride), ...gatePolicyFields(vmQuotaConfig) }
+    : {
+        ...applyVmQuotaPolicy(inheritedPolicy, quotaOverride),
+        ...gatePolicyFields(vmQuotaConfig),
+        block_on_5h: vmQuotaConfig.block_on_5h !== false,
+        block_on_7d: vmQuotaConfig.block_on_7d !== false,
+      }
   const safety = Number(policy.limit_5h ?? policy.safety_ratio ?? 0.85)
   const weeklySafety = Number(policy.limit_7d ?? policy.weekly_safety_ratio ?? 0.8)
   const quotaGate = quotaGateOf(policy)
