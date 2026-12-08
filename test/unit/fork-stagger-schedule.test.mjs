@@ -1449,3 +1449,63 @@ test('evaluateTestAdmission and StaggerTestScheduler skip OAuth-revoked and paus
   assert.equal(pausedRecs.items[0].verdict, 'skipped')
   assert.equal(pausedRecs.items[0].skip_reason, 'vm_offline')
 })
+
+test('evaluateTestAdmission allows test_schedule_hold recovery when Rust liveNode reports schedulable_false, while blocking real unschedulable/cooldowns', () => {
+  const now = Date.parse('2026-12-08T04:00:00.000Z')
+  const holdVm = {
+    id: 'vm-hold-rust',
+    platform: 'openai',
+    status: 'running',
+    schedulable: false,
+    test_schedule_hold: { token: 'hold-tok', at: '2026-12-08T03:00:00.000Z' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: { scheme: 'socks5', host: '127.0.0.1', port: 1080 },
+  }
+
+  assert.equal(
+    evaluateTestAdmission({
+      vm: holdVm,
+      model: 'gpt-6.1-sol',
+      now,
+      liveNode: { schedulable: false, unschedulable_reason: 'schedulable_false' },
+      allowTestHold: true,
+    }).runnable,
+    true,
+  )
+
+  const noHoldGate = evaluateTestAdmission({
+    vm: { ...holdVm, test_schedule_hold: null },
+    model: 'gpt-6.1-sol',
+    now,
+    liveNode: { schedulable: false, unschedulable_reason: 'schedulable_false' },
+    allowTestHold: true,
+  })
+  assert.equal(noHoldGate.runnable, false)
+  assert.equal(noHoldGate.reason, 'unschedulable:schedulable_false')
+
+  const realRevokedGate = evaluateTestAdmission({
+    vm: holdVm,
+    model: 'gpt-6.1-sol',
+    now,
+    liveNode: { schedulable: false, unschedulable_reason: 'oauth_revoked' },
+    allowTestHold: true,
+  })
+  assert.equal(realRevokedGate.runnable, false)
+  assert.equal(realRevokedGate.reason, 'unschedulable:oauth_revoked')
+
+  const cooledHoldGate = evaluateTestAdmission({
+    vm: holdVm,
+    model: 'gpt-6.1-sol',
+    now,
+    liveNode: {
+      schedulable: false,
+      unschedulable_reason: 'schedulable_false',
+      in_cooldown: true,
+      cooldown_until_ms: now + 60_000,
+    },
+    allowTestHold: true,
+  })
+  assert.equal(cooledHoldGate.runnable, false)
+  assert.equal(cooledHoldGate.deferred, true)
+  assert.equal(cooledHoldGate.reason, 'node_cooldown')
+})

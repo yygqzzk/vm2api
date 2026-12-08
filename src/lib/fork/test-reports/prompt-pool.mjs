@@ -149,6 +149,59 @@ export function solveTactileSame3(L, R) {
   return best
 }
 
+function solveTactileAdaptive(L, R, isWin) {
+  const n = L.length - 1
+  const totalL = L.reduce((a, b) => a + b, 0)
+  const totalR = R.reduce((a, b) => a + b, 0)
+  const cap = (arr, mask) => {
+    let s = arr[n]
+    for (let i = 0; i < n; i++) if ((mask >> i) & 1) s += arr[i]
+    return s
+  }
+  const memo = new Map()
+  function solve(mL, kL, mR, kR) {
+    if (isWin(mL, mR)) return kL + kR
+    const key = `${mL},${kL},${mR},${kR}`
+    if (memo.has(key)) return memo.get(key)
+    let best = Number.POSITIVE_INFINITY
+    const nextKL = cap(L, mL) + 1
+    if (nextKL <= totalL) {
+      let worst = 0
+      for (let i = 0; i < n; i++) {
+        if (!((mL >> i) & 1) && L[i] > 0) {
+          worst = Math.max(worst, solve(mL | (1 << i), nextKL, mR, kR))
+        }
+      }
+      best = Math.min(best, worst)
+    }
+    const nextKR = cap(R, mR) + 1
+    if (nextKR <= totalR) {
+      let worst = 0
+      for (let i = 0; i < n; i++) {
+        if (!((mR >> i) & 1) && R[i] > 0) {
+          worst = Math.max(worst, solve(mL, kL, mR | (1 << i), nextKR))
+        }
+      }
+      best = Math.min(best, worst)
+    }
+    memo.set(key, best)
+    return best
+  }
+  return solve(0, 0, 0, 0)
+}
+
+export function solveTactileCrossAdaptive({ a1, b1, c1, a2, b2, c2 }) {
+  return solveTactileAdaptive([a1, b1, c1], [a2, b2, c2], (mL, mR) => Boolean((mL & 1 && mR & 2) || (mL & 2 && mR & 1)))
+}
+
+export function solveTactileSame2Adaptive({ a1, b1, c1, a2, b2, c2 }) {
+  return solveTactileAdaptive([a1, b1, c1], [a2, b2, c2], (mL, mR) => (mL & mR) !== 0)
+}
+
+export function solveTactileSame3Adaptive(L, R) {
+  return solveTactileAdaptive(L, R, (mL, mR) => (mL & mR) !== 0)
+}
+
 const CROSS_THEMES = [
   {
     box: '布袋',
@@ -342,7 +395,7 @@ function buildTactileCrossQuestion(rng) {
   const theme = pickOne(rng, CROSS_THEMES)
   let counts = { a1: 7, b1: 9, c1: 8, a2: 7, b2: 6, c2: 4 }
   let answer = 21
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 600; i++) {
     const cand = {
       a1: randInt(rng, 6, 12),
       b1: randInt(rng, 6, 12),
@@ -352,8 +405,9 @@ function buildTactileCrossQuestion(rng) {
       c2: randInt(rng, 3, 7),
     }
     const opt = solveTactileCross(cand)
+    const adaptiveOpt = solveTactileCrossAdaptive(cand)
     const naive = Math.min(cand.a1 + cand.b1 + cand.c1 + cand.c2 + 1, cand.a2 + cand.b2 + cand.c2 + cand.c1 + 1)
-    if (naive - opt >= 5) {
+    if (opt === adaptiveOpt && naive - opt >= 5) {
       counts = cand
       answer = opt
       break
@@ -362,7 +416,7 @@ function buildTactileCrossQuestion(rng) {
   const [catA, catB, catC] = theme.cats
   const [s1, s2] = theme.shapes
   const prompt = [
-    `在一个不透明的${theme.box}中装有三种${theme.d1}的${theme.obj}，每种${theme.d1}都包含两种${theme.d2}（${s1}和${s2}，通过手感可以区分${theme.d2}）。已知各种${theme.d1}与对应${theme.d2}的${theme.obj}数量见下表。活动开始前需先确定拿取的总数，请问最少取出多少${theme.unit}${theme.obj}，才能确保手里同时拿到不同${theme.d2}的${catA}和${catB}${theme.obj}？（即同时拿到${s1}${catA}配${s2}${catB}，或${s1}${catB}配${s2}${catA}均符合条件）`,
+    `在一个不透明的${theme.box}中装有三种${theme.d1}的${theme.obj}，每种${theme.d1}都包含${s1}和${s2}两种${theme.d2}，且可以通过手感区分${theme.d2}。已知各种${theme.d1}与对应${theme.d2}的${theme.obj}数量见下表。活动开始前需先确定拿取的总数，请问最少取出多少${theme.unit}${theme.obj}，才能确保手里同时拿到不同${theme.d2}的${catA}和${catB}${theme.obj}？（即同时拿到${s1}${catA}配${s2}${catB}，或${s1}${catB}配${s2}${catA}均符合条件）`,
     `${catA} ${catB} ${catC}`,
     `${s1} ${counts.a1} ${counts.b1} ${counts.c1}`,
     `${s2} ${counts.a2} ${counts.b2} ${counts.c2}`,
@@ -375,7 +429,7 @@ function buildTactileSame2Question(rng) {
   const theme = pickOne(rng, SAME2_THEMES)
   let counts = { a1: 8, b1: 9, c1: 6, a2: 6, b2: 7, c2: 4 }
   let answer = solveTactileSame2(counts)
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 600; i++) {
     const cand = {
       a1: randInt(rng, 6, 12),
       b1: randInt(rng, 6, 12),
@@ -385,8 +439,9 @@ function buildTactileSame2Question(rng) {
       c2: randInt(rng, 3, 7),
     }
     const opt = solveTactileSame2(cand)
+    const adaptiveOpt = solveTactileSame2Adaptive(cand)
     const naive = Math.min(cand.a1 + cand.b1 + cand.c1 + cand.c2 + 1, cand.a2 + cand.b2 + cand.c2 + cand.c1 + 1)
-    if (naive - opt >= 5) {
+    if (opt === adaptiveOpt && naive - opt >= 5) {
       counts = cand
       answer = opt
       break
@@ -395,7 +450,7 @@ function buildTactileSame2Question(rng) {
   const [catA, catB, catC] = theme.cats
   const [s1, s2] = theme.shapes
   const prompt = [
-    `在一个不透明的${theme.box}中装有三种${theme.d1}的${theme.obj}，每种${theme.d1}都包含两种${theme.d2}（${s1}和${s2}，通过手感可以区分${theme.d2}）。已知各种${theme.d1}与对应${theme.d2}的${theme.obj}数量见下表。活动开始前需先确定拿取的总数，请问最少取出多少${theme.unit}${theme.obj}，才能确保手里凑成一对同${theme.d1}但不同${theme.d2}的${catA}或${catB}${theme.obj}？（即同时拿到${s1}${catA}配${s2}${catA}，或${s1}${catB}配${s2}${catB}均符合条件）`,
+    `在一个不透明的${theme.box}中装有三种${theme.d1}的${theme.obj}，每种${theme.d1}都包含${s1}和${s2}两种${theme.d2}，且可以通过手感区分${theme.d2}。已知各种${theme.d1}与对应${theme.d2}的${theme.obj}数量见下表。活动开始前需先确定拿取的总数，请问最少取出多少${theme.unit}${theme.obj}，才能确保手里凑成一对同${theme.d1}但不同${theme.d2}的${catA}或${catB}${theme.obj}？（即同时拿到${s1}${catA}配${s2}${catA}，或${s1}${catB}配${s2}${catB}均符合条件）`,
     `${catA} ${catB} ${catC}`,
     `${s1} ${counts.a1} ${counts.b1} ${counts.c1}`,
     `${s2} ${counts.a2} ${counts.b2} ${counts.c2}`,
@@ -406,17 +461,18 @@ function buildTactileSame2Question(rng) {
 
 function buildTactileSame3Question(rng) {
   const theme = pickOne(rng, SAME3_THEMES)
-  let L = [7, 8, 9, 5]
-  let R = [6, 5, 7, 4]
+  let L = [8, 9, 8, 6]
+  let R = [6, 6, 6, 5]
   let answer = solveTactileSame3(L, R)
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 600; i++) {
     const candL = [randInt(rng, 5, 11), randInt(rng, 5, 11), randInt(rng, 5, 11), randInt(rng, 4, 8)]
     const candR = [randInt(rng, 4, 9), randInt(rng, 4, 9), randInt(rng, 4, 9), randInt(rng, 3, 7)]
     const opt = solveTactileSame3(candL, candR)
+    const adaptiveOpt = solveTactileSame3Adaptive(candL, candR)
     const sumL = candL[0] + candL[1] + candL[2] + candL[3]
     const sumR = candR[0] + candR[1] + candR[2] + candR[3]
     const naive = Math.min(sumL + candR[3] + 1, sumR + candL[3] + 1)
-    if (naive - opt >= 5) {
+    if (opt === adaptiveOpt && naive - opt >= 5) {
       L = candL
       R = candR
       answer = opt
@@ -426,7 +482,7 @@ function buildTactileSame3Question(rng) {
   const [catA, catB, catC, catD] = theme.cats
   const [s1, s2] = theme.shapes
   const prompt = [
-    `在一个不透明的${theme.box}中装有四种${theme.d1}的${theme.obj}，每种${theme.d1}都包含两种${theme.d2}（${s1}和${s2}，通过手感可以区分${theme.d2}）。已知数量分布如下表。活动开始前需先确定拿取的总数，请问最少取出多少${theme.unit}${theme.obj}，才能确保手里凑成至少一对“同${theme.d1}且不同${theme.d2}”的${catA}、${catB}或${catC}${theme.obj}？（${catD}不计入配对）`,
+    `在一个不透明的${theme.box}中装有四种${theme.d1}的${theme.obj}，每种${theme.d1}都包含${s1}和${s2}两种${theme.d2}，且可以通过手感区分${theme.d2}。已知数量分布如下表。活动开始前需先确定拿取的总数，请问最少取出多少${theme.unit}${theme.obj}，才能确保手里凑成至少一对“同${theme.d1}且不同${theme.d2}”的${catA}、${catB}或${catC}${theme.obj}？（${catD}不计入配对）`,
     `${catA} ${catB} ${catC} ${catD}`,
     `${s1} ${L.join(' ')}`,
     `${s2} ${R.join(' ')}`,
