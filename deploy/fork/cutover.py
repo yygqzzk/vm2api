@@ -64,6 +64,14 @@ def inspect_container(name):
     return json.loads(output(["docker", "inspect", name]))[0]
 
 
+def inspect_container_optional(name):
+    result = subprocess.run(["docker", "inspect", name], capture_output=True, text=True)
+    if result.returncode != 0:
+        return None
+    items = json.loads(result.stdout)
+    return items[0] if items else None
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -269,7 +277,13 @@ class Cutover:
             detail = self.api("/api/panel/vms/" + urllib.parse.quote(vid, safe=""))
             kernel = detail.get("kernel") or {}
             health = kernel.get("codex_health") or kernel.get("rust_health") or kernel.get("go_health") or {}
-            ci = inspect_container("kin-" + vid)
+            runtime = row.get("runtime") or {}
+            shared_containerless = (
+                health.get("mode") == "shared"
+                and not runtime.get("container")
+                and not runtime.get("container_id")
+            )
+            ci = inspect_container_optional("kin-" + vid) if shared_containerless else inspect_container("kin-" + vid)
             creds = self.vmroot / vid / "codex-credentials.json"
             identities = []
             if creds.is_file():
@@ -287,8 +301,10 @@ class Cutover:
                 "unschedulable_reason": row.get("unschedulable_reason"),
                 "inflight": row.get("inflight") or 0, "queue_depth": row.get("queue_depth") or 0,
                 "healthy": health.get("status") == 200 and health.get("healthy") is True and health.get("process_up") is True,
-                "container_id": ci["Id"], "started_at": ci["State"]["StartedAt"], "image_id": ci["Image"],
-                "container_mounts_hash": digest(ci["Mounts"]),
+                "container_id": ci["Id"] if ci else None,
+                "started_at": ci["State"]["StartedAt"] if ci else None,
+                "image_id": ci["Image"] if ci else None,
+                "container_mounts_hash": digest(ci["Mounts"]) if ci else None,
             }
         paths = [self.root / ".env", *[Path(f) for f in self.compose_files]]
         paths.extend(f for f in self.mounts["/opt/vm2api/src/config"].rglob("*") if f.is_file())
