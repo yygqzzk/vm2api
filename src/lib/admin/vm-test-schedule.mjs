@@ -877,6 +877,7 @@ export class VmTestScheduleRunner {
         const gate = await Promise.resolve(this.testAdmissionGate(currentVm, schedule.model, startedAt))
         if (gate && gate.runnable === false) {
           this._recordRun(vmId, schedule, startedAt, { ok: null, skipped: gate.reason || 'admission_blocked' })
+          this.testReports?.recordSkip?.(vmId, 'scheduled', schedule, gate, startedAt)
           if (gate.deferred && this.onTestDeferred) {
             this.onTestDeferred(vmId, gate, schedule, startedAt)
           }

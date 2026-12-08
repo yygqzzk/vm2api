@@ -66,9 +66,27 @@ export function answerSample(result) {
 
 // The same execution-first semantics as the result center's green/yellow/red blocks.
 export function reportOutcome(record) {
+  if (record?.skipped) return 'skipped'
   if (!record.ok) return 'error'
   if (!record.rule.enabled) return 'pass'
   return record.verdict
+}
+
+function matchesRuleItem(sampleText, expected, matchScope) {
+  if (matchScope === 'last_line') {
+    const lastLine =
+      String(sampleText || '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .at(-1) || ''
+    if (/^-?\d+$/.test(expected)) {
+      const nums = lastLine.match(/-?\d+/g) || []
+      return nums.length > 0 && nums.at(-1) === expected
+    }
+    return lastLine.includes(expected)
+  }
+  return sampleText.includes(expected)
 }
 
 export function evaluateRule(rule, sample, executionOk) {
@@ -78,8 +96,9 @@ export function evaluateRule(rule, sample, executionOk) {
   else if (!sample.complete) reason = 'incomplete_sample'
   else if (!sample.text.trim()) reason = 'empty_answer'
   if (reason) return { verdict: 'pending', reason, matched: [], missing: [] }
-  const matched = rule.contains.filter((text) => sample.text.includes(text))
-  const missing = rule.contains.filter((text) => !sample.text.includes(text))
+  const matchScope = rule.match_scope === 'last_line' ? 'last_line' : 'full'
+  const matched = rule.contains.filter((text) => matchesRuleItem(sample.text, text, matchScope))
+  const missing = rule.contains.filter((text) => !matchesRuleItem(sample.text, text, matchScope))
   const pass = rule.mode === 'all' ? missing.length === 0 : matched.length > 0
   return { verdict: pass ? 'pass' : rule.when_unmatched, reason: pass ? 'matched' : 'unmatched', matched, missing }
 }

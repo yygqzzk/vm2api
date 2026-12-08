@@ -6,6 +6,7 @@ import { activeHoursOf, evaluateActiveHours } from '../../pool/active-hours.mjs'
 import { proxyBlockedReason } from '../../vm/proxy-policy.mjs'
 import { fableRequiresMaxEnabled, slotAllowsModel } from '../../pool/slot-model-gate.mjs'
 import { resolvePolicyModelId } from '../../protocol/model-policy.mjs'
+import { isUnschedulableReason, resolveSlotState } from '../../pool/schedule-state.mjs'
 import { evaluateCodexQuotaSchedule } from '../../pool/codex-slot-pool.mjs'
 import { codexQuotaPark, hasSpendableCodexCredits } from '../../protocol/codex-usage.mjs'
 import {
@@ -18,8 +19,8 @@ import {
   WINDOW_7D_MS,
 } from '../../pool/quota-window.mjs'
 
-const HARD_DOWN_CLAUDE = new Set(['stopped', 'dead', 'error', 'disabled'])
-const HARD_DOWN_CODEX = new Set(['dead', 'error', 'disabled'])
+const HARD_DOWN_CLAUDE = new Set(['stopped', 'paused', 'dead', 'error', 'disabled'])
+const HARD_DOWN_CODEX = new Set(['paused', 'dead', 'error', 'disabled'])
 
 function vmForModelGate(vm) {
   if (!vm || typeof vm !== 'object') return vm
@@ -197,6 +198,33 @@ export function evaluateTestAdmission({
   if (vm.unschedulable?.reason) {
     return blockedResult(`unschedulable:${vm.unschedulable.reason}`, `不可调度（${vm.unschedulable.reason}）`)
   }
+  if (
+    vm.schedulable === false &&
+    !vm.schedule_hold &&
+    !vm.test_schedule_hold &&
+    vm.schedule_disabled_reason &&
+    isUnschedulableReason(vm.schedule_disabled_reason)
+  ) {
+    return blockedResult(`unschedulable:${vm.schedule_disabled_reason}`, `不可调度（${vm.schedule_disabled_reason}）`)
+  }
+  if (
+    liveNode?.schedulable === false &&
+    liveNode?.unschedulable_reason &&
+    liveNode.unschedulable_reason !== 'test_auto_pause'
+  ) {
+    return blockedResult(
+      `unschedulable:${liveNode.unschedulable_reason}`,
+      `节点不可调度（${liveNode.unschedulable_reason}）`,
+    )
+  }
+  const claudeAccount = codex ? null : resolveClaudeAccount(vm, accountQuota)
+  const codexSummary = codex && projectRoot && vm?.id ? summarizeCodexSlot(projectRoot, vm) : null
+  const oauthRefreshError = codex
+    ? vm?.codex?.refresh_error || vm?.refresh_error || codexSummary?.refresh_error || null
+    : vm?.claude?.refresh_error || vm?.refresh_error || claudeAccount?.refresh_error || null
+  if (oauthRefreshError) {
+    return blockedResult(`oauth_invalid:${oauthRefreshError}`, `OAuth 凭证失效（${oauthRefreshError}）`)
+  }
   if (!hasVmCredential(vm, codex, projectRoot)) {
     return blockedResult('no_credential', '缺少可用凭证')
   }
@@ -207,7 +235,6 @@ export function evaluateTestAdmission({
   if (!evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active) {
     return blockedResult('active_hours_rest', '当前处于休眠时段')
   }
-  const claudeAccount = codex ? null : resolveClaudeAccount(vm, accountQuota)
   if (model) {
     const modelGate = slotAllowsModel({
       vm: vmForModelGate(vm),
@@ -225,6 +252,16 @@ export function evaluateTestAdmission({
   if (!allowTestHold && vm.test_schedule_hold) {
     return blockedResult('test_schedule_hold', '处于测试自动停调状态')
   }
+  const slotState = resolveSlotState({ vm, now })
+  if (slotState.schedule_state === 'unschedulable') {
+    return blockedResult(
+      `unschedulable:${slotState.unschedulable_reason || 'unknown'}`,
+      slotState.unschedulable_text ? `不可调度（${slotState.unschedulable_text}）` : '不可调度',
+    )
+  }
+  if (slotState.schedule_state === 'off') {
+    return blockedResult('schedule_off', '槽位调度已关闭')
+  }
   if (skipCooldown === false) {
     return {
       runnable: true,
@@ -237,6 +274,21 @@ export function evaluateTestAdmission({
   }
 
   // Cooldown / quota gates -> defer cleanly without counting failures or mutating streaks.
+  if (
+    slotState.schedule_state === 'restricted' &&
+    slotState.restriction_reason &&
+    slotState.restriction_reason !== 'test_auto_pause'
+  ) {
+    return deferredResult(
+      slotState.restriction_reason,
+      slotState.restriction_text
+        ? `槽位受限（${slotState.restriction_text}）`
+        : `槽位受限（${slotState.restriction_reason}）`,
+      futureMs(slotState.restriction_until, now) || now + 60_000,
+      now,
+      { isCodexQuota: codex && /^codex_quota|^quota_/.test(slotState.restriction_reason) },
+    )
+  }
   if (liveNode?.in_cooldown) {
     const until =
       futureMs(liveNode.cooldown_until_ms, now) ||

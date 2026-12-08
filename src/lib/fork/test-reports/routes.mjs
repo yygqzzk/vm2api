@@ -73,7 +73,7 @@ export async function handleTestReports(
       const resolvedOwnerKey = resolveOwnerKey()
       let body
       try {
-        body = await readBody(req, 64 * 1024)
+        body = await readBody(req, 256 * 1024)
       } catch {
         throw new TestReportError('无效的 JSON 或请求体过大')
       }

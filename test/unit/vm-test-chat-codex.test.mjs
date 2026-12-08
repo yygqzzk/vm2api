@@ -130,6 +130,20 @@ test('runVmTestChat Codex slot loopbacks /v1/responses and never /v1/messages', 
   assert.equal(calls[0].headers.authorization, 'Bearer test-master-key')
   assert.equal(calls[0].headers['user-agent'], 'codex_cli_rs/0.170.0 (linux x86_64)')
   assert.ok(calls[0].headers['x-codex-installation-id'])
+  assert.match(calls[0].headers['session-id'], /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+  assert.equal(calls[0].headers['session-id'].startsWith('kin-test-'), false)
+
+  const second = await runVmTestChat({
+    projectRoot: root,
+    vmId: 'vm-codex-01',
+    model: 'gpt-5.4',
+    prompt: 'hello again',
+    max_tokens: 64,
+    baseUrl,
+    apiKey: 'test-master-key',
+  })
+  assert.equal(second.ok, true)
+  assert.notEqual(calls[1].headers['session-id'], calls[0].headers['session-id'])
   assert.equal(calls[0].body.model, 'gpt-5.4')
   assert.equal(Array.isArray(calls[0].body.input), true)
   assert.equal(calls[0].body.input[0].role, 'user')

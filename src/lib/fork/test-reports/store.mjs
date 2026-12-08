@@ -83,6 +83,18 @@ export class TestReports {
   begin(vmId, source, params) {
     const vm = this.vm(vmId)
     if (!vm) throw new TestReportError('vm not found', 404)
+    const ruleOverride =
+      params?.rule_override && typeof params.rule_override === 'object' && params.rule_override.enabled === true
+        ? {
+            enabled: true,
+            contains: Array.isArray(params.rule_override.contains) ? [...params.rule_override.contains] : [],
+            mode: params.rule_override.mode === 'any' ? 'any' : 'all',
+            when_unmatched: params.rule_override.when_unmatched === 'pending' ? 'pending' : 'fail',
+            ...(params.rule_override.match_scope === 'last_line' ? { match_scope: 'last_line' } : {}),
+            revision: params.rule_override.revision ?? null,
+            ...(params.rule_override.source ? { source: String(params.rule_override.source) } : {}),
+          }
+        : null
     return {
       run_id: randomUUID(),
       auto_generation: source === 'scheduled' ? this.auto.capture(vmId) : null,
@@ -97,8 +109,14 @@ export class TestReports {
         prompt_truncated: String(params.prompt || '').length > 16000,
         max_tokens: params.max_tokens == null ? null : numberOrNull(Number(params.max_tokens)),
         reasoning_effort: params.reasoning_effort == null ? null : String(params.reasoning_effort).slice(0, 64),
+        ...(params?.prompt_meta && typeof params.prompt_meta === 'object'
+          ? {
+              prompt_mode: String(params.prompt_meta.mode || ''),
+              ...(params.prompt_meta.family ? { prompt_family: String(params.prompt_meta.family) } : {}),
+            }
+          : {}),
       },
-      rule: structuredClone(this.rule(vmId)),
+      rule: ruleOverride || structuredClone(this.rule(vmId)),
     }
   }
 
@@ -166,6 +184,70 @@ export class TestReports {
     return saved
   }
 
+  recordSkip(vmId, source, params = {}, gate = null, nowOverride = null) {
+    const vm = this.vm(vmId)
+    if (!vm) return null
+    const atMs = Number.isFinite(nowOverride) ? nowOverride : this.now()
+    const reason = String(gate?.reason || 'admission_blocked').slice(0, 120)
+    const text = String(gate?.text || reason || '不满足测试准入条件，已跳过').slice(0, 300)
+    const ruleSnapshot = structuredClone(this.rule(vmId))
+    const record = {
+      run_id: randomUUID(),
+      vm_id: vmId,
+      vm_name: vm.name || vmId,
+      platform: isCodexVm(vm) ? 'openai' : 'anthropic',
+      source: source === 'manual' ? 'manual' : 'scheduled',
+      started_at: new Date(atMs).toISOString(),
+      model: String(params?.model || '').slice(0, 200),
+      request: {
+        prompt: String(params?.prompt || '').slice(0, 16000),
+        prompt_truncated: String(params?.prompt || '').length > 16000,
+        max_tokens: params?.max_tokens == null ? null : numberOrNull(Number(params.max_tokens)),
+        reasoning_effort: params?.reasoning_effort == null ? null : String(params.reasoning_effort).slice(0, 64),
+        ...(params?.prompt_meta && typeof params.prompt_meta === 'object'
+          ? {
+              prompt_mode: String(params.prompt_meta.mode || ''),
+              ...(params.prompt_meta.family ? { prompt_family: String(params.prompt_meta.family) } : {}),
+            }
+          : {}),
+      },
+      rule: ruleSnapshot,
+      ok: false,
+      skipped: true,
+      skip_reason: reason,
+      skip_text: text,
+      duration_ms: 0,
+      status: null,
+      stop_reason: null,
+      input_tokens: null,
+      output_tokens: null,
+      cache_read_tokens: null,
+      error: null,
+      text: null,
+      text_truncated: false,
+      sample_complete: false,
+      evaluation: { verdict: 'skipped', reason: 'skipped', matched: [], missing: [] },
+      verdict: 'skipped',
+      automation: { participating: false, reason: 'skipped', action: null },
+    }
+    withTransaction(this.db, () => {
+      const inserted = this.insert.run(
+        record.vm_id,
+        record.source,
+        record.model,
+        record.verdict,
+        record.started_at,
+        JSON.stringify(record),
+      )
+      record.id = Number(inserted.lastInsertRowid)
+      this.db
+        .prepare('UPDATE fork_test_reports SET record_json = ? WHERE id = ?')
+        .run(JSON.stringify(record), record.id)
+      this.prune.run(record.vm_id, record.vm_id, REPORT_LIMIT_PER_VM)
+    })
+    return record
+  }
+
   list(vmIds, { vm_id, source, verdict, model, limit = 50, offset = 0 } = {}) {
     limit = Number(limit)
     offset = Number(offset)
@@ -173,7 +255,7 @@ export class TestReports {
       throw new TestReportError('分页须为 limit 1–100，offset 非负整数')
     }
     if (source && !['manual', 'scheduled'].includes(source)) throw new TestReportError('测试来源无效')
-    if (verdict && !['pass', 'pending', 'fail'].includes(verdict)) throw new TestReportError('判定无效')
+    if (verdict && !['pass', 'pending', 'fail', 'skipped'].includes(verdict)) throw new TestReportError('判定无效')
     if (vm_id) vmIds = vmIds.filter((id) => id === vm_id)
     if (!vmIds.length) return { items: [], total: 0, limit, offset }
     const predicates = [`vm_id IN (${vmIds.map(() => '?').join(',')})`]
@@ -253,15 +335,24 @@ export class TestReports {
             : { enabled: testScheduleEnabled, next_run_at: null },
         stagger: staggerStatus,
         latest: records[0] ? summary(records[0]) : null,
-        history: records.map(({ id, started_at, ok, verdict, rule, source, automation }) => ({
-          id,
-          started_at,
-          ok,
-          verdict,
-          rule_enabled: rule.enabled,
-          source,
-          participating: automation?.participating === true,
-        })),
+        history: records.map(
+          ({ id, started_at, ok, verdict, rule, source, automation, skipped, skip_reason, skip_text }) => ({
+            id,
+            started_at,
+            ok,
+            verdict,
+            rule_enabled: rule.enabled,
+            source,
+            participating: automation?.participating === true,
+            ...(skipped
+              ? {
+                  skipped: true,
+                  skip_reason: skip_reason || null,
+                  skip_text: skip_text || null,
+                }
+              : {}),
+          }),
+        ),
       }
     })
   }

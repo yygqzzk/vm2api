@@ -1864,7 +1864,7 @@ export function createHandleProtocol(deps) {
     }
     // After the Desktop sign-in probe, which runs no model.
     if (rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
-    if (await applyProtocolIntercept({ ...gateArgs, body: inbound, mandatoryOnly: true })) return
+    if (!panelDiagnostics && (await applyProtocolIntercept({ ...gateArgs, body: inbound, mandatoryOnly: true }))) return
     if (
       claudeCodeOnlyFromRouting(routingNow) &&
       !panelDiagnostics &&
@@ -2337,6 +2337,7 @@ export function createHandleProtocol(deps) {
           ? false
           : gatePromptPolicy.isZeroInject === true
     if (
+      !panelDiagnostics &&
       preReviewEnabled &&
       (await applyProtocolIntercept({
         ...gateArgs,
@@ -2358,6 +2359,7 @@ export function createHandleProtocol(deps) {
     }
     let observedHop = false
     const recordFinal400 = (result) => {
+      if (panelDiagnostics) return null
       if (!result || result.ok === true || isClientCancelledResult(result)) return null
       return recordUpstream400SessionBlock({
         ...riskState,
@@ -2375,6 +2377,7 @@ export function createHandleProtocol(deps) {
       return serveImageModelTurn({ req, res, protocol, body: ctx.body, logBag, keyScope, recordFinal400 })
     }
     const afterHop = (result, { blockSessionOn400 = true } = {}) => {
+      if (panelDiagnostics) return null
       observedHop = true
       const reason = observeUpstreamRisk({
         ...riskState,
