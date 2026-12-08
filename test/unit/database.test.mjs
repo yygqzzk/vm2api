@@ -1,21 +1,11 @@
-import { test, beforeEach, afterEach } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import crypto from 'node:crypto'
-import { DatabaseSync } from 'node:sqlite'
-import {
-  openDatabase,
-  closeDatabase,
-  getDb,
-  isDbOpen,
-  getDbPath,
-  applyMigrations,
-  resolveDbPath,
-  vacuumInto,
-  withTransaction,
-} from '../../src/lib/db/database.mjs'
+import { buildVmList } from '../../src/lib/admin/panel-api.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   canonicalSlotId,
   createSlotIdentityRegistry,
@@ -31,582 +21,22 @@ import {
   deriveCredentialKey,
   formatLifecycleSummary,
 } from '../../src/lib/stats/credential-lifecycle-tracker.mjs'
-import { SlotIdentitiesRepo, upsertSlotIdentitiesBatchPgAsync } from '../../src/lib/db/repos/slot-identities-repo.mjs'
+import {
+  SlotIdentitiesRepo,
+  listSlotIdentitiesByIdsPgAsync,
+  upsertSlotIdentitiesBatchPgAsync,
+} from '../../src/lib/db/repos/slot-identities-repo.mjs'
 import {
   CredentialLifecyclesRepo,
   applyCredentialLifecycleDeltasPgAsync,
   insertCredentialLifecycleEventsBatchPgAsync,
+  listActiveCredentialLifecyclesBySlotsPgAsync,
   listCredentialLifecyclesPgAsync,
   queryCredentialLifecycleEventsPgAsync,
   sanitizeLifecycleDetail,
   summarizeCredentialLifecyclesPgAsync,
   upsertCredentialLifecyclesBatchPgAsync,
 } from '../../src/lib/db/repos/credential-lifecycles-repo.mjs'
-
-let tmp
-
-beforeEach(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-db-test-'))
-})
-
-afterEach(() => {
-  closeDatabase()
-  fs.rmSync(tmp, { recursive: true, force: true })
-  delete process.env.KIN_DB_PATH
-})
-
-test('openDatabase creates db, applies migrations, WAL enabled', () => {
-  const db = openDatabase({ dataDir: tmp })
-  assert.ok(isDbOpen())
-  assert.equal(getDbPath(), path.join(tmp, 'kin.db'))
-  const mode = db.prepare('PRAGMA journal_mode').get()
-  assert.equal(String(Object.values(mode)[0]).toLowerCase(), 'wal')
-  const tables = db
-    .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-    .all()
-    .map((r) => r.name)
-  for (const t of [
-    'settings',
-    'api_keys',
-    'accounts',
-    'account_allocations',
-    'sticky_sessions',
-    'proxies',
-    'vms',
-    'usage_logs',
-    'request_log_debug',
-    'backup_records',
-    'account_runtime',
-    'request_attempts',
-    'schema_migrations',
-    'api_endpoints',
-    'api_endpoint_keys',
-    'api_endpoint_models',
-    'users',
-    'groups',
-    'account_groups',
-    'redeem_codes',
-  ]) {
-    assert.ok(tables.includes(t), `missing table ${t}`)
-  }
-  const keyCols = db
-    .prepare('PRAGMA table_info(api_keys)')
-    .all()
-    .map((r) => r.name)
-  assert.ok(keyCols.includes('category'), 'api_keys missing category')
-})
-
-test('migration 005 adds protocol usage alignment columns', () => {
-  const db = openDatabase({ dataDir: tmp })
-  const cols = (table) =>
-    db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all()
-      .map((r) => r.name)
-  const reqCols = cols('usage_logs')
-  for (const c of [
-    'cache_creation_5m_tokens',
-    'cache_creation_1h_tokens',
-    'requested_model',
-    'upstream_model',
-    'model_mismatch',
-    'first_token_ms',
-    'stop_reason',
-    'input_cost',
-    'output_cost',
-    'cache_read_cost',
-    'cache_creation_cost',
-    'total_cost',
-    'pricing_model',
-    'service_tier',
-    'speed',
-    'long_context',
-  ])
-    assert.ok(reqCols.includes(c), `usage_logs missing ${c}`)
-  for (const c of ['cache_read_tokens', 'cache_creation_tokens']) {
-    assert.ok(cols('accounts').includes(c), `accounts missing ${c}`)
-    assert.ok(cols('api_keys').includes(c), `api_keys missing ${c}`)
-  }
-  // The accounts table is the source of truth for scheduling windows.
-  const accCols = cols('accounts')
-  for (const c of [
-    'rate_limited_at',
-    'rate_limit_reset_at',
-    'overload_until',
-    'session_window_start',
-    'session_window_end',
-    'session_window_status',
-    'schedulable',
-    'priority',
-  ])
-    assert.ok(accCols.includes(c), `accounts missing ${c}`)
-})
-
-test('pre-005 database upgrades in place and keeps old rows readable', () => {
-  // Build a DB with migrations 001–004 only, insert a legacy row, then upgrade.
-  const migSrc = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'old-migs')
-  fs.mkdirSync(oldDir, { recursive: true })
-  for (const f of fs.readdirSync(migSrc)) {
-    if (f < '005') fs.copyFileSync(path.join(migSrc, f), path.join(oldDir, f))
-  }
-  const dbPath = path.join(tmp, 'upgrade.db')
-  const legacy = new DatabaseSync(dbPath)
-  applyMigrations(legacy, { migrationsDir: oldDir })
-  legacy
-    .prepare(`
-    INSERT INTO request_logs (id, request_id, ts, protocol, model, status, input_tokens, output_tokens)
-    VALUES ('log_old', 'rid_old', ?, 'anthropic.messages', 'claude-sonnet-5', 200, 7, 2)
-  `)
-    .run(new Date().toISOString())
-  legacy.close()
-
-  process.env.KIN_DB_PATH = dbPath
-  const db = openDatabase({ dbPath })
-  const row = db.prepare('SELECT * FROM usage_logs WHERE request_id = ?').get('rid_old')
-  assert.equal(row.input_tokens, 7)
-  // migration 017 normalizes NULL token counters to 0
-  assert.equal(row.cache_creation_5m_tokens, 0)
-  assert.equal(row.stop_reason, null)
-  // new rows can use the new columns
-  db.prepare(`
-    INSERT INTO usage_logs (id, request_id, created_at, protocol, model, status, upstream_model, stop_reason, first_token_ms)
-    VALUES ('log_new', 'rid_new', ?, 'anthropic.messages', 'claude-sonnet-5', 200, 'claude-sonnet-5', 'end_turn', 21)
-  `).run(new Date().toISOString())
-  assert.equal(
-    db.prepare('SELECT stop_reason FROM usage_logs WHERE request_id = ?').get('rid_new').stop_reason,
-    'end_turn',
-  )
-})
-
-test('openDatabase is idempotent singleton; getDb throws when closed', () => {
-  const a = openDatabase({ dataDir: tmp })
-  const b = openDatabase({ dataDir: path.join(tmp, 'other') })
-  assert.equal(a, b)
-  closeDatabase()
-  assert.throws(() => getDb(), /not opened/)
-})
-
-test('migrations are idempotent across reopen', () => {
-  openDatabase({ dataDir: tmp })
-  closeDatabase()
-  const db = openDatabase({ dataDir: tmp })
-  const rows = db.prepare('SELECT version FROM schema_migrations').all()
-  assert.equal(rows.length, new Set(rows.map((r) => r.version)).size)
-})
-
-test('migration 037 normalizes OpenAI input including NULL route fields; SUM(prompt) holds', () => {
-  const migSrc = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'pre-037')
-  fs.mkdirSync(oldDir, { recursive: true })
-  for (const f of fs.readdirSync(migSrc)) {
-    if (f < '037') fs.copyFileSync(path.join(migSrc, f), path.join(oldDir, f))
-  }
-  const dbPath = path.join(tmp, 'bill037.db')
-  const db = new DatabaseSync(dbPath)
-  applyMigrations(db, { migrationsDir: oldDir })
-
-  const cacheModel = `LOWER(TRIM(COALESCE(
-    NULLIF(NULLIF(pricing_model, ''), 'unpriced'), NULLIF(upstream_model, ''),
-    NULLIF(model, ''), requested_model, ''
-  )))`
-  const openaiIds = [
-    'gpt-6-astra',
-    'gpt-6.1-sol',
-    'gpt-6-sol',
-    'gpt-6-luna',
-    'gpt-5.6-sol',
-    'gpt-5.6-terra',
-    'gpt-5.6-luna',
-    'gpt-5.6',
-    'gpt-5.5-pro',
-    'gpt-5.5',
-    'gpt-5.4-mini',
-    'gpt-5.4-nano',
-    'gpt-5.4-pro',
-    'gpt-5.4',
-    'gpt-5.3-codex',
-    'gpt-5.2-pro',
-    'gpt-5.2',
-    'gpt-5.1',
-    'gpt-5-mini',
-    'gpt-5-nano',
-    'gpt-5-pro',
-    'gpt-5',
-    'gpt-4.1-mini',
-    'gpt-4.1-nano',
-    'gpt-4.1',
-    'gpt-4o-2024-05-13',
-    'gpt-4o-mini',
-    'gpt-4o',
-    'o1-pro',
-    'o1',
-    'o3-pro',
-    'o3-mini',
-    'o3',
-    'o4-mini',
-    'gpt-4-turbo',
-    'gpt-4',
-    'gpt-3.5-turbo-instruct',
-    'gpt-3.5-turbo-1106',
-    'gpt-3.5-turbo',
-    'gpt-5.1-codex-mini',
-    'gpt-5.3-chat-latest',
-    'gpt-5.6-cyber',
-    'gpt-5.5-cyber',
-    'chat-latest',
-    'gpt-5-codex',
-    'gpt-5.1-codex',
-    'gpt-5.1-codex-max',
-    'gpt-5-chat-latest',
-    'gpt-5.1-chat-latest',
-    'gpt-5.2-codex',
-    'gpt-5.2-chat-latest',
-  ]
-    .map((id) => `'${id}'`)
-    .join(', ')
-  const oldPrompt = `CASE
-    WHEN via = 'api-kernel' AND protocol = 'anthropic.messages' AND stream = 0
-    THEN IFNULL(input_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)
-    WHEN via LIKE 'codex-%'
-      OR (${cacheModel} LIKE 'gpt%' AND ${cacheModel} NOT LIKE 'gpt-image%')
-      OR ${cacheModel} LIKE 'codex-%'
-      OR ${cacheModel} IN (${openaiIds})
-    THEN IFNULL(input_tokens, 0)
-    ELSE IFNULL(input_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)
-  END`
-  const newPrompt = 'IFNULL(input_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)'
-
-  const ins = db.prepare(`
-    INSERT INTO usage_logs (
-      id, request_id, created_at, model, protocol, stream, via,
-      input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, upstream_model
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `)
-  const at = '2026-09-01T00:00:00.000Z'
-  ins.run('n-via', 'r-via', at, 'gpt-5.4', 'anthropic.messages', 0, null, 100, 80, 0, 2, null)
-  ins.run('n-proto', 'r-proto', at, 'gpt-5.4', null, 0, 'go-worker-pool', 100, 80, 0, 2, null)
-  ins.run('n-stream', 'r-stream', at, 'gpt-5.4', 'anthropic.messages', null, 'go-worker-pool', 100, 80, 0, 2, null)
-  ins.run('n-all', 'r-all', at, 'gpt-5.4', null, null, null, 100, 80, 0, 2, null)
-  ins.run('keep-api', 'r-api', at, 'gpt-5.4', 'anthropic.messages', 0, 'api-kernel', 20, 80, 0, 2, 'gpt-5.4')
-  ins.run('keep-claude', 'r-claude', at, 'claude-sonnet-5', 'anthropic.messages', 0, null, 20, 80, 0, 2, null)
-  ins.run('codex', 'r-codex', at, 'gpt-5.4', 'openai.responses', 1, 'codex-kernel', 100000, 80000, 0, 2000, null)
-
-  const before = db.prepare(`SELECT SUM(${oldPrompt}) AS n FROM usage_logs`).get().n
-  applyMigrations(db, { migrationsDir: migSrc })
-  const after = db.prepare(`SELECT SUM(${newPrompt}) AS n FROM usage_logs`).get().n
-  assert.equal(after, before)
-
-  const cols = db
-    .prepare('PRAGMA table_info(usage_logs)')
-    .all()
-    .map((r) => r.name)
-  for (const c of ['web_search_requests', 'web_search_cost', 'price_source', 'price_version']) {
-    assert.ok(cols.includes(c), `missing ${c}`)
-  }
-
-  const get = (id) => db.prepare('SELECT input_tokens, cache_read_tokens FROM usage_logs WHERE id = ?').get(id)
-  assert.equal(get('n-via').input_tokens, 20)
-  assert.equal(get('n-proto').input_tokens, 20)
-  assert.equal(get('n-stream').input_tokens, 20)
-  assert.equal(get('n-all').input_tokens, 20)
-  assert.equal(get('keep-api').input_tokens, 20)
-  assert.equal(get('keep-claude').input_tokens, 20)
-  assert.equal(get('codex').input_tokens, 20000)
-  // Earlier prunes were never recorded; existing rows only vouch for history from the oldest one.
-  const pruned = db.prepare("SELECT value FROM settings WHERE key = 'usage_logs_pruned_through'").get()
-  assert.equal(JSON.parse(pruned.value), at)
-  db.close()
-})
-
-test('checksum mismatch on applied migration throws', () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  fs.writeFileSync(path.join(migDir, '001_a.sql'), 'CREATE TABLE t1 (a TEXT);')
-  const db = new DatabaseSync(path.join(tmp, 'x.db'))
-  applyMigrations(db, { migrationsDir: migDir })
-  fs.writeFileSync(path.join(migDir, '001_a.sql'), 'CREATE TABLE t1 (a TEXT, b TEXT);')
-  assert.throws(() => applyMigrations(db, { migrationsDir: migDir }), /checksum mismatch/)
-  db.close()
-})
-
-test('CRLF-applied checksum of the same SQL is accepted and rewritten', () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  const lf = 'CREATE TABLE t1 (a TEXT);\n'
-  const crlf = lf.replace(/\n/g, '\r\n')
-  fs.writeFileSync(path.join(migDir, '001_a.sql'), lf)
-  const db = new DatabaseSync(path.join(tmp, 'x.db'))
-  applyMigrations(db, { migrationsDir: migDir })
-  const crlfHash = crypto.createHash('sha256').update(crlf).digest('hex')
-  db.prepare('UPDATE schema_migrations SET checksum = ? WHERE version = ?').run(crlfHash, '001')
-  assert.doesNotThrow(() => applyMigrations(db, { migrationsDir: migDir }))
-  const stored = db.prepare('SELECT checksum FROM schema_migrations WHERE version = ?').get('001').checksum
-  assert.notEqual(stored, crlfHash)
-  assert.equal(stored.length, 64)
-  db.close()
-})
-
-test('new migration files apply in order and record checksums', () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  fs.writeFileSync(path.join(migDir, '001_a.sql'), 'CREATE TABLE t1 (a TEXT);')
-  const db = new DatabaseSync(path.join(tmp, 'x.db'))
-  let applied = applyMigrations(db, { migrationsDir: migDir })
-  assert.deepEqual(applied, ['001_a.sql'])
-  fs.writeFileSync(path.join(migDir, '002_b.sql'), 'ALTER TABLE t1 ADD COLUMN b TEXT;')
-  applied = applyMigrations(db, { migrationsDir: migDir })
-  assert.deepEqual(applied, ['002_b.sql'])
-  const rows = db.prepare('SELECT version, checksum FROM schema_migrations ORDER BY version').all()
-  assert.equal(rows.length, 2)
-  assert.ok(rows.every((r) => /^[0-9a-f]{64}$/.test(r.checksum)))
-  db.close()
-})
-
-test('failed migration rolls back and is not recorded', () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  fs.writeFileSync(path.join(migDir, '001_bad.sql'), 'CREATE TABLE ok1 (a TEXT); THIS IS NOT SQL;')
-  const db = new DatabaseSync(path.join(tmp, 'x.db'))
-  assert.throws(() => applyMigrations(db, { migrationsDir: migDir }), /001_bad\.sql failed/)
-  const tables = db
-    .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-    .all()
-    .map((r) => r.name)
-  assert.ok(!tables.includes('ok1'), 'rollback should drop partial table')
-  assert.equal(db.prepare('SELECT COUNT(*) c FROM schema_migrations').get().c, 0)
-  db.close()
-})
-
-test('KIN_DB_PATH env overrides path', () => {
-  const custom = path.join(tmp, 'custom', 'my.db')
-  process.env.KIN_DB_PATH = custom
-  assert.equal(resolveDbPath({ dataDir: tmp }), custom)
-  openDatabase({ dataDir: tmp })
-  assert.equal(getDbPath(), custom)
-  assert.ok(fs.existsSync(custom))
-})
-
-test('vacuumInto produces a consistent snapshot', () => {
-  const db = openDatabase({ dataDir: tmp })
-  db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run(
-    'k1',
-    '"v1"',
-    new Date().toISOString(),
-  )
-  const dest = path.join(tmp, 'backup', 'snap.db')
-  vacuumInto(db, dest)
-  const snap = new DatabaseSync(dest)
-  const row = snap.prepare('SELECT value FROM settings WHERE key = ?').get('k1')
-  assert.equal(row.value, '"v1"')
-  snap.close()
-})
-
-test('withTransaction commits and rolls back', () => {
-  const db = openDatabase({ dataDir: tmp })
-  withTransaction(db, () => {
-    db.prepare("INSERT INTO settings (key, value) VALUES ('a', '1')").run()
-  })
-  assert.ok(db.prepare("SELECT * FROM settings WHERE key='a'").get())
-  assert.throws(
-    () =>
-      withTransaction(db, () => {
-        db.prepare("INSERT INTO settings (key, value) VALUES ('b', '2')").run()
-        throw new Error('boom')
-      }),
-    /boom/,
-  )
-  assert.equal(db.prepare("SELECT * FROM settings WHERE key='b'").get(), undefined)
-})
-
-test('withTransaction only runs inline for a real outer transaction', () => {
-  const db = openDatabase({ dataDir: tmp })
-  db.exec('BEGIN')
-  withTransaction(db, () => {
-    db.prepare("INSERT INTO settings (key, value) VALUES ('nested', '1')").run()
-  })
-  assert.equal(db.isTransaction, true)
-  db.exec('ROLLBACK')
-  assert.equal(db.prepare("SELECT * FROM settings WHERE key='nested'").get(), undefined)
-
-  const closed = new DatabaseSync(':memory:')
-  closed.close()
-  let called = false
-  assert.throws(
-    () =>
-      withTransaction(closed, () => {
-        called = true
-      }),
-    /not open|closed/i,
-  )
-  assert.equal(called, false)
-})
-
-test('migration 048 leaves existing API endpoints opted out of risk review', () => {
-  const src = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'before048')
-  fs.mkdirSync(oldDir)
-  for (const file of fs.readdirSync(src)) {
-    if (file.endsWith('.sql') && file < '048') fs.copyFileSync(path.join(src, file), path.join(oldDir, file))
-  }
-  const db = new DatabaseSync(':memory:')
-  try {
-    applyMigrations(db, { migrationsDir: oldDir })
-    db.prepare(`INSERT INTO api_endpoints (id, name, base_url, created_at, updated_at)
-      VALUES ('legacy', 'Legacy', 'https://api.anthropic.com', '2026-11-01', '2026-11-01')`).run()
-    applyMigrations(db, { migrationsDir: src })
-    assert.equal(
-      db.prepare('SELECT risk_review_enabled FROM api_endpoints WHERE id = ?').get('legacy').risk_review_enabled,
-      0,
-    )
-    assert.throws(() => db.prepare('UPDATE api_endpoints SET risk_review_enabled = 2').run(), /CHECK/)
-    assert.doesNotThrow(() => applyMigrations(db, { migrationsDir: src }))
-  } finally {
-    db.close()
-  }
-})
-
-test('migration 054 gives existing API keys an empty model allowlist (no limit)', () => {
-  const src = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'before054')
-  fs.mkdirSync(oldDir)
-  for (const file of fs.readdirSync(src)) {
-    if (file.endsWith('.sql') && file < '054') fs.copyFileSync(path.join(src, file), path.join(oldDir, file))
-  }
-  const db = new DatabaseSync(':memory:')
-  try {
-    applyMigrations(db, { migrationsDir: oldDir })
-    db.prepare(
-      `INSERT INTO api_keys (id, name, key, created_at) VALUES ('legacy', 'Legacy', 'hmac:x', '2026-11-01')`,
-    ).run()
-    applyMigrations(db, { migrationsDir: src })
-    assert.equal(db.prepare('SELECT allowed_models FROM api_keys WHERE id = ?').get('legacy').allowed_models, '[]')
-    assert.throws(() => db.prepare('UPDATE api_keys SET allowed_models = NULL').run(), /NOT NULL/)
-    assert.doesNotThrow(() => applyMigrations(db, { migrationsDir: src }))
-  } finally {
-    db.close()
-  }
-})
-
-test('migration 042 adds image generation columns; old rows and prompt totals stay the same', () => {
-  const src = path.join(process.cwd(), 'src/lib/db/migrations')
-  const migSrc = path.join(tmp, 'mig042')
-  fs.mkdirSync(migSrc, { recursive: true })
-  for (const f of fs.readdirSync(src)) {
-    if (f.endsWith('.sql') && f < '042') fs.copyFileSync(path.join(src, f), path.join(migSrc, f))
-  }
-  const db = new DatabaseSync(path.join(tmp, 'mig042.db'))
-  applyMigrations(db, { migrationsDir: migSrc })
-  db.prepare(`
-    INSERT INTO usage_logs (id, request_id, created_at, model, input_tokens, cache_read_tokens, output_tokens, total_cost)
-    VALUES ('old', 'r-old', '2026-10-01T00:00:00.000Z', 'gpt-6-luna', 100, 20, 5, 0.5)
-  `).run()
-  const prompt =
-    'SELECT SUM(IFNULL(input_tokens, 0) + IFNULL(cache_read_tokens, 0) + IFNULL(cache_creation_tokens, 0)) AS n FROM usage_logs'
-  const before = db.prepare(prompt).get().n
-  fs.copyFileSync(
-    path.join(src, '042_usage_logs_image_generation.sql'),
-    path.join(migSrc, '042_usage_logs_image_generation.sql'),
-  )
-  applyMigrations(db, { migrationsDir: migSrc })
-  assert.equal(db.prepare(prompt).get().n, before)
-  const row = db
-    .prepare(
-      'SELECT image_model, image_usage, image_input_tokens, image_output_tokens, image_cost, total_cost FROM usage_logs WHERE id = ?',
-    )
-    .get('old')
-  assert.deepEqual(
-    { ...row },
-    {
-      image_model: null,
-      image_usage: null,
-      image_input_tokens: 0,
-      image_output_tokens: 0,
-      image_cost: null,
-      total_cost: 0.5,
-    },
-  )
-  db.close()
-})
-
-test('migration 067 upgrades pre-067 crag_shop_orders in place with NULL activation failure columns and idempotent checksums', () => {
-  const src = path.resolve('src/lib/db/migrations')
-  const oldDir = path.join(tmp, 'before067')
-  fs.mkdirSync(oldDir)
-  for (const file of fs.readdirSync(src)) {
-    if (file.endsWith('.sql') && file < '067') fs.copyFileSync(path.join(src, file), path.join(oldDir, file))
-  }
-  const db = new DatabaseSync(':memory:')
-  try {
-    applyMigrations(db, { migrationsDir: oldDir })
-    db.prepare(`INSERT INTO crag_shop_orders
-      (order_id, owner, request_id, sku, payment_method, reserved_at, status, created_at, term, amount_minor, slot_limit,
-       activation_vm_id, activation_fingerprint)
-      VALUES ('legacy-pinned', 'panel:admin', 'req-067', 'quarter', 'alipay', 1, 'fulfilled', 1, '3m', 59900, 10,
-              'vm-1', ?)`).run('a'.repeat(64))
-    const applied = applyMigrations(db, { migrationsDir: src })
-    assert.ok(applied.includes('067_crag_shop_activation_error.sql'))
-    assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [])
-    const row = db
-      .prepare(
-        'SELECT activation_error_code, activation_error_recovery, activation_request_id FROM crag_shop_orders WHERE order_id = ?',
-      )
-      .get('legacy-pinned')
-    assert.deepEqual(
-      { ...row },
-      { activation_error_code: null, activation_error_recovery: null, activation_request_id: null },
-    )
-  } finally {
-    db.close()
-  }
-})
-
-test('migration 073 / pg 010 backfill api_endpoints body_policy to caller and keep persona selectable', () => {
-  const src = path.resolve('src/lib/db/migrations')
-  const pg010 = path.resolve('src/lib/db/pg/pg-migrations/010_api_endpoint_body_policy_default.sql')
-  const oldDir = path.join(tmp, 'before073')
-  fs.mkdirSync(oldDir, { recursive: true })
-  for (const file of fs.readdirSync(src)) {
-    if (file.endsWith('.sql') && file < '073') fs.copyFileSync(path.join(src, file), path.join(oldDir, file))
-  }
-  const db = new DatabaseSync(':memory:')
-  try {
-    applyMigrations(db, { migrationsDir: oldDir })
-    db.prepare(`INSERT INTO api_endpoints (id, name, base_url, created_at, updated_at)
-      VALUES ('ep_old_default', 'Old Default', 'https://api.anthropic.com', '2026-11-27', '2026-11-27')`).run()
-    db.prepare(`INSERT INTO api_endpoints (id, name, base_url, created_at, updated_at, body_policy)
-      VALUES ('ep_old_caller', 'Old Caller', 'https://api.anthropic.com', '2026-11-27', '2026-11-27', 'caller')`).run()
-    assert.equal(
-      db.prepare('SELECT body_policy FROM api_endpoints WHERE id = ?').get('ep_old_default').body_policy,
-      'persona',
-    )
-
-    const applied = applyMigrations(db, { migrationsDir: src })
-    assert.ok(applied.includes('073_api_endpoint_body_policy_default.sql'))
-    assert.deepEqual(applyMigrations(db, { migrationsDir: src }), [])
-    assert.equal(
-      db.prepare('SELECT body_policy FROM api_endpoints WHERE id = ?').get('ep_old_default').body_policy,
-      'caller',
-    )
-    assert.equal(
-      db.prepare('SELECT body_policy FROM api_endpoints WHERE id = ?').get('ep_old_caller').body_policy,
-      'caller',
-    )
-
-    // Turning persona injection back on explicitly stays allowed by CHECK constraint
-    db.prepare(`UPDATE api_endpoints SET body_policy = 'persona' WHERE id = 'ep_old_default'`).run()
-    assert.equal(
-      db.prepare('SELECT body_policy FROM api_endpoints WHERE id = ?').get('ep_old_default').body_policy,
-      'persona',
-    )
-
-    const pg010Sql = fs.readFileSync(pg010, 'utf8')
-    assert.match(pg010Sql, /ALTER TABLE api_endpoints[\s\S]*ALTER COLUMN body_policy SET DEFAULT 'caller'/i)
-    assert.match(pg010Sql, /UPDATE api_endpoints[\s\S]*SET body_policy = 'caller'/i)
-  } finally {
-    db.close()
-  }
-})
 
 test('slot-code helpers format, parse, and canonicalize across anthropic/openai/gemini', () => {
   assert.equal(formatSlotCode('anthropic', 1), 'vm-a-01')
@@ -635,7 +65,11 @@ test('slot-code helpers format, parse, and canonicalize across anthropic/openai/
   for (const legacy of ['', '   ', null, undefined, '01', '31', 'vm-01', 'VM-31']) {
     assert.equal(isLegacyDefaultVmName(legacy, 'vm-01'), true, `expected legacy default: ${String(legacy)}`)
   }
-  assert.equal(isLegacyDefaultVmName('MyCustomId', 'mycustomid'), true)
+  assert.equal(isLegacyDefaultVmName('vm-codex-01', 'vm-codex-01'), true)
+  assert.equal(isLegacyDefaultVmName('gemini-aaaaaaaaaaaaaaaaaaaaaaaa', 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa'), true)
+  // #2987: an explicit custom name matching a non-auto slot ID (e.g. `gpt-demo`) is NOT a legacy auto name
+  assert.equal(isLegacyDefaultVmName('gpt-demo', 'gpt-demo'), false)
+  assert.equal(isLegacyDefaultVmName('MyCustomId', 'mycustomid'), false)
   for (const custom of ['公司主力', '主号-Pro', 'prod-1', 'team-us', 'vm-a-01', 'vm-c-01']) {
     assert.equal(isLegacyDefaultVmName(custom, 'vm-01'), false, `expected custom name preserved: ${custom}`)
   }
@@ -644,13 +78,16 @@ test('slot-code helpers format, parse, and canonicalize across anthropic/openai/
   assert.equal(resolveMigratedVmName('31', 'vm-31', 'vm-c-01'), 'vm-c-01')
   assert.equal(resolveMigratedVmName('vm-01', 'vm-01', 'vm-a-01'), 'vm-a-01')
   assert.equal(resolveMigratedVmName('VM-31', 'vm-31', 'vm-c-01'), 'vm-c-01')
+  assert.equal(resolveMigratedVmName('gpt-demo', 'gpt-demo', 'vm-c-01'), 'gpt-demo')
+  assert.equal(resolveMigratedVmName('gpt-demo-team', 'gpt-demo', 'vm-c-01'), 'gpt-demo-team')
   assert.equal(resolveMigratedVmName('公司主力', 'vm-01', 'vm-a-01'), '公司主力')
   assert.equal(resolveMigratedVmName('prod-1', 'vm-31', 'vm-c-01'), 'prod-1')
   assert.equal(resolveMigratedVmName('01', 'vm-01', null), '01')
 })
 
-test('createSlotIdentityRegistry allocates monotonic codes, preserves historical codes on inactive/migrate, and backfills deterministically', () => {
-  const db = openDatabase({ dataDir: tmp })
+test('createSlotIdentityRegistry allocates monotonic codes, preserves historical codes on inactive/migrate, and backfills deterministically', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'db_slot_reg' })
+  t.after(async () => await close())
   const reg = createSlotIdentityRegistry({ db })
 
   // Deterministic backfill across mixed unsorted VMs + Gemini envs
@@ -725,8 +162,9 @@ test('createSlotIdentityRegistry allocates monotonic codes, preserves historical
   assert.equal(reg.getCounters().gemini, 2)
 })
 
-test('backfillSlots honors pre-existing persisted slot_code/slot_seq without drift across DB rebuilds', () => {
-  const db = openDatabase({ dataDir: tmp })
+test('backfillSlots honors pre-existing persisted slot_code/slot_seq without drift across DB rebuilds', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'db_slot_backfill' })
+  t.after(async () => await close())
   const reg = createSlotIdentityRegistry({ db })
 
   const res = reg.backfillSlots({
@@ -782,8 +220,9 @@ test('deriveCredentialKey produces deterministic secret-free keys across all 3 p
   assert.ok(!gemKey.includes('AIzaSy'))
 })
 
-test('createCredentialLifecycleTracker tracks load, active_ms, requests, attempt errors, swaps, Gemini migrations, backfill, and DB persistence', async () => {
-  const db = openDatabase({ dataDir: tmp })
+test('createCredentialLifecycleTracker tracks load, active_ms, requests, attempt errors, swaps, Gemini migrations, backfill, and DB persistence', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'db_lc_tracker' })
+  t.after(async () => await close())
   const slotRegistry = createSlotIdentityRegistry({ db })
   slotRegistry.ensureSlot({ rawId: 'vm-01', provider: 'anthropic', email: 'u1@example.com' })
   slotRegistry.ensureSlot({ rawId: 'gemini-old111111111111111111111', provider: 'gemini', email: 'g1@example.com' })
@@ -1133,32 +572,37 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.match(pgEventListSql, /ILIKE/)
 
   // Tracker with mock PG pool: recovers cleanly from transient flush error without losing live stats
-  const db = openDatabase({ dataDir: tmp })
-  const pgTracker = createCredentialLifecycleTracker({ db, pgPool: mockPgPool, flushIntervalMs: 0 })
-  pgTracker.onCredentialLoaded({
-    slotId: 'vm-31',
-    provider: 'openai',
-    credentialKey: 'openai:acc-pg',
-    email: 'pg@example.com',
-  })
-  pgTracker.recordRequest({ vm_id: 'vm-31', status: 200, input_tokens: 400, output_tokens: 100, total_cost: 0.04 })
+  const { db, close } = await openTestDatabase({ prefix: 'db_lc_pg' })
+  try {
+    const pgTracker = createCredentialLifecycleTracker({ db, pgPool: mockPgPool, flushIntervalMs: 0 })
+    pgTracker.onCredentialLoaded({
+      slotId: 'vm-31',
+      provider: 'openai',
+      credentialKey: 'openai:acc-pg',
+      email: 'pg@example.com',
+    })
+    pgTracker.recordRequest({ vm_id: 'vm-31', status: 200, input_tokens: 400, output_tokens: 100, total_cost: 0.04 })
 
-  failNext = true
-  await assert.rejects(() => pgTracker.flush(), /simulated pg transient error/)
-  assert.equal(pgTracker.getSlotLifecycleSummary('vm-31')?.requests, 1)
-  assert.equal(pgTracker.pendingCounts().pendingStructural, 1)
-  assert.equal(pgTracker.pendingCounts().pendingDeltas, 1)
+    failNext = true
+    await assert.rejects(() => pgTracker.flush(), /simulated pg transient error/)
+    assert.equal(pgTracker.getSlotLifecycleSummary('vm-31')?.requests, 1)
+    assert.equal(pgTracker.pendingCounts().pendingStructural, 1)
+    assert.equal(pgTracker.pendingCounts().pendingDeltas, 1)
 
-  const flushed = await pgTracker.flush()
-  assert.deepEqual(flushed, { structural: 1, deltas: 1, events: 1 })
-  assert.equal(pgTracker.pendingCounts().pendingStructural, 0)
-  assert.equal(pgTracker.pendingCounts().pendingDeltas, 0)
-  assert.equal(pgTracker.pendingCounts().pendingEvents, 0)
-  await pgTracker.stop()
+    const flushed = await pgTracker.flush()
+    assert.deepEqual(flushed, { structural: 1, deltas: 1, events: 1 })
+    assert.equal(pgTracker.pendingCounts().pendingStructural, 0)
+    assert.equal(pgTracker.pendingCounts().pendingDeltas, 0)
+    assert.equal(pgTracker.pendingCounts().pendingEvents, 0)
+    await pgTracker.stop()
+  } finally {
+    await close()
+  }
 })
 
-test('credential lifecycles 084 metadata, owner_user_id tenant isolation & backfill, summary overlay, events dedup, banned status, and multicast ended listeners', async () => {
-  const db = openDatabase({ dataDir: tmp })
+test('credential lifecycles 084 metadata, owner_user_id tenant isolation & backfill, summary overlay, events dedup, banned status, and multicast ended listeners', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'db_lc_084' })
+  t.after(async () => await close())
   const slotRegistry = createSlotIdentityRegistry({ db })
   slotRegistry.ensureSlot({ rawId: 'vm-11', provider: 'anthropic', email: 'alice@tenant-a.test' })
   slotRegistry.ensureSlot({ rawId: 'vm-21', provider: 'openai', email: 'bob@tenant-b.test' })
@@ -1391,4 +835,418 @@ test('credential lifecycles 084 metadata, owner_user_id tenant isolation & backf
   } finally {
     await tracker.stop()
   }
+})
+
+test('slot identity & credential lifecycle batch prefetch use 1 ANY($1::text[]) PG query, honor canonicalSlotId, and never resurrect unflushed terminations', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'db_batch_prefetch' })
+  t.after(async () => await close())
+
+  // Seed slot identities (including exact slot_id vs active raw_id precedence pair + Gemini canonical IDs).
+  await upsertSlotIdentitiesBatchPgAsync(pgPool, [
+    { slot_id: 'vm-01', raw_id: 'vm-01', provider: 'anthropic', slot_seq: 1, slot_code: 'vm-a-01', active: true },
+    { slot_id: 'vm-31', raw_id: 'vm-31', provider: 'openai', slot_seq: 1, slot_code: 'vm-c-01', active: true },
+    {
+      slot_id: 'gemini:gemini-aaa111111111111111111111',
+      raw_id: 'gemini-aaa111111111111111111111',
+      provider: 'gemini',
+      slot_seq: 1,
+      slot_code: 'g-01',
+      active: true,
+    },
+    {
+      slot_id: 'gemini:custom-gem',
+      raw_id: 'custom-gem',
+      provider: 'gemini',
+      slot_seq: 2,
+      slot_code: 'g-02',
+      active: true,
+    },
+    {
+      slot_id: 'dup-id',
+      raw_id: 'dup-id',
+      provider: 'anthropic',
+      slot_seq: 9,
+      slot_code: 'vm-a-09',
+      active: false,
+      updated_at: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      slot_id: 'dup-other',
+      raw_id: 'dup-id',
+      provider: 'anthropic',
+      slot_seq: 10,
+      slot_code: 'vm-a-10',
+      active: true,
+      updated_at: '2026-01-02T00:00:00.000Z',
+    },
+  ])
+
+  // Exact slot_id takes precedence over raw_id fallback match.
+  const precedenceMap = await listSlotIdentitiesByIdsPgAsync(pgPool, ['dup-id'])
+  assert.equal(precedenceMap.get('dup-id')?.slot_code, 'vm-a-09')
+  assert.equal(precedenceMap.get('dup-other')?.slot_code, 'vm-a-10')
+
+  // Seed active & ended credential lifecycles (two active rows on vm-01 to verify DISTINCT ON ordering).
+  await upsertCredentialLifecyclesBatchPgAsync(pgPool, [
+    {
+      lifecycle_id: 'lc-vm01-old',
+      credential_key: 'claude:old',
+      provider: 'anthropic',
+      slot_id: 'vm-01',
+      status: 'active',
+      loaded_at: '2026-01-01T00:00:00.000Z',
+      requests: 2,
+    },
+    {
+      lifecycle_id: 'lc-vm01-new',
+      credential_key: 'claude:new',
+      provider: 'anthropic',
+      slot_id: 'vm-01',
+      status: 'active',
+      loaded_at: '2026-01-02T00:00:00.000Z',
+      requests: 11,
+    },
+    {
+      lifecycle_id: 'lc-gem',
+      credential_key: 'gemini:email:g@example.test',
+      provider: 'gemini',
+      slot_id: 'gemini:custom-gem',
+      status: 'active',
+      loaded_at: '2026-01-02T01:00:00.000Z',
+      requests: 5,
+    },
+    {
+      lifecycle_id: 'lc-vm31-ended',
+      credential_key: 'openai:ended',
+      provider: 'openai',
+      slot_id: 'vm-31',
+      status: 'revoked',
+      loaded_at: '2026-01-01T00:00:00.000Z',
+      ended_at: '2026-01-02T00:00:00.000Z',
+    },
+  ])
+
+  const lcMap = await listActiveCredentialLifecyclesBySlotsPgAsync(pgPool, ['vm-01', 'vm-31', 'gemini:custom-gem'])
+  assert.equal(lcMap.get('vm-01')?.lifecycle_id, 'lc-vm01-new')
+  assert.equal(lcMap.get('gemini:custom-gem')?.lifecycle_id, 'lc-gem')
+  assert.equal(lcMap.has('vm-31'), false)
+
+  // Build tracked pgPool and registries whose sync repo methods throw on cache miss.
+  const queries = []
+  let holdNextWrite = null
+  let releaseWrite = null
+  const trackedPool = {
+    async query(sql, params) {
+      const s = String(sql)
+      queries.push({ sql: s, params })
+      if (holdNextWrite && /^\s*INSERT INTO credential_lifecycles/i.test(s)) {
+        await holdNextWrite
+      }
+      return pgPool.query(sql, params)
+    },
+  }
+
+  // Construct registry before arming repo trap; clear cache by creating against an empty fake repo.
+  const throwingSlotRepo = {
+    list() {
+      return []
+    },
+    get() {
+      throw new Error('unexpected sync slotRepo.get')
+    },
+    getByRawId() {
+      throw new Error('unexpected sync slotRepo.getByRawId')
+    },
+  }
+  const slotRegistry = createSlotIdentityRegistry({
+    db,
+    pgPool: trackedPool,
+    slotIdentitiesRepo: throwingSlotRepo,
+  })
+
+  const items = [
+    { id: 'vm-01', platform: 'anthropic' },
+    { id: 'vm-31', kind: 'codex' },
+    'gemini-aaa111111111111111111111',
+    { id: 'custom-gem', provider: 'gemini' },
+    { id: 'vm-missing', platform: 'anthropic' },
+  ]
+  queries.length = 0
+  const prefetchedSlots = await slotRegistry.prefetchSlotIdentitiesAsync(items)
+  assert.equal(queries.length, 1)
+  assert.match(queries[0].sql, /ANY\(\$1::text\[\]\)/)
+  assert.equal(prefetchedSlots.get('vm-01')?.slot_code, 'vm-a-01')
+  assert.equal(prefetchedSlots.get('vm-31')?.slot_code, 'vm-c-01')
+  assert.equal(prefetchedSlots.get('gemini-aaa111111111111111111111')?.slot_code, 'g-01')
+  assert.equal(prefetchedSlots.get('custom-gem')?.slot_code, 'g-02')
+  assert.equal(prefetchedSlots.get('vm-missing'), null)
+
+  // Warm entries skip PG completely.
+  queries.length = 0
+  const warmSlots = await slotRegistry.prefetchSlotIdentitiesAsync(['vm-01', 'vm-31', 'custom-gem'])
+  assert.equal(queries.length, 0)
+  assert.equal(warmSlots.get('custom-gem')?.slot_code, 'g-02')
+
+  // force: true re-queries PG in 1 batch.
+  const forcedSlots = await slotRegistry.prefetchSlotIdentitiesAsync(['vm-01', 'vm-31'], { force: true })
+  assert.equal(queries.length, 1)
+  assert.equal(forcedSlots.get('vm-01')?.slot_code, 'vm-a-01')
+
+  // Tracker batch prefetch (not hydrated yet -> cache miss).
+  const tracker = createCredentialLifecycleTracker({ db, pgPool: trackedPool, slotRegistry, flushIntervalMs: 0 })
+  t.after(async () => await tracker.stop())
+  tracker.repo.getActiveBySlot = () => {
+    throw new Error('unexpected sync lifecycleRepo.getActiveBySlot')
+  }
+
+  queries.length = 0
+  const prefetchedLc = await tracker.prefetchSlotLifecycleSummariesAsync([
+    { id: 'vm-01', platform: 'anthropic' },
+    { id: 'vm-31', kind: 'codex' },
+    { id: 'custom-gem', provider: 'gemini' },
+  ])
+  assert.equal(queries.length, 1)
+  assert.match(queries[0].sql, /DISTINCT ON \(slot_id\)/i)
+  assert.match(queries[0].sql, /ANY\(\$1::text\[\]\)/)
+  assert.equal(prefetchedLc.get('vm-01')?.lifecycle_id, 'lc-vm01-new')
+  assert.equal(prefetchedLc.get('vm-01')?.requests, 11)
+  assert.equal(prefetchedLc.get('custom-gem')?.lifecycle_id, 'lc-gem')
+  assert.equal(prefetchedLc.get('vm-31'), null)
+
+  // Local termination BEFORE flush must NOT be resurrected by prefetchSlotLifecycleSummariesAsync.
+  tracker.onCredentialEnded({ slotId: 'vm-01', provider: 'anthropic', status: 'revoked', reason: 'oauth_revoked' })
+  const afterEndUnflushed = await tracker.prefetchSlotLifecycleSummariesAsync(['vm-01'])
+  assert.equal(afterEndUnflushed.get('vm-01'), null)
+  assert.equal(tracker.getSlotLifecycleSummary('vm-01'), null)
+
+  // Mid-flush termination (snapshotted out of pendingStructural) must ALSO NOT be resurrected.
+  holdNextWrite = new Promise((resolve) => {
+    releaseWrite = resolve
+  })
+  const flushPromise = tracker.flush()
+  const duringFlush = await tracker.prefetchSlotLifecycleSummariesAsync(['vm-01'])
+  assert.equal(duringFlush.get('vm-01'), null)
+  releaseWrite()
+  holdNextWrite = null
+  await flushPromise
+
+  // Sync fallback (pgPool: null) resolves identically for both helpers.
+  const syncSlotReg = createSlotIdentityRegistry({ db, pgPool: null })
+  const syncSlots = await syncSlotReg.prefetchSlotIdentitiesAsync([
+    { id: 'custom-gem', provider: 'gemini' },
+    'vm-missing',
+  ])
+  assert.equal(syncSlots.get('custom-gem')?.slot_code, 'g-02')
+  assert.equal(syncSlots.get('vm-missing'), null)
+
+  const syncTracker = createCredentialLifecycleTracker({ db, pgPool: null, flushIntervalMs: 0 })
+  t.after(async () => await syncTracker.stop())
+  const syncLc = await syncTracker.prefetchSlotLifecycleSummariesAsync([
+    { id: 'custom-gem', provider: 'gemini' },
+    'vm-31',
+  ])
+  assert.equal(syncLc.get('custom-gem')?.lifecycle_id, 'lc-gem')
+  assert.equal(syncLc.get('vm-31'), null)
+})
+
+test('buildVmList batch-prefetches slot identities and lifecycles with zero per-VM sync repo queries on miss', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'db_build_vmlist_prefetch' })
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vmlist-prefetch-'))
+  t.after(async () => {
+    await close()
+    fs.rmSync(project, { recursive: true, force: true })
+  })
+
+  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
+  fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+  for (const rec of [
+    { id: 'vm-01', status: 'running', schedulable: true, claude: { has_access: true, has_refresh: true } },
+    { id: 'vm-31', kind: 'codex', status: 'running', schedulable: true, codex: { has_access: true } },
+    { id: 'vm-99', status: 'stopped', schedulable: false },
+  ]) {
+    fs.writeFileSync(path.join(project, 'vms', `${rec.id}.json`), JSON.stringify(rec))
+  }
+
+  // Construct empty registries BEFORE inserting rows into PG to simulate cross-instance cache misses.
+  const slotQueries = []
+  const lcQueries = []
+  const trackedPool = {
+    async query(sql, params) {
+      const s = String(sql)
+      if (/FROM slot_identities/i.test(s)) slotQueries.push({ sql: s, params })
+      if (/FROM credential_lifecycles/i.test(s)) lcQueries.push({ sql: s, params })
+      return pgPool.query(sql, params)
+    },
+  }
+  const slotRegistry = createSlotIdentityRegistry({ db, pgPool: trackedPool })
+  const lifecycleTracker = createCredentialLifecycleTracker({
+    db,
+    pgPool: trackedPool,
+    slotRegistry,
+    flushIntervalMs: 0,
+  })
+  t.after(async () => await lifecycleTracker.stop())
+
+  await upsertSlotIdentitiesBatchPgAsync(pgPool, [
+    { slot_id: 'vm-01', raw_id: 'vm-01', provider: 'anthropic', slot_seq: 1, slot_code: 'vm-a-01', active: true },
+    { slot_id: 'vm-31', raw_id: 'vm-31', provider: 'openai', slot_seq: 1, slot_code: 'vm-c-01', active: true },
+  ])
+  await upsertCredentialLifecyclesBatchPgAsync(pgPool, [
+    {
+      lifecycle_id: 'lc-vmlist-1',
+      credential_key: 'claude:vmlist-1',
+      provider: 'anthropic',
+      slot_id: 'vm-01',
+      slot_code: 'vm-a-01',
+      status: 'active',
+      loaded_at: '2026-01-03T00:00:00.000Z',
+      requests: 7,
+    },
+  ])
+
+  slotRegistry.repo.get = () => {
+    throw new Error('unexpected per-VM sync slotRegistry.repo.get')
+  }
+  slotRegistry.repo.getByRawId = () => {
+    throw new Error('unexpected per-VM sync slotRegistry.repo.getByRawId')
+  }
+  lifecycleTracker.repo.getActiveBySlot = () => {
+    throw new Error('unexpected per-VM sync lifecycleTracker.repo.getActiveBySlot')
+  }
+
+  const res = await buildVmList({
+    cfg: { paths: { project, data: path.join(project, 'data') } },
+    accountQuota: {
+      config: { safety_ratio: 0.95 },
+      snapshot: () => ({ accounts: [], safety_ratio: 0.95 }),
+      snapshotAsync: async () => ({ accounts: [], safety_ratio: 0.95 }),
+    },
+    slotRegistry,
+    lifecycleTracker,
+  })
+
+  assert.equal(res.ok, true)
+  assert.equal(slotQueries.length, 1, 'expected 1 batch slot_identities query across 3 VMs')
+  assert.equal(lcQueries.length, 1, 'expected 1 batch credential_lifecycles query across 3 VMs')
+  const byId = new Map(res.data.items.map((v) => [v.id, v]))
+  assert.equal(byId.get('vm-01')?.slot_code, 'vm-a-01')
+  assert.equal(byId.get('vm-01')?.credential_lifecycle?.requests, 7)
+  assert.equal(byId.get('vm-31')?.slot_code, 'vm-c-01')
+  assert.equal(byId.get('vm-31')?.credential_lifecycle, null)
+  assert.equal(byId.get('vm-99')?.slot_code ?? null, null)
+  assert.equal(byId.get('vm-99')?.credential_lifecycle, null)
+})
+
+test('prefetchSlotLifecycleSummariesAsync never resurrects pre-commit MVCC rows when flush completes mid-await', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'db_lc_mvcc_race' })
+  t.after(async () => await close())
+
+  let holdSelect = null
+  let releaseSelect = null
+  let selectStarted = null
+  const racePool = {
+    async query(sql, params) {
+      const res = await pgPool.query(sql, params)
+      if (holdSelect && /SELECT DISTINCT ON \(slot_id\)/i.test(String(sql))) {
+        selectStarted?.()
+        await holdSelect
+      }
+      return res
+    },
+  }
+
+  // Case A: terminated before prefetch -> SELECT snapshots pre-commit active row -> flush commits revoked & drains -> SELECT resolves.
+  const tracker = createCredentialLifecycleTracker({ db, pgPool: racePool, flushIntervalMs: 0 })
+  t.after(async () => await tracker.stop())
+  const loaded = tracker.onCredentialLoaded({
+    slotId: 'vm-race-1',
+    provider: 'anthropic',
+    credentialKey: 'claude:race-1',
+  })
+  await tracker.flush()
+  tracker.onCredentialEnded({ slotId: 'vm-race-1', provider: 'anthropic', status: 'revoked', reason: 'oauth_revoked' })
+  assert.equal(tracker.getSlotLifecycleSummary('vm-race-1'), null)
+
+  let onStartedA
+  const startedA = new Promise((resolve) => {
+    onStartedA = resolve
+  })
+  selectStarted = onStartedA
+  holdSelect = new Promise((resolve) => {
+    releaseSelect = resolve
+  })
+  const prefetchPromiseA = tracker.prefetchSlotLifecycleSummariesAsync(['vm-race-1'])
+  await startedA
+
+  // Commit termination to PG while prefetch holds the pre-commit MVCC result (drains pendingStructural & flushingEndedIds).
+  await tracker.flush()
+  const dbRow = (
+    await pgPool.query('SELECT status FROM credential_lifecycles WHERE lifecycle_id = $1', [loaded.lifecycle_id])
+  ).rows[0]
+  assert.equal(dbRow?.status, 'revoked')
+
+  releaseSelect()
+  holdSelect = null
+  selectStarted = null
+  const resA = await prefetchPromiseA
+  assert.equal(resA.get('vm-race-1'), null, 'stale pre-commit row must not be returned')
+  assert.equal(
+    tracker.getSlotLifecycleSummary('vm-race-1'),
+    null,
+    'stale pre-commit row must not resurrect activeBySlot',
+  )
+
+  // Case B: cold prefetch starts -> SELECT snapshots vm-race-2 & unrelated vm-keep -> vm-race-2 terminates & flushes mid-await.
+  await upsertCredentialLifecyclesBatchPgAsync(pgPool, [
+    {
+      lifecycle_id: 'lc-race-2',
+      credential_key: 'claude:race-2',
+      provider: 'anthropic',
+      slot_id: 'vm-race-2',
+      status: 'active',
+      loaded_at: '2026-01-04T00:00:00.000Z',
+    },
+    {
+      lifecycle_id: 'lc-keep-1',
+      credential_key: 'claude:keep-1',
+      provider: 'anthropic',
+      slot_id: 'vm-keep',
+      status: 'active',
+      loaded_at: '2026-01-04T00:00:00.000Z',
+    },
+  ])
+  const coldTracker = createCredentialLifecycleTracker({ db, pgPool: racePool, flushIntervalMs: 0 })
+  t.after(async () => await coldTracker.stop())
+
+  let onStartedB
+  const startedB = new Promise((resolve) => {
+    onStartedB = resolve
+  })
+  selectStarted = onStartedB
+  holdSelect = new Promise((resolve) => {
+    releaseSelect = resolve
+  })
+  const prefetchPromiseB = coldTracker.prefetchSlotLifecycleSummariesAsync(['vm-race-2', 'vm-keep'])
+  await startedB
+
+  coldTracker.onCredentialLoaded({
+    slotId: 'vm-race-2',
+    provider: 'anthropic',
+    credentialKey: 'claude:race-2-mid',
+  })
+  coldTracker.onCredentialEnded({
+    slotId: 'vm-race-2',
+    provider: 'anthropic',
+    status: 'revoked',
+    reason: 'oauth_revoked',
+  })
+  await coldTracker.flush()
+
+  releaseSelect()
+  holdSelect = null
+  selectStarted = null
+  const resB = await prefetchPromiseB
+  assert.equal(resB.get('vm-race-2'), null, 'mid-await ended+flushed slot must not resurrect')
+  assert.equal(coldTracker.getSlotLifecycleSummary('vm-race-2'), null)
+  assert.equal(resB.get('vm-keep')?.lifecycle_id, 'lc-keep-1', 'unrelated slot must still hydrate cleanly')
 })

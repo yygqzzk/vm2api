@@ -320,7 +320,7 @@ export function vmCooldown(
 /** Claude / Gemini 席位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
-    return `控制面在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（账号并发上限）；不含外部直连 worker 请求，不等于物理执行位或排队数`
+    return `控制面当前在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（单账号并发上限；不含直连分流请求）`
   const used = Number(vm.seats_used) || 0
   const queued = Number(vm.queue_depth) || 0
   const parts = [`席位 ${used}/${Number(vm.seats_max) || 0}`]
@@ -432,7 +432,7 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
     exp.cls !== 'ok' &&
     exp.cls !== 'caution'
   ) {
-    return { cls: 'bad', key: 'bad', text: '被吊销' }
+    return { cls: 'bad', key: 'bad', text: '已吊销' }
   }
   if (ticketExpiredDead(vm)) return { cls: 'bad', key: 'bad', text: '已过期' }
   const u5 = pct(vm.utilization_5h)
@@ -846,7 +846,7 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
     exp.cls !== 'ok' &&
     exp.cls !== 'caution'
   ) {
-    return { key: 'bad', text: '被吊销', cls: 'bad' }
+    return { key: 'bad', text: '已吊销', cls: 'bad' }
   }
   // 过期无 refresh 才是死票。有 refresh 时 leftover 过期 access 仍可刷。
   if (ticketExpiredDead(vm)) return { key: 'bad', text: '已过期', cls: 'bad' }

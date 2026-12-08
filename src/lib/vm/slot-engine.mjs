@@ -13,8 +13,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { OFFICIAL_303_PRESET, parsePersonaPreset } from '../identity/persona-template.mjs'
 import { resolveGlobalUnifiedPreset } from '../identity/system-prompt-spec.mjs'
+import { CLAUDE_CODE_SPEC_VERSION } from '../protocol/claude-code-spec.mjs'
 import { isCodexVm } from './vm-kind.mjs'
-import { isCustomOsSlot, sharedClaudeGuestPath, sharedProfilesGuestDir } from './custom-os-runtime.mjs'
+import {
+  CUSTOM_OS_STORE_GUEST_DIR,
+  isCustomOsSlot,
+  resolveHostSharedStoreDir,
+  sharedClaudeGuestPath,
+  sharedProfilesGuestDir,
+} from './custom-os-runtime.mjs'
 import { slotHome } from './slot-identity.mjs'
 
 export const INFERENCE_ENGINES = Object.freeze(['rust'])
@@ -44,7 +51,7 @@ export const REMOTE_CRAG_ENTRY = `${REMOTE_LIVE_DIR}/crag-kernel`
 export const CRAG_CLAUDE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$/
 export const CRAG_CLAUDE_DIR_RE = /^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)$/
 export const CRAG_CLAUDE_PATH_RE = /^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\/claude$/
-export const CRAG_CLAUDE_VERSION = '2.1.321'
+export const CRAG_CLAUDE_VERSION = CLAUDE_CODE_SPEC_VERSION || '2.1.337'
 export const REMOTE_CRAG_CLAUDE = `${REMOTE_LIVE_DIR}/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`
 export const LOCAL_CRAG_CLAUDE = `/home/kincli/.kin/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`
 export const CONTAINER_CRAG_V2_CLAUDE = LOCAL_CRAG_CLAUDE
@@ -246,6 +253,79 @@ export function activeCragManifestForSlot(projectRoot, vm = null, homeDir = '') 
     if (manifest && resolveManifestClaudePath(manifest)) return manifest
   }
   return null
+}
+
+const SHARED_STORE_CLAUDE_CURRENT_RE = /^versions\/(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\/claude$/
+
+function readSharedStoreClaudeVersion(projectRoot = '', options = null) {
+  const storeRoot = resolveHostSharedStoreDir(projectRoot, options)
+  if (!storeRoot) return ''
+  try {
+    const rawTarget = fs.readlinkSync(path.join(storeRoot, 'claude', 'current')).replaceAll('\\', '/')
+    const match = SHARED_STORE_CLAUDE_CURRENT_RE.exec(rawTarget)
+    return match ? match[1] : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * SSOT resolver for the active native Claude Code (`claude` ELF) binary across
+ * local Docker / legacy KVM slots, Custom-OS read-only shared store slots, and
+ * cluster `bakedKernel` slots. Always prefers the verified CRAG `manifest.json`
+ * (`officialClaude.path` / `officialClaude.version`) and only falls back to
+ * `CRAG_CLAUDE_VERSION` when no manifest or shared-store symlink exists.
+ */
+export function resolveActiveCragClaude(projectRoot = '', vm = null, host = {}) {
+  const opts = host && typeof host === 'object' ? host : {}
+  const effectiveRoot = projectRoot || opts.projectRoot || ''
+  const bakedKernel = opts.bakedKernel === true
+  const homeDir = !bakedKernel
+    ? opts.homeDir || (effectiveRoot && vm?.id ? path.join(effectiveRoot, 'vms', String(vm.id), 'cli-home') : '')
+    : ''
+  const manifest =
+    opts.manifest ||
+    vm?.kernel_installation?.manifest ||
+    readManifestJsonFromDir(opts.cragRoot) ||
+    (homeDir ? readManifestJsonFromDir(path.join(homeDir, '.kin', 'crag-v2')) : null) ||
+    (effectiveRoot || process.env.KIN_CRAG_V2_ROOT
+      ? activeCragManifestForSlot(effectiveRoot, bakedKernel ? { ...vm, id: '' } : vm, '')
+      : null)
+  const fromManifest = resolveManifestClaudePath(manifest)
+  const customOs = !bakedKernel && isCustomOsSlot(vm, opts)
+  const storeVersion = customOs ? readSharedStoreClaudeVersion(effectiveRoot, opts) : ''
+  const version = fromManifest?.version || storeVersion || CRAG_CLAUDE_VERSION
+  const relativePath = fromManifest?.path || `claude-code-${version}/claude`
+  const storeGuestDir = String(opts.storeGuestDir || CUSTOM_OS_STORE_GUEST_DIR).replace(/\/+$/, '')
+  const guestCurrentBin = `${storeGuestDir}/claude/current`
+  const guestVersionedBin = sharedClaudeGuestPath(version, storeGuestDir)
+  const bin = bakedKernel
+    ? cragClaudePathForHost(relativePath, { bakedKernel: true }, vm)
+    : customOs
+      ? guestCurrentBin
+      : cragClaudePathForHost(relativePath, { bakedKernel: false }, vm)
+  let hostBin = ''
+  if (!bakedKernel) {
+    if (customOs) {
+      const storeRoot = resolveHostSharedStoreDir(effectiveRoot, opts)
+      if (storeRoot) {
+        hostBin = path.join(storeRoot, 'claude', 'versions', storeVersion || version, 'claude')
+      }
+    } else if (homeDir) {
+      hostBin = path.join(homeDir, '.kin', 'crag-v2', ...relativePath.split('/'))
+    }
+  }
+  return {
+    bin,
+    hostBin,
+    version,
+    relativePath,
+    manifest,
+    bakedKernel,
+    customOs,
+    sharedStore: customOs,
+    guestVersionedBin: customOs ? guestVersionedBin : bin,
+  }
 }
 
 export const KERNEL_NATIVE_SLOT_COUNT = 20
@@ -550,14 +630,8 @@ export function resolveSlotClaude(vm, routing = {}, host = {}) {
   const dataplane = resolveKernelDataplane(vm, routing)
   const native = dataplane === 'crag' && resolveCragKernelVersion(vm, routing) === 'v2'
   if (native) {
-    const manifest =
-      host?.manifest ||
-      vm?.kernel_installation?.manifest ||
-      readManifestJsonFromDir(host?.cragRoot) ||
-      (host?.homeDir ? readManifestJsonFromDir(path.join(host.homeDir, '.kin', 'crag-v2')) : null)
-    const fromManifest = resolveManifestClaudePath(manifest)
-    const relPath = fromManifest?.path || `claude-code-${CRAG_CLAUDE_VERSION}/claude`
-    const version = fromManifest?.version || CRAG_CLAUDE_VERSION
+    const active = resolveActiveCragClaude(host?.projectRoot || '', vm, host)
+    const { manifest, relativePath: relPath, version } = active
     const caps =
       host?.capabilities ||
       manifest?.capabilities ||

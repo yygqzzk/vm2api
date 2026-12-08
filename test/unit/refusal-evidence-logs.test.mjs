@@ -1,9 +1,9 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createDatabase } from '../../src/lib/db/database.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
 import {
   getRefusalEvidence,
@@ -18,10 +18,9 @@ import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 
-async function withTempDb(fn) {
+async function withTempDb(t, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-refusal-evidence-'))
-  const dbPath = path.join(dir, 'kin.db')
-  const db = createDatabase({ dbPath })
+  const db = await useTestDatabase(t)
   try {
     return await fn({ db, dir })
   } finally {
@@ -81,8 +80,8 @@ function insertOldRequest(
   ).run(requestId, vmId || 'vm-01', ts)
 }
 
-test('retention cleanup preserves summary, debug, and attempts for referenced ban/refusal logs while pruning normal logs', async () => {
-  await withTempDb(async ({ db, dir }) => {
+test('retention cleanup preserves summary, debug, and attempts for referenced ban/refusal logs while pruning normal logs', async (t) => {
+  await withTempDb(t, async ({ db, dir }) => {
     const repo = new UsageLogsRepo(db)
     const view = new UsageLogsView(db)
     const devices = new RefusalDeviceBlocksRepo(db)
@@ -173,8 +172,8 @@ test('retention cleanup preserves summary, debug, and attempts for referenced ba
   })
 })
 
-test('debug maxBytes trim snapshots referenced debug payloads before evicting them', async () => {
-  await withTempDb(({ db }) => {
+test('debug maxBytes trim snapshots referenced debug payloads before evicting them', async (t) => {
+  await withTempDb(t, ({ db }) => {
     const repo = new UsageLogsRepo(db)
     const devices = new RefusalDeviceBlocksRepo(db)
     const nowTs = new Date().toISOString()
@@ -196,8 +195,8 @@ test('debug maxBytes trim snapshots referenced debug payloads before evicting th
   })
 })
 
-test('archived refusal evidence enforces strict tenant owner isolation', async () => {
-  await withTempDb(({ db }) => {
+test('archived refusal evidence enforces strict tenant owner isolation', async (t) => {
+  await withTempDb(t, ({ db }) => {
     const repo = new UsageLogsRepo(db)
     const view = new UsageLogsView(db)
     const sessions = new RefusalSessionBlocksRepo(db)
@@ -252,8 +251,8 @@ test('archived refusal evidence enforces strict tenant owner isolation', async (
   })
 })
 
-test('orphaned refusal evidence is pruned only after all referencing ban/refusal rows are removed', async () => {
-  await withTempDb(({ db }) => {
+test('orphaned refusal evidence is pruned only after all referencing ban/refusal rows are removed', async (t) => {
+  await withTempDb(t, ({ db }) => {
     const repo = new UsageLogsRepo(db)
     const devices = new RefusalDeviceBlocksRepo(db)
     const sessions = new RefusalSessionBlocksRepo(db)
@@ -280,8 +279,8 @@ test('orphaned refusal evidence is pruned only after all referencing ban/refusal
   })
 })
 
-test('RequestAttemptsRepo.cleanup archives referenced attempts before deleting and rowToAttempt normalizes archived rows', async () => {
-  await withTempDb(({ db }) => {
+test('RequestAttemptsRepo.cleanup archives referenced attempts before deleting and rowToAttempt normalizes archived rows', async (t) => {
+  await withTempDb(t, ({ db }) => {
     const repo = new UsageLogsRepo(db)
     const attemptsRepo = new RequestAttemptsRepo(db)
     const sessions = new RefusalSessionBlocksRepo(db)
@@ -290,7 +289,7 @@ test('RequestAttemptsRepo.cleanup archives referenced attempts before deleting a
     insertOldRequest(db, repo, { requestId: 'req_startup_att', ts: oldTs, sessionId: 'sess-startup' })
     db.prepare(
       `UPDATE request_attempts
-       SET error_details_json = ?, usage_json = ?, downstream_committed = 1, provider_attempt_id = 'attempt_1'
+       SET error_details_json = ?, usage_json = ?, downstream_committed = 1, provider_attempt_id = 1
        WHERE request_id = ?`,
     ).run(
       JSON.stringify({ upstream_type: 'policy_refusal', message: 'blocked by policy' }),
@@ -312,8 +311,8 @@ test('RequestAttemptsRepo.cleanup archives referenced attempts before deleting a
   })
 })
 
-test('archiveReferencedRefusalEvidence refreshes attempts_json when live attempt rows finalize before pruning', async () => {
-  await withTempDb(({ db }) => {
+test('archiveReferencedRefusalEvidence refreshes attempts_json when live attempt rows finalize before pruning', async (t) => {
+  await withTempDb(t, ({ db }) => {
     const repo = new UsageLogsRepo(db)
     const sessions = new RefusalSessionBlocksRepo(db)
     const oldTs = new Date(Date.now() - 20 * 86400_000).toISOString()
@@ -348,8 +347,8 @@ test('archiveReferencedRefusalEvidence refreshes attempts_json when live attempt
   })
 })
 
-test('UsageLogsView archived fallback enforces all SQL-backed filters alongside request_id', async () => {
-  await withTempDb(({ db }) => {
+test('UsageLogsView archived fallback enforces all SQL-backed filters alongside request_id', async (t) => {
+  await withTempDb(t, ({ db }) => {
     const repo = new UsageLogsRepo(db)
     const view = new UsageLogsView(db)
     const sessions = new RefusalSessionBlocksRepo(db)
@@ -389,8 +388,8 @@ test('UsageLogsView archived fallback enforces all SQL-backed filters alongside 
   })
 })
 
-test('archiveReferencedRefusalEvidence merges live attempts into archived chain without dropping pruned earlier attempts', async () => {
-  await withTempDb(({ db }) => {
+test('archiveReferencedRefusalEvidence merges live attempts into archived chain without dropping pruned earlier attempts', async (t) => {
+  await withTempDb(t, ({ db }) => {
     const repo = new UsageLogsRepo(db)
     const sessions = new RefusalSessionBlocksRepo(db)
     const oldTs = new Date(Date.now() - 10 * 86400_000).toISOString()

@@ -6,10 +6,18 @@ import path from 'node:path'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { syncVmTimezoneFromProxy } from '../../src/lib/vm/proxy-timezone.mjs'
 
+function makeStubDb() {
+  return {
+    prepare: () => ({ all: () => [], get: () => null, run: () => ({ changes: 0 }) }),
+    exec() {},
+  }
+}
+
 function fixture(t, lookup) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'proxy-geo-refresh-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const pool = new ProxyPool({
+    db: makeStubDb(),
     dataDir: path.join(root, 'data'),
     geoLookup: lookup,
     geoV6Lookup: async () => ({ ok: true, geo: { ip: '2001:db8::1', timezone: 'Asia/Hong_Kong' } }),

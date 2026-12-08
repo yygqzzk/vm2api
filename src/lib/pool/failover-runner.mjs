@@ -44,6 +44,7 @@ import {
   formatNodeKey,
   formatSchedulerError,
   inferModelFamily,
+  resolveExitId,
 } from '../scheduler/scheduler-runtime.mjs'
 
 const SEARCH_REPAIR_IDLE_MS = 60 * 60 * 1000
@@ -402,7 +403,7 @@ function attemptUpstreamStatus(result) {
   return result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status ?? null
 }
 
-function buildRustFailureReport(result, policy, error = null) {
+function buildRustFailureReport(result, policy, error = null, { selected = null, proxyPool = null } = {}) {
   const httpStatus = Number(result?.status ?? error?.status ?? 0) || 0
   const sub503 =
     httpStatus === 503
@@ -450,6 +451,7 @@ function buildRustFailureReport(result, policy, error = null) {
       status: httpStatus,
       errorCode: rawCode,
       reason: policy?.reason || '',
+      scope: policy?.scope || '',
       upstreamType: result?.body?.error?.type || '',
       isTimeout,
       isTransport,
@@ -465,12 +467,22 @@ function buildRustFailureReport(result, policy, error = null) {
     const parsedHdr = Number(hdr)
     if (Number.isFinite(parsedHdr) && parsedHdr > 0) retryAfterSec = Math.max(1, Math.ceil(parsedHdr))
   }
+  const exitId = selected
+    ? resolveExitId({
+        vm:
+          selected.vm ||
+          (selected.vmId ? { id: selected.vmId, proxy: selected.proxy, proxy_id: selected.proxyId } : null),
+        proxy: selected.proxy || selected.vm?.proxy || null,
+        proxyPool,
+      })
+    : null
   return {
     http_status: httpStatus,
     error_class: errorClass,
     ...(rawCode ? { error_signature: rawCode.slice(0, 128) } : {}),
     ...(rawMsg ? { error_message: rawMsg.slice(0, 300) } : {}),
     ...(retryAfterSec != null ? { retry_after_sec: retryAfterSec } : {}),
+    ...(exitId ? { exit_id: exitId } : {}),
   }
 }
 
@@ -776,7 +788,6 @@ export class FailoverRunner {
     scheduler,
     schedulerRuntime = null,
     getSchedulerRuntime = null,
-    stickyRouter = null,
     attemptsRepo = null,
     rateLimitService = null,
     requestLog = null,
@@ -791,7 +802,6 @@ export class FailoverRunner {
     this.scheduler = scheduler
     this.schedulerRuntime = schedulerRuntime || null
     this._getSchedulerRuntime = typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime : null
-    this.stickyRouter = stickyRouter
     this.attemptsRepo = attemptsRepo
     this.rateLimitService = rateLimitService
     this.requestLog = requestLog || null
@@ -1355,6 +1365,7 @@ export class FailoverRunner {
         error_signature: failureReport.error_signature,
         error_message: failureReport.error_message,
         retry_after_sec: failureReport.retry_after_sec,
+        ...(failureReport.exit_id ? { exit_id: failureReport.exit_id } : {}),
       })
 
       // keep_session_home: the home never hands the transcript to another node.
@@ -1434,6 +1445,7 @@ export class FailoverRunner {
           error_signature: failureReport.error_signature,
           error_message: failureReport.error_message,
           retry_after_sec: failureReport.retry_after_sec,
+          ...(failureReport.exit_id ? { exit_id: failureReport.exit_id } : {}),
         })
         return {
           done: true,
@@ -1985,7 +1997,10 @@ export class FailoverRunner {
           ) {
             commitLocalFailureSideEffects({ selected, policy, result })
             policy = attachFailureDecision({ ...policy, decision: undefined, action: 'stop' })
-            const failureReport = buildRustFailureReport(result, policy)
+            const failureReport = buildRustFailureReport(result, policy, null, {
+              selected,
+              proxyPool: this.scheduler?.proxyPool || null,
+            })
             await releaseActiveLeaseNow({
               outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
               http_status: failureReport.http_status || undefined,
@@ -1993,6 +2008,7 @@ export class FailoverRunner {
               error_signature: failureReport.error_signature,
               error_message: failureReport.error_message,
               retry_after_sec: failureReport.retry_after_sec,
+              ...(failureReport.exit_id ? { exit_id: failureReport.exit_id } : {}),
             })
             return { ...result, ...attribution(), finalState: result?.terminalState || 'rejected', policy }
           }
@@ -2011,7 +2027,10 @@ export class FailoverRunner {
 
           if (!shouldContinue(policy) && !kernelCapabilityHop) {
             commitLocalFailureSideEffects({ selected, policy, result })
-            const failureReport = buildRustFailureReport(result, policy)
+            const failureReport = buildRustFailureReport(result, policy, null, {
+              selected,
+              proxyPool: this.scheduler?.proxyPool || null,
+            })
             await releaseActiveLeaseNow({
               outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
               http_status: failureReport.http_status || undefined,
@@ -2019,6 +2038,7 @@ export class FailoverRunner {
               error_signature: failureReport.error_signature,
               error_message: failureReport.error_message,
               retry_after_sec: failureReport.retry_after_sec,
+              ...(failureReport.exit_id ? { exit_id: failureReport.exit_id } : {}),
             })
             return { ...result, ...attribution(), finalState: result?.terminalState || 'rejected', policy }
           }
@@ -2027,7 +2047,10 @@ export class FailoverRunner {
             signal,
             timeoutMs: Math.max(1, deadline - Date.now()),
           })
-          const nextFailureReport = buildRustFailureReport(result, policy)
+          const nextFailureReport = buildRustFailureReport(result, policy, null, {
+            selected,
+            proxyPool: this.scheduler?.proxyPool || null,
+          })
           const hopMs = Date.now() - attemptStarted
           if (isRetryableEmptyHop(policy)) {
             if (!emptyHopReleased(result) || pinVmId) {
@@ -2038,6 +2061,7 @@ export class FailoverRunner {
                 error_class: nextFailureReport.error_class,
                 error_signature: nextFailureReport.error_signature,
                 error_message: nextFailureReport.error_message,
+                ...(nextFailureReport.exit_id ? { exit_id: nextFailureReport.exit_id } : {}),
               })
               return incompleteHopResult(result, policy, attribution())
             }
@@ -2197,7 +2221,10 @@ export class FailoverRunner {
             policy = attachFailureDecision({ ...policy, decision: undefined, action: 'stop' })
           }
 
-          const initialFailureReport = buildRustFailureReport(result, policy, error)
+          const initialFailureReport = buildRustFailureReport(result, policy, error, {
+            selected,
+            proxyPool: this.scheduler?.proxyPool || null,
+          })
           if (committed || !shouldContinue(policy)) {
             await releaseActiveLeaseNow({
               outcome: initialFailureReport.error_class === 'timeout' ? 'timeout' : 'error',
@@ -2205,6 +2232,7 @@ export class FailoverRunner {
               error_class: initialFailureReport.error_class,
               error_signature: initialFailureReport.error_signature,
               error_message: initialFailureReport.error_message,
+              ...(initialFailureReport.exit_id ? { exit_id: initialFailureReport.exit_id } : {}),
             })
             return { ...result, ...attribution(), finalState: result.terminalState, policy }
           }
@@ -2220,7 +2248,10 @@ export class FailoverRunner {
             }
             throw recoverErr
           }
-          const failureReport = buildRustFailureReport(result, policy, error)
+          const failureReport = buildRustFailureReport(result, policy, error, {
+            selected,
+            proxyPool: this.scheduler?.proxyPool || null,
+          })
           const hopMs = Date.now() - attemptStarted
           const nextStep = await advanceOrRetrySame({
             selected,

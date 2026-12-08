@@ -18,6 +18,19 @@ import { readAll, usagePoolEnabled } from '../../db/sqlite-pool.mjs'
 import { CREDENTIAL_REFRESH_FAIL } from '../../pool/availability.mjs'
 import { normalizeVmKind } from '../../vm/vm-kind.mjs'
 
+// Enriched VM records stay internal while snapshots are copied for checks and reports.
+export function copyNotifySnapshot(snapshot, fields = {}) {
+  const copy = { ...snapshot, ...fields }
+  if (Array.isArray(snapshot?.raw_vms)) {
+    Object.defineProperty(copy, 'raw_vms', {
+      value: snapshot.raw_vms,
+      enumerable: false,
+      configurable: true,
+    })
+  }
+  return copy
+}
+
 const PLATFORMS = Object.freeze(['anthropic', 'openai', 'google'])
 
 const GEMINI_RECOVERABLE_REASONS = new Set([
@@ -846,14 +859,17 @@ export async function collectOperationalSnapshot({
   const servers = collectServerSnapshot({ hostStatsFn, localDiskFn, clusterManager })
 
   let efficiency24h = null
-  if (auditRepo && typeof auditRepo.getSummary === 'function') {
+  if (auditRepo) {
     try {
-      efficiency24h = auditRepo.getSummary({ range: '24h', now })
+      if (typeof auditRepo.getSummaryAsync === 'function') {
+        efficiency24h = await auditRepo.getSummaryAsync({ range: '24h', now })
+      } else if (typeof auditRepo.getSummary === 'function') {
+        efficiency24h = auditRepo.getSummary({ range: '24h', now })
+      }
     } catch {}
   }
 
-  return {
-    ...(baseSnapshot || {}),
+  return copyNotifySnapshot(baseSnapshot, {
     at: new Date(now).toISOString(),
     platforms,
     periods,
@@ -862,5 +878,5 @@ export async function collectOperationalSnapshot({
     anthropic_400_recent: recentA400Stats.anthropic_400,
     servers,
     efficiency_24h: efficiency24h,
-  }
+  })
 }

@@ -1,3 +1,4 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -45,7 +46,7 @@ import { rustKernelPaths, isNeedsRefreshResult } from '../../src/lib/transport/r
 import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
 import { resetModelPolicy, saveModelPolicy } from '../../src/lib/protocol/model-policy.mjs'
 import { slotRuntimeOwner } from '../../src/lib/oauth/oauth-credentials.mjs'
-import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 import { socksUidFor } from '../../src/lib/vm/vm-runtime.mjs'
 import { gatewayRetryDecision } from '../../src/lib/fork/gateway-retry.mjs'
 import { REMOTE_CRAG_ENTRY } from '../../src/lib/vm/slot-engine.mjs'
@@ -1459,13 +1460,13 @@ test('CRAG session policy follows the panel unless the VM pins its seat limit', 
   }
 })
 
-test('model effort changes rewrite kernel.json without a routing save or restart', () => {
+test('model effort changes rewrite kernel.json without a routing save or restart', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kernel-effort-'))
   const routing = { compatibility: { persona_preset: 'official' } }
   const vm = { id: 'vm-09' }
   const configPath = path.join(root, 'vms', 'vm-09', 'run', 'kernel.json')
   const read = () => JSON.parse(fs.readFileSync(configPath, 'utf8'))
-  openDatabase({ dbPath: ':memory:' })
+  await useTestDatabase(t, { global: true })
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
   fs.writeFileSync(path.join(root, 'vms', 'vm-09.json'), JSON.stringify({ id: 'vm-09', status: 'running' }))
   try {
@@ -1573,7 +1574,7 @@ test('writeKernelConfig points cc at cc-node and crag at native Claude', () => {
       fs.readFileSync(writeKernelConfig(root, { id: 'vm-09', dataplane: 'crag' }, { token: 'tok' }).configPath, 'utf8'),
     )
     assert.equal(crag.dataplane, 'crag')
-    assert.equal(crag.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+    assert.equal(crag.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude')
     assert.equal(crag.crag_kernel_version, 'v2')
     assert.equal(crag.runtime_variant, 'crag-v2')
     const wrap = JSON.parse(
@@ -1659,7 +1660,7 @@ test('saved or switched Claude kernel owns the executable despite a legacy globa
       )
     const crag = config({ timezone: 'UTC' })
     assert.equal(crag.dataplane, 'crag')
-    assert.equal(crag.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+    assert.equal(crag.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude')
     assert.equal(crag.runtime_variant, 'crag-v2')
     const wrap = config({ dataplane: 'wrap' })
     assert.equal(wrap.dataplane, 'wrap')
@@ -1678,7 +1679,7 @@ test('writeKernelConfig adds CRAG v2 fields for a local slot and a cluster Docke
     const legacy = JSON.parse(
       fs.readFileSync(writeKernelConfig(root, { id: 'vm-09', dataplane: 'crag' }, { token: 'tok' }).configPath, 'utf8'),
     )
-    assert.equal(legacy.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+    assert.equal(legacy.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude')
     assert.equal(legacy.crag_kernel_version, 'v2')
     assert.equal(legacy.runtime_variant, 'crag-v2')
     assert.equal(legacy.license_dir, '/run/kin/crag-license')
@@ -1690,7 +1691,7 @@ test('writeKernelConfig adds CRAG v2 fields for a local slot and a cluster Docke
       ),
     )
     assert.equal(v2.dataplane, 'crag')
-    assert.equal(v2.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+    assert.equal(v2.claude_bin, '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude')
     assert.equal(v2.crag_kernel_version, 'v2')
     assert.equal(v2.runtime_variant, 'crag-v2')
     assert.equal(v2.license_dir, '/run/kin/crag-license')
@@ -1734,7 +1735,7 @@ test('writeKernelConfig adds CRAG v2 fields for a local slot and a cluster Docke
     )
     assert.equal(remote.crag_kernel_version, 'v2')
     assert.equal(remote.runtime_variant, 'crag-v2')
-    assert.equal(remote.claude_bin, '/opt/kin-live/crag-v2/claude-code-2.1.321/claude')
+    assert.equal(remote.claude_bin, '/opt/kin-live/crag-v2/claude-code-2.1.337/claude')
     assert.equal(remote.license_dir, '/run/kin/crag-license')
     assert.equal(remote.asset_dir, '/run/kin/crag-native-assets')
     const remoteEnabled = JSON.parse(
@@ -1850,10 +1851,10 @@ test('kernel.json rename keeps the control-plane gid while adopting the slot uid
     const changed = writeKernelConfig(root, vm, { token: 'tok', routing: full })
     assert.equal(changed.changed, true)
     const published = kernelOwned()
-    const controlGid = process.getgid()
+    const expectedGid = process.getuid() === 0 ? owner.gid : process.getgid()
     assert.ok(published.length >= 1)
     assert.ok(
-      published.every((call) => call.uid === owner.uid && call.gid === controlGid),
+      published.every((call) => call.uid === owner.uid && call.gid === expectedGid),
       JSON.stringify(published),
     )
     assert.ok(
@@ -1866,7 +1867,9 @@ test('kernel.json rename keeps the control-plane gid while adopting the slot uid
     assert.equal(again.changed, false)
     assert.equal(fs.readFileSync(again.configPath, 'utf8').includes('"persona_preset": "official_full'), true)
     assert.ok(
-      kernelOwned().some((call) => call.file === again.configPath && call.uid === owner.uid && call.gid === controlGid),
+      kernelOwned().some(
+        (call) => call.file === again.configPath && call.uid === owner.uid && call.gid === expectedGid,
+      ),
     )
   } finally {
     chown.mock.restore()

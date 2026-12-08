@@ -20,6 +20,7 @@ export function RequestIdSearch({
   }, [filters.requestId, filters.correlationId])
   return (
     <form
+      autoComplete='off'
       className='flex flex-wrap items-center gap-2'
       onSubmit={(event) => {
         event.preventDefault()

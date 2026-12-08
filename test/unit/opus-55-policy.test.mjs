@@ -1,6 +1,7 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import {
   normalizePolicy,
@@ -48,8 +49,8 @@ test('a saved dotted Opus 5.5 row keeps administrator overrides on the hyphen id
   assert.equal(migrated.aliases[legacy], canonical)
 })
 
-test('loading settings that predate Opus 5.5 appends the model without resetting Opus 5', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('loading settings that predate Opus 5.5 appends the model without resetting Opus 5', async (t) => {
+  await useTestDatabase(t, { global: true })
   try {
     const repo = new SettingsRepo()
     repo.set('model_policy', {

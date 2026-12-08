@@ -1,3 +1,4 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
@@ -208,10 +209,10 @@ test('gatewayModelCatalog filters by key group_type', () => {
   assert.equal(gatewayModelCatalog({ groupType: 'all' }).data.length, all.length)
 })
 
-test('enabled GPT image models are listed for openai and all keys, never for anthropic keys', async () => {
-  const { openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
+test('enabled GPT image models are listed for openai and all keys, never for anthropic keys', async (t) => {
+  const { closeDatabase } = await import('../../src/lib/db/database.mjs')
   const { loadGptModelPolicy, saveGptModelPolicy } = await import('../../src/lib/protocol/gpt-model-policy.mjs')
-  openDatabase({ dbPath: ':memory:' })
+  await useTestDatabase(t, { global: true })
   loadGptModelPolicy({ force: true })
   try {
     saveGptModelPolicy({ image_tools: { 'gpt-image-2.5-sunburst': { enabled: false } } })

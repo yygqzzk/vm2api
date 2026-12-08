@@ -1,14 +1,19 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ProxyPool, isRemoteSocksProbeRow } from '../../src/lib/vm/proxy-pool.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 
-function makePool(t) {
-  const pool = new ProxyPool({ db: openDatabase({ dbPath: ':memory:' }) })
+async function makePool(t) {
+  const fixture = await openTestDatabase({ global: true })
+  const pool = new ProxyPool({ db: fixture.db })
   pool.updateConfig({ enabled: false })
-  t.after(() => {
+  t.after(async () => {
     pool.stopScheduler()
-    closeDatabase()
+    try {
+      await pool.flush()
+    } finally {
+      await fixture.close()
+    }
   })
   return pool
 }
@@ -20,7 +25,7 @@ test('isRemoteSocksProbeRow flags public SOCKS rows but not loopback forwarders'
 })
 
 test('probeAll serializes remote SOCKS rows with a stagger gap', async (t) => {
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const {
     items: [remoteA, remoteB, remoteC],
   } = pool.importLines(

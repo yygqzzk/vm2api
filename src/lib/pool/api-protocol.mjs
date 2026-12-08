@@ -12,7 +12,6 @@ import { consumeClaudeSSEData } from '../protocol/convert.mjs'
 import { isCompleteAssistantMessage, mapUpstreamError } from '../core/errors.mjs'
 import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
 import { forwardApi, readApiJson } from '../transport/api-kernel-client.mjs'
-import { compileWithProtoFront, protoFrontMode } from '../transport/proto-front-client.mjs'
 import {
   geminiGenerateUrl,
   messagesUrl,
@@ -41,6 +40,8 @@ import {
   isToolArgumentsError,
   responsesSseToChatChunk,
   chatToCodexResponses,
+  ensureReasoningEncryptedInclude,
+  sanitizeStatelessReasoningInput,
 } from '../protocol/codex-convert.mjs'
 import { usageFromSseLine } from '../protocol/handle-codex.mjs'
 import { BETA_CONTEXT_1M } from '../protocol/claude-code-betas.mjs'
@@ -175,9 +176,11 @@ export function forwardAnthropicProtocolHeaders(
   for (const [rawName, rawValue] of Object.entries(headers || {})) {
     const name = String(rawName || '').toLowerCase()
     if (name === 'user-agent' && !passthrough) continue
+    if (name.startsWith('x-claude-1p-') && !officialTraffic) continue
     if (
       !name.startsWith('anthropic-') &&
       !name.startsWith('x-claude-code-') &&
+      !name.startsWith('x-claude-1p-') &&
       !name.startsWith('x-stainless-') &&
       name !== 'x-app' &&
       name !== 'x-client-request-id' &&
@@ -468,32 +471,13 @@ export async function runApiInference({
       },
     }
   }
-  let openAIBaseBody = null
-  if (isOpenAI) {
-    if (protoFrontMode() === 'go') {
-      try {
-        const pfRes = await compileWithProtoFront({
-          cfg,
-          inboundProtocol: protocol,
-          targetFamily: 'api_openai',
-          reqPath: req?.url || '',
-          headers: req?.headers || {},
-          body: inbound,
-          routing: routing || {},
-          endpointBodyPolicy: picked.endpoint.body_policy || '',
-        })
-        if (pfRes?.ok && pfRes.outbound_body) openAIBaseBody = pfRes.outbound_body
-      } catch {}
-    }
-    if (!openAIBaseBody) {
-      openAIBaseBody =
-        protocol === 'openai.responses'
-          ? inbound
-          : protocol === 'openai.chat'
-            ? chatToCodexResponses(inbound)
-            : claudeToOpenAIResponsesRequest(canonical)
-    }
-  }
+  const openAIBaseBody = isOpenAI
+    ? protocol === 'openai.responses'
+      ? inbound
+      : protocol === 'openai.chat'
+        ? chatToCodexResponses(inbound)
+        : claudeToOpenAIResponsesRequest(canonical)
+    : null
   let body = isOpenAI
     ? {
         ...openAIBaseBody,
@@ -522,6 +506,12 @@ export async function runApiInference({
       delete nextReasoning.effort
       if (Object.keys(nextReasoning).length) body.reasoning = nextReasoning
       else delete body.reasoning
+    }
+    if (Array.isArray(body.input)) {
+      body.input = sanitizeStatelessReasoningInput(body.input, { dropUnencrypted: true })
+    }
+    if (body.reasoning && typeof body.reasoning === 'object' && Object.keys(body.reasoning).length) {
+      ensureReasoningEncryptedInclude(body)
     }
   } else if (!requestContext && !passthrough) {
     body = stripUnsupportedEffort(body)

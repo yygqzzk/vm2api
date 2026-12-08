@@ -1,7 +1,13 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
-import { loadModelPolicy, resetModelPolicy, saveModelPolicy, seedDefaultPolicy } from '../../src/lib/protocol/model-policy.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
+import {
+  loadModelPolicy,
+  resetModelPolicy,
+  saveModelPolicy,
+  seedDefaultPolicy,
+} from '../../src/lib/protocol/model-policy.mjs'
 import { prepareAnthropicRequest } from '../../src/lib/protocol/anthropic-policy.mjs'
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
 import { BETA_EFFORT, withRequestProtocolBetas } from '../../src/lib/protocol/claude-code-betas.mjs'
@@ -23,8 +29,8 @@ import {
 
 const EMPTY_EFFORTS = ['', '   ', '\t\n', null, undefined]
 
-test('empty output_config.effort is treated as omitted and filled with model default on unofficial path', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('empty output_config.effort is treated as omitted and filled with model default on unofficial path', async (t) => {
+  await useTestDatabase(t, { global: true })
   try {
     saveModelPolicy(seedDefaultPolicy())
     loadModelPolicy({ force: true })
@@ -181,8 +187,8 @@ test('sanitize, official, cli-hop, and CRAG boundaries strip empty effort so dow
   assert.equal(sanitizeAnthropicBody(clean, { reuseCanonicalHistory: true }).messages, clean.messages)
 })
 
-test('OpenAI Responses and Chat treat empty effort as omitted and fall through to model default', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('OpenAI Responses and Chat treat empty effort as omitted and fall through to model default', async (t) => {
+  await useTestDatabase(t, { global: true })
   try {
     saveModelPolicy(seedDefaultPolicy())
     loadModelPolicy({ force: true })
@@ -243,8 +249,8 @@ test('OpenAI Responses and Chat treat empty effort as omitted and fall through t
   }
 })
 
-test('Codex, Gemini, betas, classifier, and effort logging treat empty effort as omitted', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('Codex, Gemini, betas, classifier, and effort logging treat empty effort as omitted', async (t) => {
+  await useTestDatabase(t, { global: true })
   try {
     saveModelPolicy(seedDefaultPolicy())
     loadModelPolicy({ force: true })

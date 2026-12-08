@@ -51,7 +51,7 @@ const DEFAULTS = Object.freeze({
   max_body_mb: 64,
   max_total_mb: 10240,
   snapshot_flush_ms: 60_000,
-  max_pending_mb: 512,
+  max_pending_mb: 128,
 })
 
 // Refusals replayed by the gateway itself never reached the model; only the
@@ -73,9 +73,41 @@ function clampInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.trunc(n)))
 }
 
-export function normalizeEvidenceConfig(raw = {}) {
+export function isRustDataplaneEvidenceOwned(env = process.env) {
+  if (String(env?.KIN_GATEWAY_EMBEDDED || '').trim() !== '1') return false
+  const forceNode = String(env?.KIN_EVIDENCE_NODE_CAPTURE || '')
+    .trim()
+    .toLowerCase()
+  if (forceNode === '1' || forceNode === 'true') return false
+  const rawPlatforms = String(env?.KIN_RUST_DATAPLANE_PLATFORMS || '')
+    .trim()
+    .toLowerCase()
+  if (rawPlatforms) {
+    if (rawPlatforms === 'all' || rawPlatforms === '*') return true
+    if (['off', 'none', '0', 'false'].includes(rawPlatforms)) return false
+    let anthropic = false
+    let codex = false
+    let gemini = false
+    let api = false
+    for (const tok of rawPlatforms.split(',')) {
+      const t = tok.trim()
+      if (t === 'all' || t === '*') return true
+      if (t === 'anthropic' || t === 'claude' || t === 'cc') anthropic = true
+      else if (t === 'codex' || t === 'openai') codex = true
+      else if (t === 'gemini' || t === 'google') gemini = true
+      else if (t === 'api' || t === 'api_direct' || t === 'direct') api = true
+    }
+    return anthropic && codex && gemini && api
+  }
+  const mode = String(env?.KIN_RUST_DATAPLANE_MODE || '')
+    .trim()
+    .toLowerCase()
+  return mode === 'all' || mode === '*'
+}
+
+export function normalizeEvidenceConfig(raw = {}, env = process.env) {
   const src = raw && typeof raw === 'object' ? raw : {}
-  const envEnabled = process.env.KIN_EVIDENCE_ENABLED
+  const envEnabled = env?.KIN_EVIDENCE_ENABLED
   let enabled = src.enabled ?? DEFAULTS.enabled
   if (envEnabled === '0' || envEnabled === 'false') enabled = false
   if (envEnabled === '1' || envEnabled === 'true') enabled = true
@@ -184,12 +216,23 @@ export function serializeEvidenceBody(body, maxChars) {
 }
 
 export class EvidenceStore {
-  constructor({ dataDir, db = null, config = {}, now = () => Date.now() } = {}) {
+  constructor({
+    dataDir,
+    db = null,
+    pgPool = null,
+    config = {},
+    now = () => Date.now(),
+    env = process.env,
+    forceNodeCapture = false,
+  } = {}) {
     this.root = path.join(dataDir || path.join(process.cwd(), 'data'), 'evidence')
     this._db = db
+    this._pgPool = pgPool
     this._repo = null
     this._now = now
-    this.config = normalizeEvidenceConfig(config)
+    this._env = env
+    this._forceNodeCapture = Boolean(forceNodeCapture)
+    this.config = normalizeEvidenceConfig(config, this._env)
     /** @type {Map<string, {summary: object, body: object, chars: number}>} */
     this._pending = new Map()
     this._pendingChars = 0
@@ -199,13 +242,13 @@ export class EvidenceStore {
   }
 
   get repo() {
-    if (!this._repo) this._repo = new EvidenceFilesRepo(this._db || getDb())
+    if (!this._repo) this._repo = new EvidenceFilesRepo(this._db || getDb(), { pgPool: this._pgPool })
     return this._repo
   }
 
   setConfig(raw = {}) {
-    this.config = normalizeEvidenceConfig({ ...this.config, ...raw })
-    if (this.config.enabled) {
+    this.config = normalizeEvidenceConfig({ ...this.config, ...raw }, this._env)
+    if (this.captureEnabled()) {
       this.start()
     } else {
       this.stop()
@@ -214,7 +257,9 @@ export class EvidenceStore {
   }
 
   captureEnabled() {
-    return this.config.enabled === true
+    if (this.config.enabled !== true) return false
+    if (!this._forceNodeCapture && isRustDataplaneEvidenceOwned(this._env)) return false
+    return true
   }
 
   stats() {
@@ -223,6 +268,7 @@ export class EvidenceStore {
 
   start() {
     this.stop()
+    if (!this.captureEnabled()) return
     this._timer = setInterval(() => {
       this.flushPending().catch(() => {})
     }, this.config.snapshot_flush_ms)
@@ -343,10 +389,10 @@ export class EvidenceStore {
     for (const { summary, body } of entries) {
       try {
         const session = sessionOf(summary)
-        const previous = this.repo.findReplaceableSnapshot(session, this._nowIso())
+        const previous = await this.repo.findReplaceableSnapshotAsync(session, this._nowIso())
         const written = await this._write(EVIDENCE_KIND_SESSION_SNAPSHOT, summary, body)
         // Re-checked at delete time: a pin or hold placed during the write wins.
-        if (written && previous) this._removeRow(previous, { onlyIfReplaceable: true })
+        if (written && previous) await this._removeRowAsync(previous, { onlyIfReplaceable: true })
         if (written) n += 1
       } catch (err) {
         this._stats.failed += 1
@@ -361,7 +407,7 @@ export class EvidenceStore {
     if (session) {
       const staged = this._takePending((_s, key) => key === session)
       await this._writeSnapshots(staged)
-      this.repo.holdSessionSnapshots(session)
+      await this.repo.holdSessionSnapshotsAsync(session)
     }
     if (body) return this._write(EVIDENCE_KIND_REFUSAL, summary, body)
     return null
@@ -381,7 +427,7 @@ export class EvidenceStore {
       await fs.promises.mkdir(path.dirname(abs), { recursive: true })
       await fs.promises.writeFile(abs, gz, { mode: 0o600 })
       try {
-        this.repo.insert({
+        await this.repo.insertAsync({
           evidence_id: evidenceId,
           kind,
           request_id: summary.request_id || summary.id || evidenceId,
@@ -430,6 +476,24 @@ export class EvidenceStore {
     return deleted
   }
 
+  async _removeRowAsync(row, { onlyIfReplaceable = false } = {}) {
+    let deleted = 0
+    try {
+      deleted = onlyIfReplaceable
+        ? await this.repo.deleteIfReplaceableAsync(row.evidence_id, this._nowIso())
+        : await this.repo.deleteIfUnpinnedAsync(row.evidence_id, this._nowIso())
+    } catch (err) {
+      console.warn('[evidence] delete failed:', err?.message || err)
+      return 0
+    }
+    if (deleted > 0) {
+      try {
+        await fs.promises.rm(path.join(this.root, row.path), { force: true })
+      } catch {}
+    }
+    return deleted
+  }
+
   /**
    * Pin every evidence row of an account / slot from the last `pin_window_days`
    * for `pin_days`, after flushing its staged snapshots so the latest complete
@@ -445,7 +509,7 @@ export class EvidenceStore {
     await this._writeSnapshots(staged)
     const nowMs = this._now()
     const nowIso = new Date(nowMs).toISOString()
-    const pinned = this.repo.pinForAccountEvent({
+    const pinned = await this.repo.pinForAccountEventAsync({
       accountId,
       vmId,
       sinceIso: new Date(nowMs - this.config.pin_window_days * 86_400_000).toISOString(),
@@ -476,17 +540,40 @@ export class EvidenceStore {
     })
   }
 
+  async pinAsync(evidenceId, { reason = 'manual', days = null } = {}) {
+    const nowMs = this._now()
+    const pinDays = clampInt(
+      days ?? this.config.pin_days,
+      EVIDENCE_PIN_DAYS_MIN,
+      EVIDENCE_PIN_DAYS_MAX,
+      this.config.pin_days,
+    )
+    return this.repo.pinOneAsync(evidenceId, {
+      untilIso: new Date(nowMs + pinDays * 86_400_000).toISOString(),
+      reason,
+      nowIso: new Date(nowMs).toISOString(),
+    })
+  }
+
   unpin({ evidenceId = null, accountId = null, vmId = null, by = null } = {}) {
     return this.repo.unpin({ evidenceId, accountId, vmId, by, nowIso: this._nowIso() })
+  }
+
+  async unpinAsync({ evidenceId = null, accountId = null, vmId = null, by = null } = {}) {
+    return this.repo.unpinAsync({ evidenceId, accountId, vmId, by, nowIso: this._nowIso() })
   }
 
   list(filters = {}) {
     return this.repo.list({ ...filters, nowIso: this._nowIso() })
   }
 
+  async listAsync(filters = {}) {
+    return this.repo.listAsync({ ...filters, nowIso: this._nowIso() })
+  }
+
   /** Read and integrity-check one evidence record. */
   async read(evidenceId) {
-    const row = this.repo.get(evidenceId)
+    const row = await this.repo.getAsync(evidenceId)
     if (!row) return null
     const gz = await fs.promises.readFile(path.join(this.root, row.path))
     const text = (await gunzip(gz)).toString('utf8')
@@ -514,6 +601,36 @@ export class EvidenceStore {
         for (const row of this.repo.listUnpinnedOldest({ nowIso })) {
           if (total <= budget) break
           if (this._removeRow(row) > 0) {
+            total -= row.bytes
+            removed += 1
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[evidence] cleanup failed:', err?.message || err)
+    }
+    return removed
+  }
+
+  async cleanupAsync() {
+    const nowMs = this._now()
+    const nowIso = new Date(nowMs).toISOString()
+    let removed = 0
+    try {
+      const expired = await this.repo.listExpiredAsync({
+        refusalCutoffIso: new Date(nowMs - this.config.refusal_retain_days * 86_400_000).toISOString(),
+        snapshotCutoffIso: new Date(nowMs - this.config.snapshot_retain_days * 86_400_000).toISOString(),
+        nowIso,
+      })
+      for (const row of expired) {
+        removed += await this._removeRowAsync(row)
+      }
+      const budget = this.config.max_total_mb * 1024 * 1024
+      let total = await this.repo.totalBytesAsync()
+      if (total > budget) {
+        for (const row of await this.repo.listUnpinnedOldestAsync({ nowIso })) {
+          if (total <= budget) break
+          if ((await this._removeRowAsync(row)) > 0) {
             total -= row.bytes
             removed += 1
           }

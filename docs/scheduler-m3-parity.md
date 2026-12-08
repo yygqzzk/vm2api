@@ -2,6 +2,8 @@
 
 v1.4.243（4e0068de，dofastted/vm2api#1994）把调度切到 Rust kin-scheduler。本文逐条对照 238 的调度规则（`pool-scheduler.mjs` 及其依赖 slot-model-gate、seat-planner、schedule-state、quota-window、account-quota、claude-tier、tier-limits、failover-runner），列出每条规则在 243+ 的去向，以及本分支补齐了哪些。
 
+> **Legacy 边界说明**：Rust `kin-scheduler` 已接管全局调度主链路；残留的 Node 旧调度兼容逻辑（`AccountQuota` / 兼容门禁等）与控制面本地缓存业务代码已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**。
+
 判定规则：
 - **有意删除**：只认代码里写明的证据（注释、PR 里的具体说明）。PR 正文里泛泛的一句 "Removes legacy Node scheduling state" 不算证据。
 - **丢失**：没有证据的删除。
@@ -67,7 +69,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 | 宿主内存续聊豁免 | PS238:299 | — | **已补齐** 26515cbe | — |
 | Fable 每号并发 `concurrency.fable_max_per_account` | PS238:2369、2973 | 无 | **有意不复用（保留兼容）** | 线上值为 256 等于不限；由单节点 `max_concurrency` 统一控制，不在 M3 重做专项计数 |
 | 临界带大冷请求 `quota_guard_request_too_large`（`quota.guard_large_cold`，线上开） | account-quota@238:1105 | 原仅 AccountQuota 内建计算 | **已补齐**（B3）：`claudeLargeColdQuotaGate` + SR `#computeAllowedNodeKeys`/`#rethrowGated` → 429 | 保护临界号不吃下大冷前缀请求；命中单候选时直接返回 429 `quota_guard_request_too_large` |
-| 闸前缓冲带 quota_band_inflight | account-quota@238:1074 | 无 | 丢失，未修 | 仅负载均衡 |
+| 闸前缓冲带 quota_band_inflight | account-quota@238:1074 | 无 | **有意不实施**（#2791：全仓没有代码执行“临近闸线区同账号一次只跑一个请求”，面板与文档中的该承诺已删除） | 仅负载均衡 |
 | 新号隔离 fresh_account_isolation_ms | PS238:1943 | 无 | **有意不实施（M3 不接入队拦截）** | 线上为 0（关闭）；配置键保留兼容，M3 Rust 调度不执行新号隔离窗口 |
 | 熔断 unitCircuit admit | PS238:2160、2997 | Rust 冷却阶梯 + probeOne（health.rs:23、ADM:363） | 有意替代（health.rs 冷却阶梯取代） | — |
 | 内核满载 slot_busy 等待 | PS238:2392 | Rust in_flight 记账 | 有意替代 | 仅负载均衡 |
@@ -223,6 +225,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 ### 6.3 Rust 原生业务门禁接管（消除 Node 双脑）
 
 - **Anthropic**：`ConfigSnapshot.anthropic_quota` 同步 `tiers.{default,pro,max}`、`block_on_5h/7d`、`exhaustion_guard`、`guard_large_cold`、`weekly_split`、`daily_session_gate`；Rust 原生执行 5h/7d 闸线、续聊豁免、Fable `fable_requires_max` 429、`large_cold` 临界保护、原子 `daily_session_gate` 与 `model_allowlist`，移除 Node 侧重试循环。
+  启用 `weekly_split` 后，`fable_share` 为 `[0, 1]` 内的周额度份额（默认 `0.5`），常规模型占 `1 - fable_share`。`0` 不允许 Fable，`1` 只允许 Fable；其他准入闸线仍适用。
 - **OpenAI (Codex)**：Node 仅同步原始 5h/7d 额度与重置时间，不再把软额度写成 `schedulable=false`；Rust 原生按 `CodexQuotaPolicy` 标记 `available + restricted(quota_gate_reached)`。
 - **Google (Gemini)**：`NodeTelemetryUpdate.model_group_quotas` 同步各模型组剩余额度/耗尽/重置时间；Rust 原生按 `req.model_group` 执行隔离与 `bypass_model_group_quota`（3P 豁免），保持 Gemini `quota_exhausted` 禁止 `probeOne`，移除 Node 侧三层 JS 额度夹层与切换循环。
 
@@ -251,12 +254,12 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 所有验证均在临时目录与本地 UDS/loopback 运行，严禁读写仓库 `vms/`、`data/` 或生产环境。
 
 ```bash
-# 1. Rust 门禁、单测、Release 压测与二进制编译
+# 1. Rust 门禁、单测、Release 压测与二进制编译（启用 mise + mr-boxington 时自动复用共享缓存，勿设 CARGO_TARGET_DIR）
 cd scheduler
-RUSTUP_TOOLCHAIN=1.86.0 cargo fmt --check
-RUSTUP_TOOLCHAIN=1.86.0 cargo clippy --workspace --all-targets -- -D warnings
-RUSTUP_TOOLCHAIN=1.86.0 cargo test --workspace --locked
-RUSTUP_TOOLCHAIN=1.86.0 cargo test --release --locked --test http_uds_integration -- --nocapture
+cargo +1.86.0 fmt --check
+cargo +1.86.0 clippy --workspace --all-targets -- -D warnings
+cargo +1.86.0 test --workspace --locked
+cargo +1.86.0 test --release --locked --test http_uds_integration -- --nocapture
 cd ..
 npm run build:scheduler
 

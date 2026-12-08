@@ -1,6 +1,7 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import {
   normalizePolicy,
@@ -83,8 +84,8 @@ test('explicit canonical overrides win over legacy fields in either insertion or
   }
 })
 
-test('loading a persisted disabled legacy model keeps both request spellings disabled', () => {
-  openDatabase({ dbPath: ':memory:' })
+test('loading a persisted disabled legacy model keeps both request spellings disabled', async (t) => {
+  await useTestDatabase(t, { global: true })
   try {
     new SettingsRepo().set('model_policy', {
       catalog_mode: 'worker_only',

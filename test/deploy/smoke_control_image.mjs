@@ -1,4 +1,4 @@
-// Start the exact release image with isolated data and no Internet or host sockets.
+// Start the exact release image with isolated data + ephemeral PG18 and no Internet or host sockets.
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -10,7 +10,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 const image = process.env.VM2API_TEST_CONTROL_IMAGE
 if (!image) throw new Error('VM2API_TEST_CONTROL_IMAGE required')
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-image-'))
-const name = `vm2api-image-check-${crypto.randomBytes(5).toString('hex')}`
+const suffix = crypto.randomBytes(5).toString('hex')
+const network = `vm2api-image-net-${suffix}`
+const pgName = `vm2api-image-pg-${suffix}`
+const name = `vm2api-image-check-${suffix}`
+const pgPass = crypto.randomBytes(16).toString('hex')
 const envFile = path.join(directory, 'local.env')
 fs.writeFileSync(
   envFile,
@@ -18,6 +22,8 @@ fs.writeFileSync(
     'VM2API_ADMIN_USER=acceptance',
     'HOST=127.0.0.1',
     'KIN_AUTO_SYNC_WRAP=0',
+    'VM2API_DB_DRIVER=postgres',
+    `DATABASE_URL=postgresql://vm2api:${pgPass}@${pgName}:5432/vm2api`,
     ...['VM2API_API_KEY', 'VM2API_ADMIN_PASSWORD', 'VM2API_DB_SECRET'].map(
       (key) => `${key}=${crypto.randomBytes(24).toString('hex')}`,
     ),
@@ -28,7 +34,34 @@ const docker = (args) =>
   execFileSync('docker', args, { encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe'] })
 const healthScript = `const r=await fetch('http://127.0.0.1:8787/healthz');if(!r.ok)process.exit(1)`
 try {
-  docker(['run', '-d', '--name', name, '--network', 'none', '--env-file', envFile, image])
+  docker(['network', 'create', '--internal', network])
+  docker([
+    'run',
+    '-d',
+    '--name',
+    pgName,
+    '--network',
+    network,
+    '-e',
+    'POSTGRES_USER=vm2api',
+    '-e',
+    `POSTGRES_PASSWORD=${pgPass}`,
+    '-e',
+    'POSTGRES_DB=vm2api',
+    'postgres:18-alpine',
+  ])
+  let pgReady = false
+  for (let attempt = 0; attempt < 30; attempt++) {
+    try {
+      docker(['exec', pgName, 'pg_isready', '-h', '127.0.0.1', '-U', 'vm2api', '-d', 'vm2api'])
+      pgReady = true
+      break
+    } catch {}
+    await delay(500)
+  }
+  assert.ok(pgReady, 'isolated postgres:18-alpine container must become ready')
+
+  docker(['run', '-d', '--name', name, '--network', network, '--env-file', envFile, image])
   let ready = false
   for (let attempt = 0; attempt < 45; attempt++) {
     try {
@@ -59,7 +92,12 @@ try {
 } finally {
   try {
     docker(['rm', '-f', name])
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true })
-  }
+  } catch {}
+  try {
+    docker(['rm', '-fv', pgName])
+  } catch {}
+  try {
+    docker(['network', 'rm', network])
+  } catch {}
+  fs.rmSync(directory, { recursive: true, force: true })
 }

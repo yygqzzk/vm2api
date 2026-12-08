@@ -5,7 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
-import { openDatabase, closeDatabase, getDb } from '../../src/lib/db/database.mjs'
+import { getDb } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
@@ -44,9 +45,9 @@ function makeResponse() {
 
 test('panelDiagnostics (master + x-kin-vm) bypasses pre-existing refusal_guard blocks and never writes upstream invalid_prompt to global refusal tables', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-refusal-diag-'))
-  openDatabase({ dataDir: dir })
-  t.after(() => {
-    closeDatabase()
+  const pg = await openTestDatabase({ global: true, prefix: 'kin_diag_refusal' })
+  t.after(async () => {
+    await pg.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
 
@@ -200,9 +201,9 @@ test('panelDiagnostics (master + x-kin-vm) bypasses pre-existing refusal_guard b
 
 test('handleCodexProtocol skips pre-dispatch refusal_guard when isAdminDiagnostic is true, while blocking normal clients', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-diag-'))
-  openDatabase({ dataDir: dir })
-  t.after(() => {
-    closeDatabase()
+  const pg = await openTestDatabase({ global: true, prefix: 'kin_codex_diag' })
+  t.after(async () => {
+    await pg.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
 

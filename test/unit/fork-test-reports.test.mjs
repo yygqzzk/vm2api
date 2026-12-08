@@ -1,10 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { normalizeRule, evaluateRule, answerSample } from '../../src/lib/fork/test-reports/rules.mjs'
 import { TestReports, runReportedTest } from '../../src/lib/fork/test-reports/store.mjs'
 import { VmTestScheduleRunner } from '../../src/lib/admin/vm-test-schedule.mjs'
@@ -71,23 +70,27 @@ test('manual parameter snapshots are bounded and cannot turn invalid JSON field 
   assert.equal(resolved.request.prompt_truncated, true)
 })
 
-test('rules and records survive reopen without colliding with upstream migrations', (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-reports-persist-'))
-  let db = createDatabase({ dataDir })
-  t.after(() => {
-    db.close()
-    fs.rmSync(dataDir, { recursive: true, force: true })
+test('rules and records survive reopen without colliding with upstream migrations', async (t) => {
+  const pgDb = await openTestDatabase({ prefix: 'fork_reports_persist' })
+  let reopened = null
+  t.after(async () => {
+    try {
+      reopened?.close?.()
+    } catch {}
+    await pgDb.close()
   })
-  const first = new TestReports({ db, vm: () => vms[0] })
+  const first = new TestReports({ db: pgDb.db, vm: () => vms[0] })
   const originalRule = first.saveRule(['vm-01'], rule())
   const saved = first.finish(first.begin('vm-01', 'manual', { model: 'm', prompt: 'question' }), result())
-  db.close()
-  db = createDatabase({ dataDir })
-  const restored = new TestReports({ db, vm: () => vms[0] })
+  pgDb.db.close()
+
+  reopened = await createPgSyncDb(resolvePgConfig({ connectionString: pgDb.schemaUrl }))
+  reopened.engine = 'postgres'
+  const restored = new TestReports({ db: reopened, vm: () => vms[0] })
   assert.equal(restored.detail(['vm-01'], saved.id).verdict, 'pass')
   assert.equal(restored.rule('vm-01').revision, originalRule.revision)
-  assert.ok(db.prepare("SELECT version FROM schema_migrations WHERE version = '001'").get())
-  assert.ok(db.prepare("SELECT version FROM schema_migrations WHERE version = '001forktests'").get())
+  assert.ok(reopened.prepare("SELECT version FROM schema_migrations WHERE version = '001'").get())
+  assert.ok(reopened.prepare("SELECT version FROM schema_migrations WHERE version = '001forktests'").get())
 })
 
 test('literal matching covers all/any, case sensitivity, pending default and explicit fail', () => {

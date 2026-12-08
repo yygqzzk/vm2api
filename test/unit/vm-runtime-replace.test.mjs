@@ -380,12 +380,14 @@ for (const running of [true, false]) {
       fs.rmSync(root, { recursive: true, force: true })
     })
     const marker = path.join(root, 'failed')
+    fs.mkdirSync(path.join(root, 'vms', 'vm-async', 'run'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'vms', 'vm-async', 'run', 'kernel.sock'), '')
     fs.writeFileSync(
       path.join(root, 'docker'),
       `#!${process.execPath}
 const fs = require('node:fs')
 if (process.argv[2] === 'inspect') {
-  console.log('${running}|123|bridge|2026-11-11|test-image|test-host|docker|codex|false|no|[]|true')
+  console.log('${running}|123|kin-eg-px-local|2026-11-11|test-image|test-host|docker|claude|false|unless-stopped|[]|true')
 } else if (process.argv[2] === '${running ? 'restart' : 'start'}') {
   setTimeout(() => {
     if (fs.existsSync(${JSON.stringify(marker)})) {
@@ -398,7 +400,12 @@ if (process.argv[2] === 'inspect') {
       { mode: 0o755 },
     )
     process.env.PATH = `${root}${path.delimiter}${previousPath}`
-    const vm = { id: 'vm-async', platform: 'openai', proxy_required: false }
+    const vm = {
+      id: 'vm-async',
+      platform: 'anthropic',
+      proxy_required: false,
+      proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0, url: null },
+    }
     for (const fail of [false, true]) {
       if (fail) fs.writeFileSync(marker, '')
       let responsive = false
@@ -596,4 +603,38 @@ test('stopped slot is replaced when imageId mismatches even if tag matches, and 
     ),
     false,
   )
+})
+
+test('readWorkerProxyEndpoint and readWorkerEgressMode cache unchanged worker.json and invalidate on edit or delete', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-worker-cache-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const runDir = path.join(root, 'vms', 'vm-77', 'run')
+  const cfgPath = path.join(runDir, 'worker.json')
+  fs.mkdirSync(runDir, { recursive: true })
+  fs.writeFileSync(cfgPath, JSON.stringify({ proxy_url: 'socks5h://u:p@10.0.0.7:1080', egress_mode: 'socks' }))
+
+  const origReadFileSync = fs.readFileSync
+  let workerReads = 0
+  t.mock.method(fs, 'readFileSync', (...args) => {
+    if (args[0] === cfgPath) workerReads += 1
+    return origReadFileSync.apply(fs, args)
+  })
+
+  assert.equal(readWorkerProxyEndpoint(root, 'vm-77'), '10.0.0.7:1080')
+  assert.equal(readWorkerEgressMode(root, 'vm-77'), 'socks')
+  assert.equal(readWorkerProxyEndpoint(root, 'vm-77'), '10.0.0.7:1080')
+  assert.equal(readWorkerEgressMode(root, 'vm-77'), 'socks')
+  assert.equal(workerReads, 1, 'unchanged worker.json must only be read from disk once')
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({ proxy_url: 'socks5h://u:p@10.0.0.8:2080', egress_mode: 'transparent', rev: 2 }),
+  )
+  assert.equal(readWorkerProxyEndpoint(root, 'vm-77'), '10.0.0.8:2080')
+  assert.equal(readWorkerEgressMode(root, 'vm-77'), 'transparent')
+  assert.equal(workerReads, 2, 'modified worker.json must invalidate cache')
+
+  fs.rmSync(cfgPath)
+  assert.equal(readWorkerProxyEndpoint(root, 'vm-77'), undefined)
+  assert.equal(readWorkerEgressMode(root, 'vm-77'), '')
 })

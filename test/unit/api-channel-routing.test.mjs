@@ -9,6 +9,7 @@ import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs
 import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -422,6 +423,120 @@ for (const [protocol, model, upstreamProtocol, modelOverride, review = {}] of [
   })
 }
 
+test('OpenAI API channel strips unencrypted rs_* reasoning items, keeps encrypted reasoning, and ensures include', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'api-channel-rs-strip-'))
+  fs.mkdirSync(path.join(root, 'run'))
+  const routingFile = path.join(root, 'routing.json')
+  fs.writeFileSync(routingFile, JSON.stringify({}))
+  const captured = []
+  const kernel = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    captured.push(JSON.parse(Buffer.concat(chunks)))
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.end(
+      `data: ${JSON.stringify({
+        type: 'response.completed',
+        response: {
+          id: 'resp_1',
+          object: 'response',
+          status: 'completed',
+          output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+          usage: { input_tokens: 2, output_tokens: 1 },
+        },
+      })}\n\n`,
+    )
+  })
+  await new Promise((resolve) => kernel.listen(path.join(root, 'run/api-kernel.sock'), resolve))
+  const scheduler = new ApiScheduler({ schedulerRuntime: sharedSchedulerRuntime })
+  const endpoint = {
+    id: 'ep-openai-rs',
+    kind: 'custom',
+    protocol: 'openai',
+    base_url: 'https://relay.invalid',
+    models: [{ name: 'gpt-5.4', alias: 'gpt-5.4' }],
+    api_key_entries: [{ id: 'ek-1', api_key: 'sk-upstream' }],
+  }
+  scheduler.reload([endpoint])
+  activeEndpoints = [endpoint]
+  await sharedSchedulerRuntime.syncConfigNow('rs_strip_test')
+  await sharedSchedulerRuntime.pushTelemetryNow()
+  const response = { headersSent: false, on() {}, once() {}, off() {}, end() {}, write() {} }
+  const body = {
+    model: 'gpt-5.4',
+    store: true,
+    reasoning: { effort: 'medium' },
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+      { type: 'reasoning', id: 'rs_77513f92383b185c97f426f1c674a1b5', summary: [] },
+      { type: 'reasoning', id: 'rs_encrypted', encrypted_content: 'enc_blob', summary: [] },
+    ],
+    stream: false,
+  }
+  const refusalCache = new Map()
+  const handler = createHandleProtocol({
+    json: (_res, status, resBody) => {
+      response.status = status
+      response.body = resBody
+    },
+    writeSSEHeaders() {},
+    readBody: async () => body,
+    requireAuth: () => true,
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+      paths: { data: root, project: root },
+    },
+    requestLog: { start: () => ({ request_id: `api-channel-${++apiReqSeq}`, t0: Date.now() }), finish() {} },
+    stickyRouter: {},
+    accountQuota: {},
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    apiScheduler: scheduler,
+    schedulerRuntime: sharedSchedulerRuntime,
+    apiEndpointStore: {},
+    refusalGuards: {
+      get: (fingerprint) => refusalCache.get(fingerprint),
+      remember: (entry) => refusalCache.set(entry.fingerprint, entry),
+    },
+    settings: { get: (_key, fallback) => fallback },
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    routingConfig: { failover: {} },
+    groupsRepo: { rateMultiplier: () => 1 },
+    codexOps: {
+      list: () => {
+        throw new Error('API keys must not use OAuth slots')
+      },
+    },
+  })
+  const req = {
+    method: 'POST',
+    url: '/v1/responses',
+    headers: { 'user-agent': 'api-test' },
+    apiKeyKind: 'managed',
+    apiKeyRecord: { id: 'key-managed', category: 'api' },
+    once() {},
+    off() {},
+  }
+  try {
+    await handler.handleProtocol(req, response, 'openai.responses', req.url)
+    assert.equal(response.status, 200, JSON.stringify(response.body))
+    assert.equal(captured.length, 1)
+    const outbound = JSON.parse(captured[0].body)
+    assert.equal(outbound.store, false)
+    assert.deepEqual(outbound.include, ['reasoning.encrypted_content'])
+    assert.deepEqual(outbound.input, [
+      { role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+      { type: 'reasoning', id: 'rs_encrypted', encrypted_content: 'enc_blob', summary: [] },
+    ])
+  } finally {
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 for (const [protocol, inboundBody, routeMeta, assertOutput] of [
   [
     'google.gemini',
@@ -640,7 +755,8 @@ async function runCloseScenario({
   scheduler.reload(activeEndpoints)
   await sharedSchedulerRuntime.syncConfigNow('close_case')
   await sharedSchedulerRuntime.pushTelemetryNow()
-  const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
+  const testDb = await openTestDatabase({ dataDir: root, prefix: 'api_chan_close' })
+  const store = new RequestLogStore({ dataDir: root, db: testDb.db, mode: 'normal' })
   const handler = createHandleProtocol({
     json: (res, status, payload) => {
       if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
@@ -732,6 +848,8 @@ async function runCloseScenario({
       .all()
     return { rows: rows.map((row) => ({ ...row })), thrown, upstreamRequests }
   } finally {
+    store.close()
+    await testDb.close()
     await new Promise((resolve) => server.close(resolve))
     await new Promise((resolve) => kernel.close(resolve))
     fs.rmSync(root, { recursive: true, force: true })
@@ -851,8 +969,12 @@ test('handleProtocol persists one verified usage_logs row without abort wipe whe
   await sharedSchedulerRuntime.syncConfigNow('post_end_close_case')
   await sharedSchedulerRuntime.pushTelemetryNow()
 
-  const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
-  t.after(() => store.close())
+  const testDb = await openTestDatabase({ dataDir: root, prefix: 'api_chan_post' })
+  const store = new RequestLogStore({ dataDir: root, db: testDb.db, mode: 'normal' })
+  t.after(async () => {
+    store.close()
+    await testDb.close()
+  })
   const liveFinishes = []
   store._getCache = () => ({
     liveLogs: {

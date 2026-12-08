@@ -1,10 +1,11 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { handleCodexProtocol, imageGenUsageFromSseLine } from '../../src/lib/protocol/handle-codex.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
@@ -17,8 +18,8 @@ const IMAGE_GEN = {
 
 let root
 
-beforeEach(() => {
-  openDatabase({ dbPath: ':memory:' })
+beforeEach(async (t) => {
+  await useTestDatabase(t, { global: true })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-image-'))
   const dir = path.join(root, 'vms')

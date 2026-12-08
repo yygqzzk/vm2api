@@ -1,3 +1,4 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -7,7 +8,6 @@ import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
 import {
   SchedulerApiError,
   VIRTUAL_POOL_IDS,
@@ -41,9 +41,9 @@ function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kin-quota-band-'))
 }
 
-function quota(extra = {}) {
+async function quota(t, extra = {}) {
   return new AccountQuota({
-    dataDir: tmpDir(),
+    db: await useTestDatabase(t),
     config: {
       quota: {
         safety_ratio: 0.8,
@@ -90,8 +90,8 @@ function setUtil(q, id, { u5 = null, u7 = null } = {}) {
   q.ingestHeaders(id, headers)
 }
 
-test('79% admits a small request and rejects a single large cold with inflight=0', () => {
-  const q = quota()
+test('79% admits a small request and rejects a single large cold with inflight=0', async (t) => {
+  const q = await quota(t)
   setUtil(q, 'a', { u5: 0.79 })
   assert.equal(q.canAccept('a', { requestRisk: smallRisk }).ok, true)
   const large = q.canAccept('a', { requestRisk: largeColdRisk })
@@ -101,8 +101,8 @@ test('79% admits a small request and rejects a single large cold with inflight=0
   assert.equal(q.inflight.get('a') || 0, 0)
 })
 
-test('5h and 7d bands are independent', () => {
-  const q = quota()
+test('5h and 7d bands are independent', async (t) => {
+  const q = await quota(t)
   setUtil(q, 'five', { u5: 0.79, u7: 0.2 })
   assert.equal(q.canAccept('five', { requestRisk: largeColdRisk }).reason, 'quota_guard_request_too_large')
   assert.equal(q.canAccept('five', { requestRisk: smallRisk }).ok, true)
@@ -115,8 +115,8 @@ test('5h and 7d bands are independent', () => {
   assert.equal(q.canAccept('open', { requestRisk: largeColdRisk }).ok, true)
 })
 
-test('past the line plus overshoot still blocks ordinary requests', () => {
-  const q = quota()
+test('past the line plus overshoot still blocks ordinary requests', async (t) => {
+  const q = await quota(t)
   setUtil(q, 'line', { u5: 0.8 })
   assert.equal(q.canAccept('line', { requestRisk: smallRisk }).ok, true, 'at the line, inside the 5% overshoot')
   setUtil(q, 'full', { u5: 0.85 })
@@ -125,8 +125,8 @@ test('past the line plus overshoot still blocks ordinary requests', () => {
   assert.equal(q.canAccept('over').reason, 'quota_5h_safety')
 })
 
-test('failed or cancelled release does not leave a reservation or stale band debt', () => {
-  const q = quota()
+test('failed or cancelled release does not leave a reservation or stale band debt', async (t) => {
+  const q = await quota(t)
   setUtil(q, 'rel', { u5: 0.79 })
   assert.equal(q.tryAcquire('rel', { requestRisk: smallRisk }).ok, true)
   assert.equal(q.inflight.get('rel'), 1)
@@ -136,8 +136,8 @@ test('failed or cancelled release does not leave a reservation or stale band deb
   assert.equal(q.canAccept('rel', { requestRisk: smallRisk }).ok, true)
 })
 
-test('out-of-order release preserves the surviving reservation’s draining-band charge', () => {
-  const q = quota()
+test('out-of-order release preserves the surviving reservation’s draining-band charge', async (t) => {
+  const q = await quota(t)
   setUtil(q, 'ordered', { u5: 0.79 })
   const first = q.tryAcquire('ordered', { requestRisk: smallRisk })
   assert(first.ok)
@@ -152,8 +152,8 @@ test('out-of-order release preserves the surviving reservation’s draining-band
   assert.equal(q.inflight.get('ordered'), 0)
 })
 
-test('stale reading after an in-band settle blocks the next large request', () => {
-  const q = quota()
+test('stale reading after an in-band settle blocks the next large request', async (t) => {
+  const q = await quota(t)
   setUtil(q, 'stale', { u5: 0.79 })
   assert.equal(q.tryAcquire('stale', { requestRisk: smallRisk }).ok, true)
   q.noteBandSettled('stale')
@@ -164,8 +164,8 @@ test('stale reading after an in-band settle blocks the next large request', () =
   assert.equal(q.canAccept('stale', { requestRisk: smallRisk }).reason, 'quota_5h_safety')
 })
 
-test('a same-percent header after settle keeps the stale large-cold block', () => {
-  const q = quota()
+test('a same-percent header after settle keeps the stale large-cold block', async (t) => {
+  const q = await quota(t)
   setUtil(q, 'lag', { u5: 0.78 })
   assert.equal(q.tryAcquire('lag', { requestRisk: smallRisk }).ok, true)
   q.noteBandSettled('lag')
@@ -174,8 +174,8 @@ test('a same-percent header after settle keeps the stale large-cold block', () =
   assert.equal(q.canAccept('lag', { requestRisk: largeColdRisk }).reason, 'quota_guard_request_too_large')
 })
 
-test('official usage refresh clears stale band debt', () => {
-  const q = quota()
+test('official usage refresh clears stale band debt', async (t) => {
+  const q = await quota(t)
   setUtil(q, 'off', { u5: 0.79 })
   assert.equal(q.tryAcquire('off', { requestRisk: smallRisk }).ok, true)
   q.noteBandSettled('off')
@@ -253,7 +253,7 @@ class RuntimeRepo {
 test('scheduler switches using requestRisk on the quotaRequest body estimate', async (t) => {
   const root = schedulerProject()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const accountQuota = quota()
+  const accountQuota = await quota(t)
   setUtil(accountQuota, 'account-1', { u5: 0.79 })
   setUtil(accountQuota, 'account-2', { u5: 0.2 })
   const orig = accountQuota.canAccept.bind(accountQuota)
@@ -295,7 +295,7 @@ test('scheduler switches using requestRisk on the quotaRequest body estimate', a
 test('all in-band accounts yield quota_guard_request_too_large', async (t) => {
   const root = schedulerProject()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const accountQuota = quota()
+  const accountQuota = await quota(t)
   setUtil(accountQuota, 'account-1', { u5: 0.79 })
   setUtil(accountQuota, 'account-2', { u5: 0.77 })
   const orig = accountQuota.canAccept.bind(accountQuota)
@@ -391,7 +391,7 @@ test('token estimate counts a long prompt as large cold on first turn', () => {
   assert.equal(risk.largeCold, true)
 })
 
-test('output ceiling does not make a short prompt large in the critical band', () => {
+test('output ceiling does not make a short prompt large in the critical band', async (t) => {
   clearCachePrefixSessions()
   const account = 'band'
   const session = 'sess-demo'
@@ -435,7 +435,7 @@ test('output ceiling does not make a short prompt large in the critical band', (
   assert.equal(omitted.largeCold, false)
   assert.ok(omitted.uncachedTokens < DEFAULT_LARGE_COLD_UNCACHED_TOKENS)
 
-  const q = quota()
+  const q = await quota(t)
   setUtil(q, account, { u5: 0.79 })
   const warmReq = { body: turn(2), sessionId: session }
   assert.equal(q.canAccept(account, { quotaRequest: warmReq }).ok, true)
@@ -488,7 +488,7 @@ test('quota prediction respects caller cache ownership when switching away from 
   assert.equal(risk.cold, !!actual.break)
 })
 
-test('stale band still blocks a warm turn whose new user text is itself large', () => {
+test('stale band still blocks a warm turn whose new user text is itself large', async (t) => {
   clearCachePrefixSessions()
   const base = {
     model: 'claude-opus-5-5',
@@ -509,7 +509,7 @@ test('stale band still blocks a warm turn whose new user text is itself large', 
   assert.equal(risk.cold, false)
   assert.equal(risk.largeCold, false)
   assert.ok(risk.uncachedTokens >= DEFAULT_LARGE_COLD_UNCACHED_TOKENS)
-  const q = quota()
+  const q = await quota(t)
   setUtil(q, 'band', { u5: 0.79 })
   const quotaRequest = { body: extended, sessionId: 'sess' }
   assert.equal(q.canAccept('band', { quotaRequest }).ok, true)
@@ -530,9 +530,9 @@ test('quota_guard_request_too_large stays a 429 and is not rewritten to pool_una
   assert.equal(rewritten.body.error.code, 'quota_guard_request_too_large')
 })
 
-test('prompt estimate is skipped below the band and walked once for in-band accounts', () => {
+test('prompt estimate is skipped below the band and walked once for in-band accounts', async (t) => {
   resetPromptEstimateStats()
-  const q = quota()
+  const q = await quota(t)
   setUtil(q, 'low', { u5: 0.5, u7: 0.2 })
   setUtil(q, 'band-a', { u5: 0.79 })
   setUtil(q, 'band-b', { u5: 0.76 })
@@ -552,10 +552,10 @@ test('prompt estimate is skipped below the band and walked once for in-band acco
   q.release('band-a')
 })
 
-test('admission and the panel agree near the gate (vm-10: pro, 7d 90% of a 95% line)', () => {
+test('admission and the panel agree near the gate (vm-10: pro, 7d 90% of a 95% line)', async (t) => {
   const tier = { limit_5h: 0.95, limit_7d: 0.95, max_concurrency: 2 }
   const q = new AccountQuota({
-    dataDir: tmpDir(),
+    db: await useTestDatabase(t),
     config: {
       quota: { block_on_5h: true, block_on_7d: true, critical_band: 0.05, gate_overshoot: 0.05 },
       tiers: { default: tier, pro: tier, max: tier },
@@ -614,7 +614,7 @@ function resolveSchedulerBin() {
 
 async function bootQuotaRuntime(t, { vms, routing, accounts = {} }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-band-rt-'))
-  const db = createDatabase({ dbPath: path.join(tmp, 'kin.db') })
+  const db = await useTestDatabase(t)
   const state = { vms, routing }
   const accountQuota = {
     repo: { get: (id) => accounts[id] || null, list: () => Object.values(accounts) },
@@ -744,6 +744,7 @@ test('SchedulerRuntime enforces quota.guard_large_cold in GATE_DRAINING and retu
   )
 
   soleState.routing.quota.guard_large_cold = false
+  await soleRt.syncConfigNow('disable_large_cold_guard')
   const disabledGuardLease = await soleRt.acquireNode({
     requestId: 'band-large-off',
     originPoolId: VIRTUAL_POOL_IDS.claude,

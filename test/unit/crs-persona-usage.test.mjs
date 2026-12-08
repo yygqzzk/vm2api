@@ -17,6 +17,7 @@ import {
 } from '../../src/lib/identity/crs-persona.mjs'
 import { DEFAULT_AGENT_STANDING } from '../../src/lib/identity/persona-template.mjs'
 import { resolveSystemPromptSpec } from '../../src/lib/identity/system-prompt-spec.mjs'
+import { dedupAndRelocateSystemForFixedOfficial } from '../../src/lib/protocol/third-party-system.mjs'
 import {
   callerUsageBaseline,
   createPersonaResponseSseMasker,
@@ -779,4 +780,146 @@ test('P1-1: createPersonaResponseSseMasker flushes tail BEFORE midstream event:e
   assert.equal(tailText, heldPrefix, 'buffered text delta must be flushed BEFORE event:error')
   const afterErrorDeltas = dataPayloads.slice(errorIdx + 1).filter((p) => p.type === 'content_block_delta')
   assert.equal(afterErrorDeltas.length, 0, 'zero content_block_delta allowed after event:error')
+})
+
+test('relocated caller <system-reminder> blocks under fixed official/official_full are NOT miscounted as gateway overlay or masked', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crs-usage-reloc-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const callerPrompt = 'You are Acme Custom Coding Assistant with private workspace rules.'
+  const roleSysPrompt = 'Role system constraint: always reply with JSON schema.'
+  const inbound = {
+    model: 'claude-sonnet-5-5',
+    system: [{ type: 'text', text: callerPrompt }],
+    messages: [
+      { role: 'system', content: roleSysPrompt },
+      { role: 'user', content: 'Say hello.' },
+    ],
+  }
+  const { body: relocated } = dedupAndRelocateSystemForFixedOfficial(inbound, { officialTraffic: false })
+  for (const preset of ['official', 'official_full']) {
+    const routing = {
+      compatibility: {
+        persona_preset: preset,
+        overlay_preset: 'off',
+        usage_passthrough_presets: { [preset]: true },
+      },
+    }
+    const routingFile = path.join(dir, `routing-${preset}.json`)
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+    const outbound = applyCrsUnofficialPersona(relocated, {
+      officialClient: false,
+      forceConfigured: true,
+      routingFile,
+      mode: preset,
+      cacheTtl: '1h',
+      model: inbound.model,
+      sessionId: `sess-reloc-${preset}`,
+    })
+    assert.equal(
+      injectedOverlayText(inbound, outbound),
+      '',
+      `${preset}: relocated caller reminders must not be overlay`,
+    )
+    const resolved = resolvePersonaHideAndMask({
+      enabled: true,
+      inbound,
+      outbound,
+      mode: preset,
+      routing,
+      sessionId: `sess-reloc-${preset}`,
+      model: inbound.model,
+    })
+    const targetsJoined = (resolved.responseMask?.targets || []).join('\n')
+    assert.equal(targetsJoined.includes(callerPrompt), false, `${preset}: caller prompt must not be masked`)
+    assert.equal(targetsJoined.includes(roleSysPrompt), false, `${preset}: caller role=system must not be masked`)
+
+    // When a genuine gateway overlay reminder is ALSO injected alongside relocated caller reminders,
+    // ONLY the gateway overlay is counted and masked.
+    const gatewayOverlay = '<system-reminder>\nGATEWAY_STANDING_OVERLAY_RULE_UNIQUE\n</system-reminder>'
+    const outboundWithOverlay = {
+      ...outbound,
+      messages: outbound.messages.map((m, idx) =>
+        idx === 0 && Array.isArray(m.content)
+          ? { ...m, content: [{ type: 'text', text: gatewayOverlay }, ...m.content] }
+          : m,
+      ),
+    }
+    assert.equal(injectedOverlayText(inbound, outboundWithOverlay), gatewayOverlay)
+    const resolvedWithOverlay = resolvePersonaHideAndMask({
+      enabled: true,
+      inbound,
+      outbound: outboundWithOverlay,
+      mode: preset,
+      routing,
+      sessionId: `sess-reloc-ov-${preset}`,
+      model: inbound.model,
+    })
+    const overlayTargets = (resolvedWithOverlay.responseMask?.targets || []).join('\n')
+    assert.equal(overlayTargets.includes('GATEWAY_STANDING_OVERLAY_RULE_UNIQUE'), true)
+    assert.equal(overlayTargets.includes(callerPrompt), false)
+    assert.equal(overlayTargets.includes(roleSysPrompt), false)
+  }
+})
+
+test('hidePersonaUsage never overflows cacheHide overshoot into input_tokens and preserves caller prompt floor', () => {
+  // Single-rule guard 1: cacheHide overshoot must NOT spill into uncached input_tokens (even with no floor)
+  const noOverflow = hidePersonaUsage(
+    {
+      input_tokens: 100,
+      cache_read_input_tokens: 1250,
+      cache_creation_input_tokens: 0,
+      output_tokens: 20,
+    },
+    { uncached: 10, cacheHide: 1735, wipeCache: false },
+  )
+  assert.equal(noOverflow.cache_read_input_tokens, 0)
+  assert.equal(noOverflow.input_tokens, 90)
+
+  // Single-rule guard 2: minInputTokens floor prevents wiping caller input_tokens to 0
+  const floored = hidePersonaUsage(
+    {
+      input_tokens: 15,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      output_tokens: 20,
+    },
+    { uncached: 46, cacheHide: 0, wipeCache: false, minInputTokens: 10 },
+  )
+  assert.equal(floored.input_tokens, 10)
+
+  const routing = {
+    compatibility: {
+      persona_preset: 'official_full',
+      overlay_preset: 'off',
+      usage_passthrough_presets: { official_full: true },
+    },
+  }
+  const inbound = {
+    model: 'claude-opus-5-5',
+    messages: [{ role: 'user', content: 'Say PONG only.' }],
+  }
+  const promptSpec = resolveSystemPromptSpec({ routing, slot: { persona_preset: 'official_full' } })
+  const resolved = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound: { model: 'claude-opus-5-5', messages: inbound.messages },
+    promptSpec,
+    routing,
+    mode: 'official_full',
+    sessionId: 'sess-purity-1',
+    model: 'claude-opus-5-5',
+  })
+  const uncachedShort = hidePersonaUsage(
+    { input_tokens: 1265, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 8 },
+    resolved.hideTokens,
+  )
+  assert.ok(uncachedShort.input_tokens > 0, `expected positive caller input_tokens, got ${uncachedShort.input_tokens}`)
+  const cachedHit = hidePersonaUsage(
+    { input_tokens: 15, cache_read_input_tokens: 1250, cache_creation_input_tokens: 0, output_tokens: 8 },
+    resolved.hideTokens,
+  )
+  assert.ok(
+    cachedHit.input_tokens > 0,
+    `expected positive caller input_tokens on cache hit, got ${cachedHit.input_tokens}`,
+  )
 })

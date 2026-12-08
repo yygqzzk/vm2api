@@ -12,7 +12,7 @@ import { CREDENTIAL_REFRESH_FAIL } from '../pool/availability.mjs'
 import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { createNoiseEngine } from './notify/noise-engine.mjs'
 import { createReportScheduler, REPORT_TYPES } from './notify/report-scheduler.mjs'
-import { detectOperationalSignals } from './notify/snapshot.mjs'
+import { copyNotifySnapshot, detectOperationalSignals } from './notify/snapshot.mjs'
 import { proxyUrlHasCredentials, redactProxyUrl, sendTelegramMessage } from './notify/telegram-client.mjs'
 import {
   renderIncidentMessage,
@@ -2017,26 +2017,51 @@ export function createNotifyMonitor(opts = {}) {
     return auditRepo.getEfficiency({ range, now: nowFn() })
   }
 
+  const getEfficiencyAsync = async (range = '24h') => {
+    if (!auditRepo) return getEfficiency(range)
+    if (typeof auditRepo.getEfficiencyAsync === 'function') {
+      return auditRepo.getEfficiencyAsync({ range, now: nowFn() })
+    }
+    return auditRepo.getEfficiency({ range, now: nowFn() })
+  }
+
   const listDeliveries = (params = {}) => {
     if (!auditRepo) return { items: [], next_cursor: null, has_more: false }
     return auditRepo.listDeliveries(params)
   }
 
+  const listDeliveriesAsync = async (params = {}) => {
+    if (!auditRepo) return { items: [], next_cursor: null, has_more: false }
+    if (typeof auditRepo.listDeliveriesAsync === 'function') {
+      return auditRepo.listDeliveriesAsync(params)
+    }
+    return auditRepo.listDeliveries(params)
+  }
+
   const getConfig = () => config
   const getSnapshot = () => snapshot
+  const buildStatus = (summary24h) => ({
+    config: publicNotifyConfig(config),
+    snapshot,
+    last_events: lastEvents,
+    last_error: lastError,
+    last_run_at: lastRunAt ? new Date(lastRunAt).toISOString() : null,
+    channels: notifyChannelsReady(config),
+    summary_24h: summary24h,
+    active_incidents: summary24h?.active_incidents ?? 0,
+    next_reports: reportScheduler.nextRuns(),
+  })
   const getStatus = () => {
     const summary24h = auditRepo ? auditRepo.getSummary({ range: '24h', now: nowFn() }) : null
-    return {
-      config: publicNotifyConfig(config),
-      snapshot,
-      last_events: lastEvents,
-      last_error: lastError,
-      last_run_at: lastRunAt ? new Date(lastRunAt).toISOString() : null,
-      channels: notifyChannelsReady(config),
-      summary_24h: summary24h,
-      active_incidents: summary24h?.active_incidents ?? 0,
-      next_reports: reportScheduler.nextRuns(),
-    }
+    return buildStatus(summary24h)
+  }
+  const getStatusAsync = async () => {
+    const summary24h = auditRepo
+      ? typeof auditRepo.getSummaryAsync === 'function'
+        ? await auditRepo.getSummaryAsync({ range: '24h', now: nowFn() })
+        : auditRepo.getSummary({ range: '24h', now: nowFn() })
+      : null
+    return buildStatus(summary24h)
   }
 
   const cooldownKeyFor = (eventOrType) => {
@@ -2083,7 +2108,7 @@ export function createNotifyMonitor(opts = {}) {
       let delivered = false
       const poolSnapshot = typeof opts.snapshot === 'function' ? await opts.snapshot() : null
       const prev = snapshot
-      let next = poolSnapshot ? { ...poolSnapshot } : null
+      let next = poolSnapshot ? copyNotifySnapshot(poolSnapshot) : null
       if (next && opts.vmSnapshot) {
         const previousVms = new Map((prev?.vms || []).map((vm) => [vm.id, vm]))
         next.vms = (await opts.vmSnapshot()).map((vm) => {
@@ -2265,11 +2290,14 @@ export function createNotifyMonitor(opts = {}) {
     setConfig,
     getSnapshot,
     getStatus,
+    getStatusAsync,
     runOnce,
     sendReport,
     preview,
     getEfficiency,
+    getEfficiencyAsync,
     listDeliveries,
+    listDeliveriesAsync,
     start,
     stop,
   }

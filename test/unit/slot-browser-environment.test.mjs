@@ -7,11 +7,21 @@ import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { getVm, bindVmProxy } from '../../src/lib/vm/vm-registry.mjs'
 import { createBrowserEnvironment } from '../../src/lib/fork/slot-browser/environment.mjs'
 
+function makeStubDb() {
+  return {
+    prepare: () => ({ all: () => [], get: () => null, run: () => ({ changes: 0 }) }),
+    exec() {},
+  }
+}
+
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-environment-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   let geo = { ok: true, geo: { ip: '203.0.113.20', timezone: 'Asia/Tokyo' } }
   const pool = new ProxyPool({
+    db: makeStubDb(),
     dataDir: path.join(root, 'data'),
     geoLookup: async () => geo,
     geoV6Lookup: async () => ({ ok: false, error: 'synthetic_no_ipv6' }),

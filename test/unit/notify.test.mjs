@@ -1,3 +1,4 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import { test } from 'node:test'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import assert from 'node:assert/strict'
@@ -5,7 +6,7 @@ import { createHmac } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { NotifyAuditRepo } from '../../src/lib/db/repos/notify-audit-repo.mjs'
 import {
@@ -1309,15 +1310,9 @@ test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropi
   db.close()
 })
 
-test('NotifyAuditRepo SQLite read/write, efficiency KPI math, and cursor pagination', async () => {
-  const { DatabaseSync } = await import('node:sqlite')
-  const fs = await import('node:fs')
+test('NotifyAuditRepo PostgreSQL read/write, efficiency KPI math, and cursor pagination', async (t) => {
   const { NotifyAuditRepo } = await import('../../src/lib/db/repos/notify-audit-repo.mjs')
-
-  const db = new DatabaseSync(':memory:')
-  const sql = fs.readFileSync(new URL('../../src/lib/db/migrations/080_notify_audit.sql', import.meta.url), 'utf8')
-  db.exec(sql)
-
+  const db = await useTestDatabase(t)
   const repo = new NotifyAuditRepo(db)
   const now = Date.parse('2026-12-03T10:00:00Z')
   repo.recordDelivery({
@@ -1651,7 +1646,7 @@ test('notify deliveries passes every filter and the cursor to the monitor', asyn
   assert.deepEqual(calls[1], { decision: '', category: '', channel: '', limit: 50, cursor: '' })
 })
 
-test('quiet-hour suppressed incident fires once after DND ends, snapshot works without slot_identities + upstream_type, and deliveries cursor preserves same-tick rows', async () => {
+test('quiet-hour suppressed incident fires once after DND ends, snapshot works without slot_identities + upstream_type, and deliveries cursor preserves same-tick rows', async (t) => {
   const { DatabaseSync } = await import('node:sqlite')
   const fs = await import('node:fs')
   const path = await import('node:path')
@@ -1765,9 +1760,7 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
   dbNoSlotIdent.close()
 
   // 3. NotifyAuditRepo.listDeliveries composite cursor preserves all rows sharing identical created_at
-  const auditDb = new DatabaseSync(':memory:')
-  const migSql = fs.readFileSync(path.resolve('src/lib/db/migrations/080_notify_audit.sql'), 'utf8')
-  auditDb.exec(migSql)
+  const auditDb = await useTestDatabase(t)
   const repo = new NotifyAuditRepo(auditDb)
   const sameTs = '2026-12-03T10:00:00.000Z'
   for (const id of ['deliv-1', 'deliv-2', 'deliv-3', 'deliv-4', 'deliv-5']) {
@@ -1795,16 +1788,15 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
   auditDb.close()
 })
 
-test('period stats read the real migrated usage_logs schema (created_at, not ts)', async () => {
+test('period stats read the real migrated usage_logs schema (created_at, not ts)', async (t) => {
   // Earlier cases build usage_logs by hand; this one runs every migration so a
   // column rename in the real schema cannot hide behind a hand-made table.
   const fs = await import('node:fs')
   const os = await import('node:os')
   const path = await import('node:path')
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { queryPeriodStats, queryPeriodStatsAsync } = await import('../../src/lib/admin/notify/snapshot.mjs')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-real-schema-'))
-  const db = createDatabase({ dataDir: tmp })
+  const db = await useTestDatabase(t)
   try {
     const at = (minutesAgo) => new Date(Date.parse('2026-12-03T04:00:00Z') - minutesAgo * 60_000).toISOString()
     const insert = db.prepare(
@@ -2031,10 +2023,10 @@ test('quota notify cooldown is scoped per account and per group pool', async () 
   assert.deepEqual(sent, ['account_quota_5h:vm-a', 'account_quota_5h:vm-b'])
 })
 
-test('createSchedulerPoolSnapshot uses real migrated SQLite SchedulerPoolsRepo.list(), logs errors, and fires pool_quota_5h through monitor', async () => {
+test('createSchedulerPoolSnapshot uses real migrated SQLite SchedulerPoolsRepo.list(), logs errors, and fires pool_quota_5h through monitor', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-pool-snap-'))
   try {
-    openDatabase({ dataDir: tmpDir })
+    await useTestDatabase(t, { global: true })
     const poolsRepo = new SchedulerPoolsRepo()
     const auditRepo = new NotifyAuditRepo()
 
@@ -2179,10 +2171,10 @@ test('quota limit notifications are edge-triggered even after cooldown expires w
   assert.deepEqual(sent, ['account_quota_5h:vm-1', 'pool_quota_5h:pool-edge'])
 })
 
-test('group pool quota cooldown and audit fingerprints are isolated per pool_id', async () => {
+test('group pool quota cooldown and audit fingerprints are isolated per pool_id', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-dual-pool-'))
   try {
-    openDatabase({ dataDir: tmpDir })
+    await useTestDatabase(t, { global: true })
     const auditRepo = new NotifyAuditRepo()
     const sent = []
     let now = 1_700_000_000_000

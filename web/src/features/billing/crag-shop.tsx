@@ -37,8 +37,8 @@ import {
   type CragOrderActivationRecovery,
 } from '@/features/vm/crag-subscription-errors'
 import {
-  cragHostOrdersQueryOptions,
   cragHostStatusQueryOptions,
+  geminiCragOrdersQueryOptions,
   geminiCragSubscriptionQueryOptions,
   type CragHostStatus,
   type GeminiHostStatus,
@@ -1192,6 +1192,9 @@ function GeminiHostOverview({
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
       })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
+      })
       onUpdated()
       setNotice({ text: 'CRAGGemini 宿主机订阅状态已同步。' })
     } catch (error) {
@@ -1223,6 +1226,9 @@ function GeminiHostOverview({
       qc.setQueryData(geminiCragSubscriptionQueryOptions().queryKey, next)
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
+      })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
       })
       onUpdated()
       setNotice({
@@ -1278,6 +1284,9 @@ function GeminiHostOverview({
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
       })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
+      })
       onUpdated()
     } catch (error) {
       const details = isApiError(error)
@@ -1324,6 +1333,9 @@ function GeminiHostOverview({
       qc.setQueryData(geminiCragSubscriptionQueryOptions().queryKey, next)
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
+      })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
       })
       setClaimOrderId('')
       onUpdated()
@@ -1519,6 +1531,16 @@ function GeminiSubscriptionView({
               }
               return (
                 <div className='space-y-6'>
+                  <CragCloudOrdersPanel
+                    product='craggemini'
+                    hostIdOverride={
+                      geminiHost.isError ? undefined : geminiHost.data?.host_id
+                    }
+                    channels={ctx.channels}
+                    busy={ctx.busy}
+                    onRenewOrder={ctx.onRenewOrder}
+                    onHostChanged={handleUpdated}
+                  />
                   <ArtifactDownload
                     product='craggemini'
                     variant='card'
@@ -1529,16 +1551,6 @@ function GeminiSubscriptionView({
                         ? null
                         : `${geminiHost.data?.active ? '1' : '0'}:${geminiHost.data?.revision ?? ''}`
                     }
-                  />
-                  <CragCloudOrdersPanel
-                    product='craggemini'
-                    hostIdOverride={
-                      geminiHost.isError ? undefined : geminiHost.data?.host_id
-                    }
-                    channels={ctx.channels}
-                    busy={ctx.busy}
-                    onRenewOrder={ctx.onRenewOrder}
-                    onHostChanged={handleUpdated}
                   />
                   <GeminiHostOverview
                     host={geminiHost}
@@ -1618,6 +1630,13 @@ export function CragSubscriptionPage() {
         isAdmin
           ? (onUpdated, ctx) => (
               <div className='space-y-6'>
+                <CragCloudOrdersPanel
+                  host={host.isError ? undefined : host.data}
+                  channels={ctx.channels}
+                  busy={ctx.busy}
+                  onRenewOrder={ctx.onRenewOrder}
+                  onHostChanged={onUpdated}
+                />
                 <ArtifactDownload
                   product='crag'
                   variant='card'
@@ -1628,13 +1647,6 @@ export function CragSubscriptionPage() {
                       ? null
                       : `${host.data?.state ?? ''}:${host.data?.revision ?? ''}`
                   }
-                />
-                <CragCloudOrdersPanel
-                  host={host.isError ? undefined : host.data}
-                  channels={ctx.channels}
-                  busy={ctx.busy}
-                  onRenewOrder={ctx.onRenewOrder}
-                  onHostChanged={onUpdated}
                 />
                 <HostOverview host={host} onUpdated={onUpdated} />
               </div>
@@ -1931,6 +1943,12 @@ function ShopOrders({
               void qc.invalidateQueries({
                 queryKey: geminiInventoryOptions().queryKey,
               })
+              void qc.invalidateQueries({
+                queryKey: geminiCragSubscriptionQueryOptions().queryKey,
+              })
+              void qc.invalidateQueries({
+                queryKey: geminiCragOrdersQueryOptions().queryKey,
+              })
               void qc.invalidateQueries({ queryKey: ARTIFACT_ACCESS_QUERY_KEY })
               void qc.invalidateQueries({
                 queryKey: artifactCatalogQueryKey('craggemini'),
@@ -1938,9 +1956,6 @@ function ShopOrders({
             } else {
               void qc.invalidateQueries({
                 queryKey: cragHostStatusQueryOptions().queryKey,
-              })
-              void qc.invalidateQueries({
-                queryKey: cragHostOrdersQueryOptions().queryKey,
               })
             }
           }
@@ -1995,7 +2010,7 @@ function ShopOrders({
                       error.code === 'shop_activation_disabled'
                     ? '当前实例已暂停自动激活（VM2API_CRAG_SHOP_AUTO_ACTIVATION=0）。请先恢复自动激活配置后再重试原订单。'
                     : isApiError(error) &&
-                        /coupon|stock|sold_out|inventory|renew|price|amount|cap/.test(
+                        /access_pass|coupon|stock|sold_out|inventory|renew|price|amount|cap/.test(
                           error.code ?? ''
                         )
                       ? quoteProblem(error)
@@ -2188,7 +2203,10 @@ function ShopOrders({
   const selectedPlan = plans.find((plan) => plan.sku === planSku)
   const hasPurchaseOptions =
     plans.length > 0 ||
-    (!!commerce && (commerce.custom_enabled !== false || canRenew))
+    (!!commerce &&
+      (commerce.custom_enabled !== false ||
+        commerce.access_pass?.enabled === true ||
+        canRenew))
   const canOrder = hasPurchaseOptions && channels.length > 0
   const catalogMessage =
     catalog.status === 'loading'
@@ -2230,6 +2248,7 @@ function ShopOrders({
       last.months === selection.months &&
       last.coupon === selection.coupon &&
       last.renew_order_id === selection.renew_order_id &&
+      last.include_access_pass === selection.include_access_pass &&
       last.payment_method === paymentMethod &&
       last.expected_amount_minor === price &&
       last.activation_target?.vm_id === activation_target?.vm_id
@@ -2269,14 +2288,20 @@ function ShopOrders({
     if (!next) return
     const unitLabel = isGemini ? '席位' : '槽位'
     const matchedPlan = allPlans.find((plan) => plan.sku === selection.sku)
+    const accessPassBonus = commerce?.access_pass?.bonus_slots ?? 2
+    const accessPassDays = commerce?.access_pass?.bonus_days ?? 30
     const planLabel =
-      selection.sku === 'custom'
-        ? `自定义套餐（${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月）`
-        : selection.sku === 'renewal'
-          ? '续费当前套餐'
-          : matchedPlan
-            ? `${matchedPlan.name ? `${matchedPlan.name} · ` : ''}${termLabel(matchedPlan.term, matchedPlan.sku, matchedPlan.months)} · ${quotaLabel(matchedPlan.slot_limit)} ${unitLabel}`
-            : selection.sku
+      selection.sku === 'access_pass'
+        ? `${commerce?.access_pass?.name ?? 'CRAGGemini 一次性使用权'}（赠送 ${accessPassBonus} ${unitLabel} · ${accessPassDays} 天）`
+        : selection.sku === 'custom'
+          ? selection.include_access_pass
+            ? `一次性使用权（送 ${accessPassBonus} ${unitLabel} · ${accessPassDays} 天）+ 扩展 ${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月`
+            : `自定义套餐（${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月）`
+          : selection.sku === 'renewal'
+            ? '续费当前套餐'
+            : matchedPlan
+              ? `${selection.include_access_pass ? '一次性使用权 + ' : ''}${matchedPlan.name ? `${matchedPlan.name} · ` : ''}${termLabel(matchedPlan.term, matchedPlan.sku, matchedPlan.months)} · ${quotaLabel(matchedPlan.slot_limit)} ${unitLabel}`
+              : selection.sku
     const resolvedAmount = price ?? matchedPlan?.amount_minor
     const amountLabel =
       resolvedAmount != null ? yuan(resolvedAmount) : '以收银台账单为准'
@@ -2447,6 +2472,15 @@ function ShopOrders({
           >
             查看订单
           </Button>
+          {isAdmin && !device ? (
+            <Button
+              size='sm'
+              variant='outline'
+              onClick={() => showSection('crag-atomic-orders')}
+            >
+              原子订单与续费
+            </Button>
+          ) : null}
           {!isGemini ? (
             <Button size='sm' variant='outline' asChild>
               {device ? (
@@ -2676,6 +2710,9 @@ function ShopOrders({
                 customTitle={presentation?.custom_title}
                 device={device}
                 quoteEndpoint={`${root}/quote`}
+                accessPassEndpoint={
+                  !device && isGemini ? `${root}/access-pass` : undefined
+                }
                 paymentMethods={channels}
                 deliveryOptions={deliveryOptions}
                 layout={layout}
@@ -2704,6 +2741,15 @@ function ShopOrders({
                   {presentation?.orders_title ?? '历史订单'}
                 </h2>
                 <div className='flex items-center gap-1'>
+                  {isAdmin && !device ? (
+                    <Button
+                      size='sm'
+                      variant='ghost'
+                      onClick={() => showSection('crag-atomic-orders')}
+                    >
+                      查看 30 天原子订单与续费
+                    </Button>
+                  ) : null}
                   {device ? (
                     <Button
                       size='sm'
@@ -3110,6 +3156,11 @@ function ShopOrders({
                                         await qc.invalidateQueries({
                                           queryKey:
                                             geminiInventoryOptions().queryKey,
+                                        })
+                                        await qc.invalidateQueries({
+                                          queryKey:
+                                            geminiCragOrdersQueryOptions()
+                                              .queryKey,
                                         })
                                       } else {
                                         const status =

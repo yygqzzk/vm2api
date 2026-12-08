@@ -1,3 +1,4 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -1317,7 +1318,7 @@ for (const closeMode of ['terminal_hangup', 'post_end_close_before_finish']) {
     const routingFile = path.join(root, 'routing.json')
     fs.writeFileSync(routingFile, JSON.stringify({}))
 
-    const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
+    const store = new RequestLogStore({ db: await useTestDatabase(t), dataDir: root, mode: 'normal' })
     t.after(() => store.close())
     let abortCalls = 0
     const origAbort = store.abort.bind(store)
@@ -1686,7 +1687,7 @@ test('ABI 2 shared inference: computer-profile identity, multi-turn session cons
       async releaseLease() {},
     }
   }
-  const stickyRouter = new StickyRouter({ dataDir: path.join(root, 'data') })
+  const stickyRouter = new StickyRouter({ db: await useTestDatabase(t), dataDir: path.join(root, 'data') })
 
   const runTurn = async ({ sessionId = 'inbound-sess-shared', body = {}, extraOps = {} } = {}) => {
     const res = Object.assign(new EventEmitter(), {

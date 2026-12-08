@@ -1,3 +1,4 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -13,7 +14,7 @@ import { createSchedulerPoolsHandler } from '../../src/lib/admin/scheduler-pools
 import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
 import { DashboardCache } from '../../src/lib/cache/dashboard-cache.mjs'
 import { getCacheRuntime } from '../../src/lib/cache/index.mjs'
-import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 import { snapshotDatabaseMetricsAsync } from '../../src/lib/db/database-metrics.mjs'
 import { resetWatermarkBefore, runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
@@ -126,7 +127,7 @@ test('dashboard-aggregator: acquires Redis leader lock, skips when busy, release
   assert.equal(res.skipped, false)
   assert.equal(connectCount, 1)
   assert.equal(released, 1)
-  assert.deepEqual(invalidated, ['stats', 'stats-filtered', 'overview'])
+  assert.deepEqual(invalidated, ['stats', 'stats-filtered', 'overview', 'panel-totals', 'logs-summary'])
 
   // Case 3: error during PG query still releases lock in finally
   let errReleased = 0
@@ -391,9 +392,9 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
   )
 })
 
-test('UsersRepo & PanelUserStore: caches getByUsername/getById and invalidates on write/rename/balance/remove', async () => {
+test('UsersRepo & PanelUserStore: caches getByUsername/getById and invalidates on write/rename/balance/remove', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-users-cache-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'app.db') })
+  const db = await useTestDatabase(t)
   try {
     const repo = new UsersRepo(db)
     const store = new PanelUserStore({ db })
@@ -450,11 +451,11 @@ test('UsersRepo & PanelUserStore: caches getByUsername/getById and invalidates o
   }
 })
 
-test('AccountRuntimeRepo.getMany matches get() and panel-api buildVmList/buildDashboard eliminates N+1 runtime queries', async () => {
+test('AccountRuntimeRepo.getMany matches get() and panel-api buildVmList/buildDashboard eliminates N+1 runtime queries', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-runtime-batch-'))
   const vmsDir = path.join(dir, 'vms')
   fs.mkdirSync(vmsDir, { recursive: true })
-  const db = createDatabase({ dbPath: path.join(dir, 'app.db') })
+  const db = await useTestDatabase(t)
   try {
     const repo = new AccountRuntimeRepo(db)
     db.prepare(
@@ -534,9 +535,9 @@ test('AccountRuntimeRepo.getMany matches get() and panel-api buildVmList/buildDa
   }
 })
 
-test('UsageLogsRepo: billingStatsAsync/ownerBillingAsync parity, singleflight SWR, and cleanup/reprice invalidation', async () => {
+test('UsageLogsRepo: billingStatsAsync/ownerBillingAsync parity, singleflight SWR, and cleanup/reprice invalidation', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-billing-opt-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'app.db') })
+  const db = await useTestDatabase(t)
   try {
     const repo = new UsageLogsRepo(db)
     const nowIso = new Date().toISOString()
@@ -618,10 +619,10 @@ test('UsageLogsRepo: billingStatsAsync/ownerBillingAsync parity, singleflight SW
   }
 })
 
-test('database-metrics: SWR + singleflight coalesces concurrent snapshots and honors bypass', async () => {
+test('database-metrics: SWR + singleflight coalesces concurrent snapshots and honors bypass', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-db-metrics-opt-'))
   const dbPath = path.join(dir, 'app.db')
-  const db = createDatabase({ dbPath })
+  const db = await useTestDatabase(t)
   const client = new MultiTierCacheClient({ cacheConfig: { enabled: true } })
   const cacheRuntime = {
     client,
@@ -647,8 +648,8 @@ test('database-metrics: SWR + singleflight coalesces concurrent snapshots and ho
       snapshotDatabaseMetricsAsync({ db, dbPath, cacheRuntime }),
     ])
     assert.equal(calls, 1)
-    assert.equal(m1.database.engine, 'sqlite')
-    assert.equal(m2.database.engine, 'sqlite')
+    assert.equal(m1.database.engine, 'postgres')
+    assert.equal(m2.database.engine, 'postgres')
 
     const m3 = await snapshotDatabaseMetricsAsync({ db, dbPath, cacheRuntime })
     assert.equal(calls, 1)
@@ -665,13 +666,13 @@ test('database-metrics: SWR + singleflight coalesces concurrent snapshots and ho
   }
 })
 
-test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, tenant ACL cache isolation, stats-filtered routing, and write invalidation', async () => {
+test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, tenant ACL cache isolation, stats-filtered routing, and write invalidation', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-redis-opt-'))
   const vmsDir = path.join(dir, 'vms')
   fs.mkdirSync(vmsDir, { recursive: true })
   const dbPath = path.join(dir, 'app.db')
   closeDatabase()
-  const db = openDatabase({ dbPath })
+  const db = await useTestDatabase(t, { global: true })
   try {
     // Seed 2 VMs owned by u-a and u-b, plus 1 platform VM
     fs.writeFileSync(
@@ -770,8 +771,8 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
 
     // 1. GET /api/panel/api-keys: single repo.list() scan (no double scan) + SWR hit + write invalidation
     let repoListCalls = 0
-    const origRepoList = apiKeyStore.repo.list.bind(apiKeyStore.repo)
-    apiKeyStore.repo.list = (...args) => {
+    const origRepoList = apiKeyStore.repo.listAsync.bind(apiKeyStore.repo)
+    apiKeyStore.repo.listAsync = (...args) => {
       repoListCalls += 1
       return origRepoList(...args)
     }
@@ -1094,17 +1095,17 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
       assert.equal(rg304.statusCode, 304)
       assert.equal(rgLoaderRuns, 1, 'second refusal-guards call within fresh window must hit SWR cache')
 
-      // Direct DB update is still masked by SWR until ?refresh=1 bypasses it
+      // PostgreSQL settings writes invalidate the panel cache before the next read
       new SettingsRepo(db).set('refusal_similarity', 85)
       const rgCached = await call('GET', '/api/panel/refusal-guards', { auth: adminAuth })
       assert.equal(rgCached.statusCode, 200)
-      assert.equal(rgCached.body.data.similarity, 90)
-      assert.equal(rgLoaderRuns, 1)
+      assert.equal(rgCached.body.data.similarity, 85)
+      assert.equal(rgLoaderRuns, 2)
 
       const rgBypass = await call('GET', '/api/panel/refusal-guards?refresh=1', { auth: adminAuth })
       assert.equal(rgBypass.statusCode, 200)
       assert.equal(rgBypass.body.data.similarity, 85)
-      assert.equal(rgLoaderRuns, 2, 'refresh=1 must bypass refusal-guards SWR cache and entity setting cache')
+      assert.equal(rgLoaderRuns, 3, 'refresh=1 must bypass refusal-guards SWR cache and entity setting cache')
 
       // PUT mutation invalidates panel namespace and returns fresh snapshot immediately
       const putRg = await call('PUT', '/api/panel/refusal-guards', {
@@ -1117,7 +1118,7 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
       const rgAfterPut = await call('GET', '/api/panel/refusal-guards', { auth: adminAuth })
       assert.equal(rgAfterPut.statusCode, 200)
       assert.equal(rgAfterPut.body.data.similarity, 95)
-      assert.equal(rgLoaderRuns, 3, 'PUT /api/panel/refusal-guards must invalidate panel SWR cache')
+      assert.equal(rgLoaderRuns, 4, 'PUT /api/panel/refusal-guards must invalidate panel SWR cache')
     } finally {
       dashCache.getOrSetSWR = origRgSwr
     }
@@ -1127,7 +1128,7 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
   }
 })
 
-test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime prefetch, and async SWR totals/windowStats/sticky', async () => {
+test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime prefetch, and async SWR totals/windowStats/sticky', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-stage2b-dash-'))
   const vmsDir = path.join(dir, 'vms')
   fs.mkdirSync(vmsDir, { recursive: true })
@@ -1135,7 +1136,7 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
     path.join(vmsDir, 'vm-1.json'),
     JSON.stringify({ id: 'vm-1', name: 'Slot 1', status: 'running', platform: 'anthropic' }),
   )
-  const db = createDatabase({ dbPath: path.join(dir, 'app.db') })
+  const db = await useTestDatabase(t)
   try {
     const pgQueries = []
     const mockPgPool = {
@@ -1400,7 +1401,7 @@ test('dashboard-aggregator incremental pass pushes UTC .000Z floor without affec
   assert.deepEqual(modelInsert.params, ['2026-06-15T12:00:00.000Z'])
   assert.deepEqual(dailyInsert.params, ['2026-06-15T00:00:00.000Z'])
 
-  for (const q of [hourlyInsert, dailyInsert, modelInsert]) {
+  for (const q of [hourlyInsert, modelInsert]) {
     assert.doesNotMatch(q.sql, /\bWITH\s+affected\b/i, 'must eliminate affected CTE full-table scan')
     assert.doesNotMatch(q.sql, /to_char\(/i, 'must not use to_char(...Z) which drops :00:00.xxxZ rows')
     assert.match(q.sql, /WHERE u\.created_at >= \$1/)
@@ -1411,6 +1412,8 @@ test('dashboard-aggregator incremental pass pushes UTC .000Z floor without affec
     assert.match(q.sql, /COALESCE\(SUM\(u\.actual_cost\), 0\)/)
     assert.doesNotMatch(q.sql, /COALESCE\(u\.actual_cost,\s*u\.total_cost\)/)
   }
+  assert.match(dailyInsert.sql, /FROM usage_dashboard_hourly u/)
+  assert.match(dailyInsert.sql, /bucket_start\s*>=\s*\$1/)
   assert.match(modelInsert.sql, /total_duration_ms/)
   assert.match(modelInsert.sql, /duration_count/)
 
@@ -1447,11 +1450,11 @@ test('dashboard-aggregator incremental pass pushes UTC .000Z floor without affec
   assert.match(rw2Update.sql, /SET last_aggregated_at = ''/)
 })
 
-test('SettingsRepo caches primary DB reads via EntityCache, invalidates on set/remove, and isolates non-primary DBs', () => {
+test('SettingsRepo caches primary DB reads via EntityCache, invalidates on set/remove, and isolates non-primary DBs', async (t) => {
   const dirMain = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-settings-main-'))
   const dirIso = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-settings-iso-'))
-  openDatabase({ dataDir: dirMain })
-  const isoDb = createDatabase({ dbPath: path.join(dirIso, 'iso.db') })
+  await useTestDatabase(t, { global: true })
+  const isoDb = await useTestDatabase(t)
   try {
     const mainRepo = new SettingsRepo()
     const isoRepo = new SettingsRepo(isoDb)
@@ -1492,10 +1495,10 @@ test('SettingsRepo caches primary DB reads via EntityCache, invalidates on set/r
   }
 })
 
-test('panel-routes invalidation matrix clears stats on VM/key/gemini writes, ignores non-ID VM segments, and shares dashboard/usage cache across roles', async () => {
+test('panel-routes invalidation matrix clears stats on VM/key/gemini writes, ignores non-ID VM segments, and shares dashboard/usage cache across roles', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-inv-'))
   fs.mkdirSync(path.join(dir, 'vms'), { recursive: true })
-  openDatabase({ dataDir: path.join(dir, 'data') })
+  await useTestDatabase(t, { global: true })
   const cache = getCacheRuntime()
   const invalidatedNs = []
   const clearedVmOwnerIds = []

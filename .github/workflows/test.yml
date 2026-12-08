@@ -80,11 +80,33 @@ jobs:
             pg_redis:
               - 'src/lib/db/**'
               - 'src/lib/cache/**'
+              - 'src/lib/fork/test-reports/**'
+              - 'src/lib/admin/panel-routes.mjs'
+              - 'deploy/bluegreen/**'
               - 'scripts/migrate-sqlite-to-pg.mjs'
+              - 'scripts/verify-oauth-egress.mjs'
+              - 'test/lib/pg-test-db.mjs'
               - 'test/unit/pg-integration.test.mjs'
-              - 'test/unit/pg-repos-parity.test.mjs'
               - 'test/unit/pg-redis-cache-e2e.test.mjs'
               - 'test/unit/sqlite-to-pg-migration.test.mjs'
+              - 'test/unit/bg-migration-guard.test.mjs'
+              - 'test/unit/fork-migration-upgrade.test.mjs'
+              - 'test/unit/fork-test-reports.test.mjs'
+              - 'test/unit/request-correlation.test.mjs'
+              - 'test/unit/panel-diagnostic-refusal-isolation.test.mjs'
+              - 'test/unit/handle-codex-reliability.test.mjs'
+              - 'test/unit/vm-test-chat-codex.test.mjs'
+              - 'test/unit/gpt-model-policy.test.mjs'
+              - 'test/unit/codex-image-tool.test.mjs'
+              - 'test/unit/database.test.mjs'
+              - 'test/unit/proxy-probe-tunnel.test.mjs'
+              - 'test/unit/proxy-ipv6.test.mjs'
+              - 'test/unit/proxy-cli-enabled.test.mjs'
+              - 'src/lib/protocol/handle-codex.mjs'
+              - 'src/lib/protocol/gpt-model-policy.mjs'
+              - 'src/lib/admin/vm-test-chat.mjs'
+              - 'src/lib/vm/proxy-pool.mjs'
+              - 'test/unit/panel-vm-create.test.mjs'
               - '.github/workflows/test.yml'
 
   ci:
@@ -92,6 +114,29 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.full }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U vm2api -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -109,7 +154,6 @@ jobs:
             worker/go.sum
             api-kernel/go.sum
             redact/go.sum
-            protofront/go.sum
       - uses: dtolnay/rust-toolchain@1.86.0
         with:
           components: rustfmt, clippy
@@ -122,25 +166,28 @@ jobs:
         run: |
           node scripts/fetch-payload.mjs
           node scripts/fetch-payload.mjs --check
-      - name: native CLI packaging unit tests
-        run: python3 -m unittest discover -s test/deploy -p test_native_cli.py -v
+      - name: native CLI & PG installer unit tests
+        run: |
+          python3 -m unittest discover -s test/deploy -p test_native_cli.py -v
+          python3 -m unittest discover -s test/deploy -p test_install_pg.py -v
       - name: fork cutover backup selection
         run: python3 -m unittest discover -s test/deploy -p test_cutover_backup.py -v
       - name: backend syntax
         run: find src scripts -name '*.mjs' -print0 | xargs -0 -n1 node --check
       - name: backend tests
+        env:
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
         run: |
           python3 test/unit/gemini-host-license-align.py
           (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
-          (cd protofront && CGO_ENABLED=0 go build -o ../bin/kin-proto-front ./cmd/kin-proto-front)
-          (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --release --locked --bin kin-scheduler && mkdir -p ../bin && cp target/release/kin-scheduler ../bin/kin-scheduler)
+          (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy && mkdir -p ../bin && cp target/release/kin-scheduler ../bin/kin-scheduler && cp target/release/kin-gateway ../bin/kin-gateway && cp target/release/kin-proxy ../bin/kin-proxy)
           VM2API_TEST_CONCURRENCY=4 npm run test:unit
       - name: Go tests
         run: |
-          (cd worker && go test ./...)
+          (cd worker && go test -race ./...)
           (cd api-kernel && go test ./...)
           (cd redact && go test ./...)
-          (cd protofront && go test ./...)
       - name: Rust scheduler checks
         working-directory: scheduler
         env:
@@ -154,16 +201,17 @@ jobs:
           version: 10
           cache: true
           cache_dependency_path: web/pnpm-lock.yaml
-      - name: web tests and build
+      - name: web tests, typecheck, and build
         working-directory: web
         run: |
           pnpm install --frozen-lockfile
           pnpm test
+          pnpm typecheck
           pnpm build
       - name: full formatting checks
         run: |
           npx biome format
-          test -z "$(gofmt -l worker api-kernel redact protofront)" || { gofmt -l worker api-kernel redact protofront; exit 1; }
+          test -z "$(gofmt -l worker api-kernel redact)" || { gofmt -l worker api-kernel redact; exit 1; }
           pnpm -C web format:check
 
   pg-redis-integration:
@@ -215,7 +263,11 @@ jobs:
         env:
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
           VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
-        run: npm run test:unit -- pg-integration pg-repos-parity pg-redis-cache-e2e sqlite-to-pg-migration
+        run: >-
+          npm run test:unit -- pg-integration pg-redis-cache-e2e sqlite-to-pg-migration bg-migration-guard
+          fork-migration-upgrade request-correlation fork-test-reports panel-diagnostic-refusal-isolation panel-vm-create
+          handle-codex-reliability vm-test-chat-codex gpt-model-policy codex-image-tool database
+          proxy-probe-tunnel proxy-ipv6 proxy-cli-enabled
 
   fork-images-amd64:
     needs: [changes, ci, pg-redis-integration]
@@ -302,33 +354,27 @@ jobs:
             -e KIN_DATA_DIR=/tmp/kin-image-tests \
             -v "$PWD/test:/opt/vm2api/test:ro" \
             "local/vm2api:fork-$REVISION" -c '
+              set -e
               cp -a image-bin/. bin/
               mkdir -p share/wrap-cli share/crag
               cp -a image-wrap-cli/. share/wrap-cli/
               cp -a image-crag/. share/crag/
+              test -x "$KIN_CODEX_KERNEL_BIN"
+              node --test --test-name-pattern="bundled Codex credential import" test/unit/panel-vm-create.test.mjs
               exec node --test test/unit/fork-codex-stream.test.mjs \
-                test/unit/handle-codex-reliability.test.mjs \
                 test/unit/codex-slot-pool.test.mjs \
                 test/unit/codex-kernel-client.test.mjs \
                 test/unit/codex-models.test.mjs \
-                test/unit/vm-test-chat-codex.test.mjs \
                 test/unit/oauth-auth-url.test.mjs \
-                test/unit/gpt-model-policy.test.mjs \
-                test/unit/codex-image-tool.test.mjs \
-                test/unit/database.test.mjs \
                 test/unit/database-metrics.test.mjs \
-                test/unit/fork-migration-upgrade.test.mjs \
-                test/unit/request-correlation.test.mjs \
                 test/unit/gateway-retry.test.mjs \
                 test/unit/api-tool-roundtrip.test.mjs \
                 test/unit/redaction-*.test.mjs \
                 test/unit/graceful-shutdown.test.mjs \
                 test/unit/slot-browser-*.test.mjs \
                 test/unit/proxy-geo-refresh.test.mjs \
-                test/unit/proxy-probe-tunnel.test.mjs \
-                test/unit/proxy-ipv6.test.mjs \
-                test/unit/proxy-cli-enabled.test.mjs \
-                test/unit/proxy-timezone-api.test.mjs
+                test/unit/proxy-timezone-api.test.mjs \
+                test/unit/codex-reauth-unrest.test.mjs
             '
       - name: isolated panel and bundled kernel startup
         if: needs.changes.outputs.control_image == 'true'

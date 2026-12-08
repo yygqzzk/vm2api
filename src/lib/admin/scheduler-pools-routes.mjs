@@ -6,9 +6,9 @@
  * Byte-level contract aligned with `web/src/features/pools/api.ts`,
  * `web/src/types/panel-pools.ts`, and PRD v4 (§4.2, §6.3, §7.3 D1-D4).
  */
-import { computeEtag, matchesEtag } from '../cache/cache-client.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { DB_INSTANCE_ID, getDb as getPrimaryDb, isDbOpen } from '../db/database.mjs'
+import { isPrimaryDb } from '../db/pg/repo-helper.mjs'
 import {
   SCHEDULER_POOL_DEFAULTS,
   SchedulerPoolsRepo,
@@ -17,9 +17,10 @@ import {
   normalizeProviderScope,
   slugifyPoolName,
 } from '../db/repos/scheduler-pools-repo.mjs'
-import { corsHeadersForRequest } from '../http/cors.mjs'
+import { listSlotIdentitiesByIdsPgAsync } from '../db/repos/slot-identities-repo.mjs'
+import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
-import { DEFAULT_GEMINI_WEIGHT } from '../gemini/slot-prefs.mjs'
+import { DEFAULT_GEMINI_WEIGHT, GEMINI_SLOT_PREFS_KEY } from '../gemini/slot-prefs.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
@@ -686,17 +687,31 @@ function buildEnrichedMember(
     routing = {},
     projectRoot = null,
     slotRegistry = null,
+    slotIdentitiesByKey = null,
   },
 ) {
   const node_key = `${member.node_type}:${member.node_id}`
   const penalty = penaltiesByNode.get(node_key) || null
   const liveNode = liveNodesByKey?.get?.(node_key) || null
-  const slotIdent = slotRegistry?.resolveSlotIdentity?.(member.node_id) || null
+  let slotIdent = null
+  if (member.node_type !== 'api_endpoint') {
+    if (slotIdentitiesByKey) {
+      const nid = String(member.node_id || '').trim()
+      slotIdent =
+        slotIdentitiesByKey.get(nid) ||
+        (member.node_type === 'gemini_env'
+          ? slotIdentitiesByKey.get(nid.startsWith('gemini:') ? nid.slice('gemini:'.length) : `gemini:${nid}`)
+          : null) ||
+        null
+    } else {
+      slotIdent = slotRegistry?.resolveSlotIdentity?.(member.node_id) || null
+    }
+  }
   const resetPriority = routing?.pool?.reset_priority !== false
 
   if (member.node_type === 'claude_vm' || member.node_type === 'codex_vm') {
     const vm = vmById.get(member.node_id) || null
-    const acct = vm && accountQuota ? panel.findAccount(accountQuota, vm, accountSnap) : null
+    const acct = vm && accountQuota && accountSnap ? panel.findAccount(accountQuota, vm, accountSnap) : null
     const unified = acct?.unified || (vm?.reset_7d ? { '7d': { resets_at: vm.reset_7d } } : {})
     const manualLevel = vm?.policy?.priority ?? vm?.schedule_level_manual
     const schedInfo = resolveCredentialScheduleLevel({
@@ -1147,6 +1162,7 @@ export function syncVmPoolToSchedulerPool(db, action, pool, vms = null) {
 
 export function createSchedulerPoolsHandler({
   getDb,
+  pgPool = null,
   getVms = null,
   getRouting = null,
   cfg = null,
@@ -1161,9 +1177,11 @@ export function createSchedulerPoolsHandler({
   schedulerRuntime = null,
   writeSSEHeaders = null,
   json,
+  sendCachedJson: injectedSendCachedJson = null,
   readBody,
 }) {
   const resolveDb = () => (typeof getDb === 'function' ? getDb() : apiKeyStore?.db)
+  const resolvePgPool = () => (typeof pgPool === 'function' ? pgPool() : pgPool)
   const resolveRouting = () => (typeof getRouting === 'function' ? getRouting() || {} : {})
   const resolveRuntime = () => (typeof schedulerRuntime === 'function' ? schedulerRuntime() : schedulerRuntime)
   const cacheScopeOf = (db) => {
@@ -1172,34 +1190,60 @@ export function createSchedulerPoolsHandler({
     }
     return db?.[DB_INSTANCE_ID] || 'isolated'
   }
+  const FILTER_OPTIONS_TABLES = new Set([
+    'api_keys',
+    'users',
+    'groups',
+    'account_groups',
+    'vms',
+    'vm_pools',
+    'vm_pool_members',
+    'accounts',
+    'slot_identities',
+  ])
   const invalidatePoolsCache = (tables = ['scheduler_pools']) => {
-    notifyDbTablesMutated(tables)
+    notifyDbTablesMutated(tables, { skipDashboard: true })
     const cache = getCacheRuntime()
-    cache.dashboard.invalidateNamespace('panel').catch(() => {})
+    const list = Array.isArray(tables) ? tables : tables ? [tables] : []
+    const namespaces = list.some((t) => FILTER_OPTIONS_TABLES.has(String(t || '').toLowerCase()))
+      ? ['panel', 'filter-options']
+      : ['panel']
+    cache.dashboard.invalidateNamespaces(namespaces).catch(() => {})
     cache.entity.invalidatePoolAccess().catch(() => {})
   }
-  const sendCachedJson = (req, res, status, payload, { etag = null, cacheStatus = null } = {}) => {
-    const tag = etag || computeEtag(payload)
-    if (typeof res?.setHeader === 'function') {
-      res.setHeader('ETag', tag)
-      res.setHeader('Cache-Control', 'private, no-cache')
-      if (cacheStatus) res.setHeader('X-Snapshot-Cache', cacheStatus)
-    }
-    const inm = req?.headers?.['if-none-match']
-    if (inm && matchesEtag(inm, tag) && typeof res?.writeHead === 'function' && typeof res?.end === 'function') {
-      res.writeHead(
-        304,
-        corsHeadersForRequest(req, {
-          ETag: tag,
-          'Cache-Control': 'private, no-cache',
-          ...(cacheStatus ? { 'X-Snapshot-Cache': cacheStatus } : {}),
-        }),
-      )
-      res.end()
-      return true
-    }
-    return json(res, status, payload)
-  }
+  const sendCachedJson =
+    typeof injectedSendCachedJson === 'function' ? injectedSendCachedJson : createSendCachedJson({ json })
+  const loadPoolsBaseline = (repo, db, { bypass = false } = {}) =>
+    getCacheRuntime().dashboard.getOrSetSWRWithMeta(
+      'panel',
+      {
+        ep: 'pools',
+        scope: cacheScopeOf(db),
+        project: cfg?.paths?.project || null,
+      },
+      async () => {
+        const resolvedPgPool = repo._resolvePgPool()
+        const [rawPools, allBound, liveCtx] = await Promise.all([
+          repo.listAsync(),
+          repo.listAllBoundKeySummariesAsync(),
+          buildLiveContextAsync(repo, db, { bypass, pgPool: resolvedPgPool }),
+        ])
+        liveCtx.slotIdentitiesByKey = await loadSlotIdentitiesForPoolsAsync(rawPools, db, resolvedPgPool)
+        const boundByPool = new Map()
+        for (const b of allBound) {
+          const list = boundByPool.get(b.pool_id) || []
+          list.push(b)
+          boundByPool.set(b.pool_id, list)
+        }
+        const pools = rawPools.map((pool) => enrichPoolView(pool, boundByPool.get(pool.id) || [], liveCtx))
+        const mainPools = liveCtx.liveSnap?.main_pools || liveCtx.poolSnap?.main_pools || null
+        return panel.ok({
+          pools,
+          ...(mainPools ? { main_pools: mainPools } : {}),
+        })
+      },
+      { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
+    )
   const syncRuntimeConfig = async (reason) => {
     const rt = resolveRuntime()
     if (!rt || typeof rt.syncConfigNow !== 'function') return
@@ -1239,13 +1283,9 @@ export function createSchedulerPoolsHandler({
     return []
   }
 
-  function buildLiveContext(repo) {
-    const routing = resolveRouting()
-    const vms = loadVms(routing)
+  function assembleLiveContext({ routing, vms, endpoints, accountSnap, geminiPrefs, penalties }) {
     const vmById = new Map(vms.map((v) => [v.id, v]))
-    const endpoints = apiEndpointStore?.listRaw?.() || []
-    const epById = new Map(endpoints.map((e) => [e.id, e]))
-    const accountSnap = accountQuota ? panel.readAccountSnapshot(accountQuota) : null
+    const epById = new Map((endpoints || []).map((e) => [e.id, e]))
     const schedObj = typeof poolScheduler === 'function' ? poolScheduler() : poolScheduler
     const liveSnap = resolveRuntime()?.peekLiveSnapshot?.() || null
     const liveNodesByKey = new Map()
@@ -1262,9 +1302,8 @@ export function createSchedulerPoolsHandler({
       const id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
       if (id) geminiById.set(id, env)
     }
-    const geminiPrefs = geminiSlotPrefs?.all?.() || geminiSlotPrefs?.getAll?.() || {}
     const penaltiesByNode = new Map()
-    for (const pen of repo.listActiveNodePenalties(Date.now())) {
+    for (const pen of penalties || []) {
       const nk = `${pen.node_type}:${pen.node_id}`
       if (!penaltiesByNode.has(nk) || pen.cooldown_until_ms > penaltiesByNode.get(nk).cooldown_until_ms) {
         penaltiesByNode.set(nk, pen)
@@ -1280,80 +1319,138 @@ export function createSchedulerPoolsHandler({
       liveSnap,
       liveNodesByKey,
       geminiById,
-      geminiPrefs,
+      geminiPrefs: geminiPrefs || {},
       penaltiesByNode,
       routing,
       projectRoot: cfg?.paths?.project || schedObj?.projectRoot || null,
       slotRegistry,
+      slotIdentitiesByKey: null,
     }
+  }
+
+  function buildLiveContext(repo) {
+    const routing = resolveRouting()
+    return assembleLiveContext({
+      routing,
+      vms: loadVms(routing),
+      endpoints: apiEndpointStore?.listRaw?.() || [],
+      accountSnap: accountQuota ? panel.readAccountSnapshot(accountQuota) : null,
+      geminiPrefs: geminiSlotPrefs?.all?.() || geminiSlotPrefs?.getAll?.() || {},
+      penalties: repo.listActiveNodePenalties(Date.now()),
+    })
+  }
+
+  async function readGeminiPrefsAsync(db, resolvedPgPool) {
+    if (!geminiSlotPrefs) return {}
+    if (typeof geminiSlotPrefs.allAsync === 'function') {
+      return (await geminiSlotPrefs.allAsync()) || {}
+    }
+    if (resolvedPgPool && isPrimaryDb(db)) {
+      const cache = getCacheRuntime()
+      if (cache?.client?.enabled) {
+        try {
+          await cache.entity.getSetting(GEMINI_SLOT_PREFS_KEY, async () => {
+            const res = await resolvedPgPool.query('SELECT value FROM settings WHERE key = $1', [GEMINI_SLOT_PREFS_KEY])
+            const row = res?.rows?.[0]
+            if (!row) return { found: false, value: null }
+            try {
+              return { found: true, value: JSON.parse(row.value) }
+            } catch {
+              return { found: false, value: null }
+            }
+          })
+        } catch {}
+      }
+    }
+    return geminiSlotPrefs.all?.() || geminiSlotPrefs.getAll?.() || {}
+  }
+
+  async function loadSlotIdentitiesForPoolsAsync(pools, db, resolvedPgPool) {
+    if (!slotRegistry || !resolvedPgPool || slotRegistry.repo?.db !== db) return null
+    const ids = []
+    for (const pool of pools || []) {
+      for (const m of pool?.members || []) {
+        if (!m?.node_id || m.node_type === 'api_endpoint') continue
+        const nid = String(m.node_id).trim()
+        if (!nid) continue
+        ids.push(nid)
+        if (m.node_type === 'gemini_env') {
+          ids.push(nid.startsWith('gemini:') ? nid.slice('gemini:'.length) : `gemini:${nid}`)
+        }
+      }
+    }
+    if (!ids.length) return new Map()
+    return listSlotIdentitiesByIdsPgAsync(resolvedPgPool, ids)
+  }
+
+  async function buildLiveContextAsync(repo, db, { bypass = false, pgPool: explicitPgPool = null } = {}) {
+    const routing = resolveRouting()
+    const vms = loadVms(routing)
+    const resolvedPgPool = explicitPgPool || repo._resolvePgPool()
+    const [endpoints, accountSnap, geminiPrefs, penalties] = await Promise.all([
+      typeof apiEndpointStore?.listRawAsync === 'function'
+        ? apiEndpointStore.listRawAsync()
+        : apiEndpointStore?.listRaw?.() || [],
+      accountQuota
+        ? typeof accountQuota.snapshotAsync === 'function'
+          ? Promise.resolve()
+              .then(() => accountQuota.snapshotAsync({ fresh: bypass }))
+              .catch(() => null)
+          : panel.readAccountSnapshot(accountQuota)
+        : null,
+      readGeminiPrefsAsync(db, resolvedPgPool),
+      repo.listActiveNodePenaltiesAsync(Date.now()),
+    ])
+    return assembleLiveContext({ routing, vms, endpoints, accountSnap, geminiPrefs, penalties })
   }
 
   return async function handleSchedulerPoolsRoute(req, res, p, url) {
     const db = resolveDb()
-    const repo = new SchedulerPoolsRepo(db)
+    const repo = new SchedulerPoolsRepo(db, { pgPool: resolvePgPool() })
 
-    // GET /api/panel/pools
+    // GET /api/panel/pools — single shared unfiltered baseline SWR, filtered in JS to eliminate key fragmentation.
     if (req.method === 'GET' && p === '/api/panel/pools') {
-      const ident = panelIdentity(req)
       const filterScope = url?.searchParams?.get('provider_scope') || null
       const filterRole = url?.searchParams?.get('pool_role') || null
       const filterPrompt = url?.searchParams?.get('system_prompt_mode') || null
       const filterTag = url?.searchParams?.get('plan_tag') || null
       const filterEnabled = url?.searchParams?.get('enabled') || null
       const bypass = url?.searchParams?.get('refresh') === '1'
-      const payload = await getCacheRuntime().dashboard.getOrSetSWR(
-        'panel',
-        {
-          ep: 'pools',
-          scope: cacheScopeOf(db),
-          project: cfg?.paths?.project || null,
-          role: ident.role,
-          provider_scope: filterScope ? normalizeProviderScope(filterScope) : null,
-          pool_role: filterRole,
-          system_prompt_mode: filterPrompt,
-          plan_tag: filterTag,
-          enabled: filterEnabled,
-        },
-        () => {
-          const liveCtx = buildLiveContext(repo)
-          const allBound = repo.listAllBoundKeySummaries()
-          const boundByPool = new Map()
-          for (const b of allBound) {
-            const list = boundByPool.get(b.pool_id) || []
-            list.push(b)
-            boundByPool.set(b.pool_id, list)
-          }
-
-          let pools = repo.list().map((pool) => enrichPoolView(pool, boundByPool.get(pool.id) || [], liveCtx))
-
-          if (filterScope) {
-            const norm = normalizeProviderScope(filterScope)
-            pools = pools.filter((item) => item.provider_scope === norm)
-          }
-          if (filterRole) {
-            pools = pools.filter((item) => item.pool_role === filterRole)
-          }
-          if (filterPrompt) {
-            pools = pools.filter((item) => item.system_prompt_mode === filterPrompt)
-          }
-          if (filterTag) {
-            pools = pools.filter((item) => (item.plan_tags || []).includes(filterTag))
-          }
-          if (filterEnabled === '1' || filterEnabled === 'true') {
-            pools = pools.filter((item) => item.enabled)
-          } else if (filterEnabled === '0' || filterEnabled === 'false') {
-            pools = pools.filter((item) => !item.enabled)
-          }
-
-          const mainPools = liveCtx.liveSnap?.main_pools || liveCtx.poolSnap?.main_pools || null
-          return panel.ok({
-            pools,
-            ...(mainPools ? { main_pools: mainPools } : {}),
-          })
-        },
-        { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
-      )
-      return sendCachedJson(req, res, 200, payload)
+      const baseline = await loadPoolsBaseline(repo, db, { bypass })
+      const normScope = filterScope ? normalizeProviderScope(filterScope) : null
+      const hasFilter = Boolean(normScope || filterRole || filterPrompt || filterTag || filterEnabled)
+      if (!hasFilter) {
+        return sendCachedJson(req, res, 200, baseline.value, {
+          etag: baseline.etag,
+          cacheStatus: baseline.cacheStatus,
+        })
+      }
+      let pools = Array.isArray(baseline.value?.data?.pools) ? baseline.value.data.pools : []
+      if (normScope) pools = pools.filter((item) => item.provider_scope === normScope)
+      if (filterRole) pools = pools.filter((item) => item.pool_role === filterRole)
+      if (filterPrompt) pools = pools.filter((item) => item.system_prompt_mode === filterPrompt)
+      if (filterTag) pools = pools.filter((item) => (item.plan_tags || []).includes(filterTag))
+      if (filterEnabled === '1' || filterEnabled === 'true') {
+        pools = pools.filter((item) => item.enabled)
+      } else if (filterEnabled === '0' || filterEnabled === 'false') {
+        pools = pools.filter((item) => !item.enabled)
+      }
+      const mainPools = baseline.value?.data?.main_pools || null
+      const filteredPayload = panel.ok({
+        pools,
+        ...(mainPools ? { main_pools: mainPools } : {}),
+      })
+      const derivedEtag = deriveEtag(baseline.etag, 'f', [
+        normScope || '',
+        filterRole || '',
+        filterPrompt || '',
+        filterTag || '',
+        filterEnabled || '',
+      ])
+      return sendCachedJson(req, res, 200, filteredPayload, {
+        etag: derivedEtag,
+        cacheStatus: baseline.cacheStatus,
+      })
     }
 
     // POST /api/panel/pools
@@ -1412,15 +1509,36 @@ export function createSchedulerPoolsHandler({
       }
     }
 
-    // GET /api/panel/pools/:id
+    // GET /api/panel/pools/:id — reuse shared baseline SWR + conditional ETag.
     const singleMatch = p.match(/^\/api\/panel\/pools\/([^/]+)$/)
     if (req.method === 'GET' && singleMatch) {
       const id = decodeURIComponent(singleMatch[1])
-      const pool = repo.get(id)
-      if (!pool) return json(res, 404, { ok: false, error: { code: 'pool_not_found', message: '分组池不存在' } })
-      const liveCtx = buildLiveContext(repo)
-      const enriched = enrichPoolView(pool, repo.listBoundKeySummariesByPool(id), liveCtx)
-      return json(res, 200, panel.ok({ pool: enriched }))
+      const bypass = url?.searchParams?.get('refresh') === '1'
+      const baseline = await loadPoolsBaseline(repo, db, { bypass })
+      const allPools = Array.isArray(baseline.value?.data?.pools) ? baseline.value.data.pools : []
+      const cachedPool = allPools.find((item) => item.id === id)
+      if (cachedPool) {
+        const derivedEtag = deriveEtag(baseline.etag, 'id', id)
+        return sendCachedJson(req, res, 200, panel.ok({ pool: cachedPool }), {
+          etag: derivedEtag,
+          cacheStatus: baseline.cacheStatus,
+        })
+      }
+      if (baseline.cacheStatus !== 'miss' && baseline.cacheStatus !== 'bypass') {
+        const pool = await repo.getAsync(id)
+        if (pool) {
+          const resolvedPgPool = repo._resolvePgPool()
+          const [liveCtx, boundKeys, slotIdentitiesByKey] = await Promise.all([
+            buildLiveContextAsync(repo, db, { bypass, pgPool: resolvedPgPool }),
+            repo.listBoundKeySummariesByPoolAsync(id),
+            loadSlotIdentitiesForPoolsAsync([pool], db, resolvedPgPool),
+          ])
+          liveCtx.slotIdentitiesByKey = slotIdentitiesByKey
+          const enriched = enrichPoolView(pool, boundKeys, liveCtx)
+          return sendCachedJson(req, res, 200, panel.ok({ pool: enriched }))
+        }
+      }
+      return json(res, 404, { ok: false, error: { code: 'pool_not_found', message: '分组池不存在' } })
     }
 
     // PATCH /api/panel/pools/:id
@@ -1624,12 +1742,15 @@ export function createSchedulerPoolsHandler({
     const poolKeysMatch = p.match(/^\/api\/panel\/pools\/([^/]+)\/keys$/)
     if (poolKeysMatch) {
       const id = decodeURIComponent(poolKeysMatch[1])
+      if (req.method === 'GET') {
+        const [pool, keys] = await Promise.all([repo.getAsync(id), repo.listBoundKeySummariesByPoolAsync(id)])
+        if (!pool) {
+          return json(res, 404, { ok: false, error: { code: 'pool_not_found', message: '分组池不存在' } })
+        }
+        return json(res, 200, panel.ok({ pool_id: id, keys }))
+      }
       if (!repo.get(id)) {
         return json(res, 404, { ok: false, error: { code: 'pool_not_found', message: '分组池不存在' } })
-      }
-      if (req.method === 'GET') {
-        const keys = repo.listBoundKeySummariesByPool(id)
-        return json(res, 200, panel.ok({ pool_id: id, keys }))
       }
       if (req.method === 'POST') {
         const body = await readBody(req, 16 * 1024).catch(() => ({}))
@@ -1741,7 +1862,10 @@ export function createSchedulerPoolsHandler({
       const requestedPoolId = String(body?.pool_id || '').trim() || null
       const liveCtx = buildLiveContext(repo)
       const ownerScope = apiKeyKind === 'master' ? PLATFORM_SCOPE : ownerScopeFromApiKey(apiKeyRecord, { apiKeyKind })
-      const geminiOwnerMap = geminiOwnersRepo?.ownerMap?.() || null
+      const geminiOwnerMap =
+        typeof geminiOwnersRepo?.ownerMapAsync === 'function'
+          ? await geminiOwnersRepo.ownerMapAsync()
+          : geminiOwnersRepo?.ownerMap?.() || null
       const geminiList = [...liveCtx.geminiById.values()]
       const apiEndpoints = [...liveCtx.epById.values()]
 

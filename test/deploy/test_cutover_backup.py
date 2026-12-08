@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -76,8 +77,50 @@ class CutoverVerification(unittest.TestCase):
         }
         cutover.save(self.root / "before.json", self.before)
         cutover.save(self.root / "database.json", self.before["database"])
-        cutover.save(self.root / "manifest.json", {"database_quick_check": "ok"})
+        cutover.save(self.root / "manifest.json", {"database_quick_check": "ok", "payload": {}})
         cutover.save(self.root / "compose-environment.json", {"EXTRA": "production"})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the production GNU tar restore options")
+    def test_payload_rollback_restores_factory_spec_and_store_without_touching_other_state(self):
+        host = self.root / "old install"
+        host.mkdir()
+        self.cutover.control["Mounts"] = [{"Type": "bind", "Destination": "/opt/vm2api", "Source": str(host)}]
+        paths = self.cutover.payload_paths()
+        paths["spec"].parent.mkdir(parents=True)
+        paths["spec"].write_text("old protocol")
+        paths["crag"].mkdir(parents=True)
+        (paths["crag"] / "manifest").write_text("old factory")
+        versions = paths["store-crag"] / "versions"
+        versions.mkdir(parents=True)
+        (versions / "6.0.5").mkdir()
+        (paths["store-crag"] / "current").symlink_to("versions/6.0.5")
+        routing = paths["spec"].with_name("routing.json")
+        routing.write_text("operator configuration")
+        exists = self.cutover.backup_payload(self.root)
+        manifest = {"payload": exists, "sha256": {p.name: cutover.file_hash(p) for p in self.root.glob("payload-*.tar.gz")}}
+        paths["spec"].write_text("new protocol")
+        (paths["crag"] / "manifest").write_text("new factory")
+        (paths["crag"] / "current-amd64.json").write_text("new pointer")
+        (paths["store-crag"] / "current").unlink()
+        (paths["store-crag"] / "current").symlink_to("versions/6.0.7")
+        paths["store-claude"].mkdir()
+        check, restore, verify = self.cutover.payload_rollback_commands(self.root, manifest)
+        for commands in [check, restore, verify]:
+            subprocess.run(["sh", "-ec", "\n".join(commands)], capture_output=True, check=True)
+        self.assertEqual(paths["spec"].read_text(), "old protocol")
+        self.assertEqual((paths["crag"] / "manifest").read_text(), "old factory")
+        self.assertFalse((paths["crag"] / "current-amd64.json").exists())
+        self.assertEqual(str((paths["store-crag"] / "current").readlink()), "versions/6.0.5")
+        self.assertFalse(paths["store-claude"].exists())
+        self.assertEqual(routing.read_text(), "operator configuration")
+
+        # A previous image may republish identical protocol bytes with a fresh timestamp.
+        paths["spec"].touch()
+        subprocess.run(["sh", "-ec", "\n".join(verify)], capture_output=True, check=True)
+        (self.root / "payload-spec.tar.gz").write_bytes(b"truncated archive")
+        with self.assertRaises(subprocess.CalledProcessError):
+            subprocess.run(["sh", "-ec", "\n".join(check)], capture_output=True, check=True)
+
 
     def test_browser_upgrade_changes_only_the_explicit_browser_reference(self):
         c = self.cutover
@@ -249,6 +292,8 @@ class CutoverVerification(unittest.TestCase):
         with patch.object(cutover, "inspect_container", return_value=self.before["control"]), \
              patch.object(cutover.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
             def replace(*args, **kwargs):
+                if args[0][:2] == ["sh", "-ec"]:
+                    return SimpleNamespace(returncode=0)
                 self.assertEqual(json.loads((self.root / "compose-environment.json").read_text()), {"EXTRA": "production"})
                 rollback = self.root / "rollback.sh"
                 self.assertEqual(rollback.stat().st_mode & 0o777, 0o700)

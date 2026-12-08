@@ -5,12 +5,23 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
 import { deriveCodexSurfaceStableId } from '../../src/lib/oauth/codex-oauth.mjs'
-import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
+import {
+  getSharedCodexAccountHealth,
+  importCodexAccountCredential,
+} from '../../src/lib/transport/codex-kernel-client.mjs'
+import { stopSharedCodexKernel, upsertSharedCodexAccount } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
+function makeStubDb() {
+  return {
+    prepare: () => ({ all: () => [], get: () => null, run: () => ({ changes: 0 }) }),
+    exec() {},
+  }
+}
 
 function makeCreateHandler(project, body, proxyPool, accountQuota, extra = {}) {
   if (extra.missing !== 'crag') seedEncryptedPackage(project)
@@ -308,7 +319,11 @@ test('auto-numbering skips ids a deleted VM left behind in account history', asy
 
 test('create binds an explicitly chosen exit instead of auto-allocating', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-exit-'))
-  const pool = new ProxyPool({ dataDir: root, geoLookup: async () => ({ ok: false, error: 'offline' }) })
+  const pool = new ProxyPool({
+    db: makeStubDb(),
+    dataDir: root,
+    geoLookup: async () => ({ ok: false, error: 'offline' }),
+  })
   pool.stopScheduler()
   try {
     const socks = pool.importLines('1.2.3.4:1080').items[0].id
@@ -355,7 +370,11 @@ test('create stamps docker machine from routing defaults', async () => {
 
 test('create refuses an unknown or full exit before writing the slot', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-exit-bad-'))
-  const pool = new ProxyPool({ dataDir: root, geoLookup: async () => ({ ok: false, error: 'offline' }) })
+  const pool = new ProxyPool({
+    db: makeStubDb(),
+    dataDir: root,
+    geoLookup: async () => ({ ok: false, error: 'offline' }),
+  })
   pool.stopScheduler()
   try {
     const missing = makeCreateHandler(root, { id: 'vm-x', start: false, proxy_id: 'px-nope' }, pool)
@@ -605,11 +624,10 @@ test('create enables the browser desktop only for an admin docker slot', async (
 test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_code while keeping explicit names', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-slotcode-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
-  const db = createDatabase({ dbPath: path.join(root, 'create.sqlite') })
-  t.after(() => db.close())
-  const slotRegistry = createSlotIdentityRegistry({ db })
+  const pgDb = await openTestDatabase({ prefix: 'kin_create_slotcode' })
+  t.after(() => pgDb.close())
+  const slotRegistry = createSlotIdentityRegistry({ db: pgDb.db })
 
   // 1. Anthropic without explicit name -> name defaults to vm-a-01
   const claude1 = makeCreateHandler(root, { start: false, auto_allocate_proxy: false }, null, null, { slotRegistry })
@@ -661,15 +679,15 @@ test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_cod
 
 test('Codex host create defaults to runtime.type=host, creates unified computer profile, exposes detail & health, and supports fingerprint/reset + migrate-host + Strategy 2A proxy rebind', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-host-panel-'))
-  const db = createDatabase({ dbPath: ':memory:' })
+  const pgDb = await openTestDatabase({ prefix: 'kin_codex_host_panel' })
   const proxyPool = new ProxyPool({
-    db,
+    db: pgDb.db,
     geoLookup: async () => ({ ok: false, error: 'offline_test' }),
     geoV6Lookup: async () => ({ ok: false, error: 'offline_test' }),
   })
   t.after(async () => {
     proxyPool.stopScheduler()
-    db.close()
+    await pgDb.close()
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })
@@ -912,8 +930,20 @@ test('Codex ABI 2 single-writer: import, refresh (including reauthRequired->gran
       tokenPath: '/tmp/shared.token',
       token: 'tok',
     }),
+    getSharedCodexAccountHealth: async (_target, ref) => ({
+      ok: true,
+      status: 200,
+      ref,
+      credential: 'missing',
+      credential_generation: 0,
+    }),
     importCodexAccountCredential: async (_target, ref, payload) => {
-      calls.imports.push({ ref, env_generation: payload.env_generation, credential: payload.credential })
+      calls.imports.push({
+        ref,
+        env_generation: payload.env_generation,
+        expected_credential_generation: payload.expected_credential_generation,
+        credential: payload.credential,
+      })
       return { ok: true, credential_generation: 1 }
     },
     refreshCodexAccountCredential: async (_target, ref, payload) => {
@@ -944,6 +974,7 @@ test('Codex ABI 2 single-writer: import, refresh (including reauthRequired->gran
   assert.equal(imported.status, 200, JSON.stringify(imported.body))
   assert.equal(calls.imports.length, 1)
   assert.equal(calls.imports[0].env_generation, 3)
+  assert.equal(calls.imports[0].expected_credential_generation, 0)
   assert.equal(calls.imports[0].credential.access_token, 'at-shared-1')
   assert.equal(fs.existsSync(path.join(root, 'vms', vmId, 'codex-credentials.json')), false)
 
@@ -973,4 +1004,232 @@ test('Codex ABI 2 single-writer: import, refresh (including reauthRequired->gran
   assert.equal(deleted.status, 200, JSON.stringify(deleted.body))
   assert.deepEqual(calls.removals, [vmId, vmId])
   assert.equal(fs.existsSync(path.join(root, 'data', 'computers', vmId)), false)
+})
+
+test('Codex ABI 2 re-import reads credential_generation (0->1->2), surfaces 409 generation_conflict, and fails closed on health errors', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-abi2-reimport-'))
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const vmId = 'vm-reimport-01'
+  fs.mkdirSync(path.join(root, 'vms', vmId), { recursive: true })
+  fs.mkdirSync(path.join(root, 'data', 'computers', vmId), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', `${vmId}.json`),
+    JSON.stringify({
+      id: vmId,
+      name: 'Reimport Codex',
+      platform: 'openai',
+      family: 'codex',
+      codex_kernel: true,
+      status: 'running',
+      runtime: { type: 'host' },
+      policy: { maxConcurrency: 7, concurrencyOverride: true, maxRpm: 15, rpmOverride: true },
+      device_id: '11111111-2222-4333-8444-555555555555',
+      codex: { installation_id: '11111111-2222-4333-8444-555555555555' },
+      proxy: { id: 'px-1', url: 'socks5://198.51.100.10:1080' },
+    }),
+  )
+
+  let kernelGeneration = 0
+  let healthOverride = null
+  let concurrentBumpTo = null
+  const seenExpected = []
+  const codexKernelOps = {
+    getCodexKernelMode: () => 'shared',
+    upsertSharedCodexAccount: async (vm) => ({
+      ok: true,
+      mode: 'shared',
+      ref: vm.id,
+      envGeneration: 2,
+      socketPath: '/tmp/shared.sock',
+      tokenPath: '/tmp/shared.token',
+      token: 'tok',
+    }),
+    getSharedCodexAccountHealth: async (_target, ref) => {
+      if (healthOverride) return healthOverride
+      return {
+        ok: false,
+        status: 200,
+        ref,
+        state: 'failing',
+        credential: kernelGeneration === 0 ? 'missing' : 'expired',
+        credential_generation: kernelGeneration === 0 ? null : kernelGeneration,
+      }
+    },
+    importCodexAccountCredential: async (_target, ref, payload) => {
+      assert.equal(ref, vmId)
+      const expected = payload.expected_credential_generation
+      seenExpected.push(expected)
+      if (concurrentBumpTo != null) {
+        kernelGeneration = concurrentBumpTo
+        concurrentBumpTo = null
+      }
+      if (expected !== kernelGeneration) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'generation_conflict',
+          error: `credential generation mismatch: expected ${expected}, actual ${kernelGeneration}`,
+        }
+      }
+      kernelGeneration += 1
+      return { ok: true, ref, credential_generation: kernelGeneration }
+    },
+  }
+
+  const invoke = async (method, urlPath, body = {}) => {
+    const h = makeCreateHandler(root, body, { unbindVm() {}, getProxyForVm: () => null }, null, {
+      codexKernelOps,
+    })
+    await h.handlePanel({ method }, {}, new URL(`http://localhost${urlPath}`))
+    return h.response
+  }
+
+  // 1. Empty slot first import: 0 -> 1
+  const first = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-1',
+    refresh_token: 'rt-1',
+    email: 'first@openai.example',
+  })
+  assert.equal(first.status, 200, JSON.stringify(first.body))
+  assert.equal(kernelGeneration, 1)
+  assert.deepEqual(seenExpected, [0])
+
+  // 2. Re-import on same slot (even when health reports ok:false / state:failing): 1 -> 2, keeps id and policy
+  const second = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-2',
+    refresh_token: 'rt-2',
+    email: 'second@openai.example',
+  })
+  assert.equal(second.status, 200, JSON.stringify(second.body))
+  assert.equal(kernelGeneration, 2)
+  assert.deepEqual(seenExpected, [0, 1])
+  const vmAfterSecond = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
+  assert.equal(vmAfterSecond.id, vmId)
+  assert.equal(vmAfterSecond.codex?.email, 'second@openai.example')
+  assert.equal(vmAfterSecond.policy?.maxConcurrency, 7)
+  assert.equal(vmAfterSecond.policy?.maxRpm, 15)
+
+  // 3. Concurrent update between health read (2) and credential import (kernel bumped to 3): returns 409 generation_conflict
+  concurrentBumpTo = 3
+  const conflict = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-stale',
+    refresh_token: 'rt-stale',
+    email: 'stale@openai.example',
+  })
+  assert.equal(conflict.status, 409, JSON.stringify(conflict.body))
+  assert.equal(conflict.body.ok, false)
+  assert.equal(conflict.body.error.code, 'generation_conflict')
+  assert.deepEqual(seenExpected, [0, 1, 2])
+  const vmAfterConflict = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
+  assert.equal(vmAfterConflict.codex?.email, 'second@openai.example')
+
+  // 4. Health read failure or missing credential_generation rejects explicitly without calling import
+  const callsBeforeErr = seenExpected.length
+  healthOverride = { ok: false, status: 503, code: 'worker_unavailable', error: 'shared kernel unreachable' }
+  const healthDown = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-err',
+    refresh_token: 'rt-err',
+    email: 'err@openai.example',
+  })
+  assert.equal(healthDown.status, 503, JSON.stringify(healthDown.body))
+  assert.equal(healthDown.body.ok, false)
+  assert.equal(healthDown.body.error.code, 'worker_unavailable')
+  assert.equal(seenExpected.length, callsBeforeErr)
+
+  healthOverride = { ok: true, status: 200, ref: vmId }
+  const missingGen = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-missing-gen',
+    refresh_token: 'rt-missing-gen',
+    email: 'missing@openai.example',
+  })
+  assert.equal(missingGen.status, 502, JSON.stringify(missingGen.body))
+  assert.equal(missingGen.body.ok, false)
+  assert.equal(missingGen.body.error.code, 'codex_credential_generation_unavailable')
+  assert.equal(seenExpected.length, callsBeforeErr)
+
+  healthOverride = { ok: false, status: 200, ref: vmId, credential: 'expired', credential_generation: null }
+  const invalid = await invoke('POST', '/api/panel/vms/import', { vm_id: vmId, access_token: 'fixture' })
+  assert.equal(invalid.status, 502)
+  assert.equal(seenExpected.length, callsBeforeErr)
+
+  const credentialFile = path.join(root, 'vms', vmId, 'codex-credentials.json')
+  const original = JSON.stringify({ accounts: [{ access_token: 'existing-fixture' }] })
+  fs.writeFileSync(credentialFile, original)
+  codexKernelOps.upsertSharedCodexAccount = async () => ({ ok: false, status: 503, code: 'worker_unavailable' })
+  const unavailable = await invoke('POST', '/api/panel/vms/import', { vm_id: vmId, access_token: 'fixture' })
+  assert.equal(unavailable.status, 503)
+  assert.equal(unavailable.body.error.code, 'worker_unavailable')
+  assert.equal(fs.readFileSync(credentialFile, 'utf8'), original)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'vms', vmId + '.json'))), vmAfterSecond)
+})
+
+const bundledCodexBin = process.env.KIN_CODEX_KERNEL_BIN || path.resolve('bin/kin-codex-kernel')
+test('bundled Codex credential import handles an empty slot, re-import, and a competing kernel write', {
+  skip: process.platform !== 'linux' || !fs.existsSync(bundledCodexBin),
+}, async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-panel-'))
+  const previousMode = process.env.KIN_CODEX_KERNEL_MODE
+  process.env.KIN_CODEX_KERNEL_MODE = 'shared'
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: project })
+    if (previousMode === undefined) delete process.env.KIN_CODEX_KERNEL_MODE
+    else process.env.KIN_CODEX_KERNEL_MODE = previousMode
+    fs.rmSync(project, { recursive: true, force: true })
+  })
+  const id = 'vm-panel'
+  const vm = {
+    id,
+    platform: 'openai',
+    family: 'codex',
+    codex_kernel: true,
+    runtime: { type: 'host' },
+    proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+  }
+  fs.mkdirSync(path.join(project, 'vms', id), { recursive: true })
+  const record = path.join(project, 'vms', id + '.json')
+  fs.writeFileSync(record, JSON.stringify(vm))
+  const shared = await upsertSharedCodexAccount(vm, { projectRoot: project })
+  assert.equal(shared.ok, true, shared.reason)
+  const target = { mode: 'shared', socketPath: shared.socketPath, token: shared.token }
+  const health = () => getSharedCodexAccountHealth(target, id)
+  const submit = async (n, codexKernelOps = {}) => {
+    const body = {
+      vm_id: id,
+      access_token: 'fixture-' + n,
+      refresh_token: 'fixture-rt-' + n,
+      email: n + '@example.test',
+    }
+    const handler = makeCreateHandler(project, body, null, null, { codexKernelOps })
+    await handler.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/import'))
+    return handler.response
+  }
+  assert.equal((await health()).credential, 'missing')
+  assert.equal((await submit(1)).status, 200)
+  assert.equal((await health()).credential_generation, 1)
+  assert.equal((await submit(2)).status, 200)
+  assert.equal((await health()).credential_generation, 2)
+  const conflict = await submit(3, {
+    async getSharedCodexAccountHealth() {
+      const seen = await health()
+      const won = await importCodexAccountCredential(target, id, {
+        env_generation: shared.envGeneration,
+        expected_credential_generation: seen.credential_generation,
+        credential: { access_token: 'fixture-winner', refresh_token: 'fixture-rt-winner' },
+      })
+      assert.equal(won.ok, true, won.error)
+      return seen
+    },
+  })
+  assert.equal(conflict.status, 409)
+  assert.equal(conflict.body.error.code, 'generation_conflict')
+  assert.equal((await health()).credential_generation, 3)
+  assert.equal(JSON.parse(fs.readFileSync(record)).codex.email, '2@example.test')
 })

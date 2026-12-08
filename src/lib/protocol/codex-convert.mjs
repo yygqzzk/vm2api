@@ -307,8 +307,81 @@ export function normalizeCodexReasoningEffort(raw) {
   return DEFAULT_CODEX_REASONING_EFFORT
 }
 
+export function ensureReasoningEncryptedInclude(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false
+  if (
+    !body.reasoning ||
+    typeof body.reasoning !== 'object' ||
+    Array.isArray(body.reasoning) ||
+    !Object.keys(body.reasoning).length
+  ) {
+    return false
+  }
+  const encrypted = 'reasoning.encrypted_content'
+  if (body.include == null) {
+    body.include = [encrypted]
+    return true
+  }
+  if (!Array.isArray(body.include)) return false
+  if (body.include.some((entry) => typeof entry === 'string' && entry.trim() === encrypted)) {
+    return false
+  }
+  body.include = [...body.include, encrypted]
+  return true
+}
+
+export function sanitizeStatelessReasoningInput(input, { dropUnencrypted = false } = {}) {
+  if (!Array.isArray(input)) return input
+  let nextInput = null
+  const ensureList = (upToIndex) => {
+    if (!nextInput) nextInput = input.slice(0, upToIndex)
+    return nextInput
+  }
+  for (let i = 0; i < input.length; i++) {
+    const item = input[i]
+    if (!item || typeof item !== 'object') {
+      if (nextInput) nextInput.push(item)
+      continue
+    }
+    if (item.type === 'item_reference' && typeof item.id === 'string' && item.id.trim().startsWith('rs_')) {
+      ensureList(i)
+      continue
+    }
+    if (item.type === 'reasoning') {
+      const hasEncrypted = typeof item.encrypted_content === 'string' && item.encrypted_content.trim().length > 0
+      if (!hasEncrypted) {
+        if (dropUnencrypted) {
+          ensureList(i)
+          continue
+        }
+        const nextItem = {}
+        for (const [k, v] of Object.entries(item)) {
+          if (k === 'id' || k === 'call_id' || k === 'encrypted_content') continue
+          nextItem[k] = v
+        }
+        if (!Object.hasOwn(nextItem, 'summary') || nextItem.summary == null) {
+          nextItem.summary = []
+        }
+        ensureList(i).push(nextItem)
+        continue
+      }
+      const needsCallIdStrip = 'call_id' in item
+      const needsSummary = !Object.hasOwn(item, 'summary') || item.summary == null
+      if (needsCallIdStrip || needsSummary) {
+        const nextItem = { ...item }
+        if (needsCallIdStrip) delete nextItem.call_id
+        if (needsSummary) nextItem.summary = []
+        ensureList(i).push(nextItem)
+        continue
+      }
+    }
+    if (nextInput) nextInput.push(item)
+  }
+  return nextInput ?? input
+}
+
 function stripUnsupportedCodexFields(body = {}) {
-  const next = { ...body }
+  const next = { ...body, store: false }
   // Official Codex wire uses `priority`. Public API alias `fast` is rejected upstream.
   if (typeof next.service_tier === 'string' && next.service_tier.trim().toLowerCase() === 'fast') {
     next.service_tier = 'priority'
@@ -325,6 +398,7 @@ function stripUnsupportedCodexFields(body = {}) {
       ...(next.reasoning && typeof next.reasoning === 'object' ? next.reasoning : {}),
       effort,
     }
+    ensureReasoningEncryptedInclude(next)
   } else {
     delete next.reasoning
   }
@@ -334,12 +408,17 @@ function stripUnsupportedCodexFields(body = {}) {
     else delete next.tool_choice
   }
   if (Array.isArray(next.input)) {
-    next.input = next.input.map((item) => {
+    let mappedInput = null
+    for (let i = 0; i < next.input.length; i++) {
+      const item = next.input[i]
       if (item && typeof item === 'object' && item.type === 'message' && item.role === 'system') {
-        return { ...item, role: 'developer' }
+        mappedInput ??= next.input.slice(0, i)
+        mappedInput.push({ ...item, role: 'developer' })
+      } else if (mappedInput) {
+        mappedInput.push(item)
       }
-      return item
-    })
+    }
+    next.input = sanitizeStatelessReasoningInput(mappedInput ?? next.input, { dropUnencrypted: false })
   }
   return next
 }

@@ -1,3 +1,4 @@
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import { test, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -7,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import { handleCodexImages } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -128,8 +129,8 @@ async function images({ kind = 'generations', body, headers = {}, ops = {} } = {
   return { res, logBag, stats }
 }
 
-beforeEach(() => {
-  openDatabase({ dbPath: ':memory:' })
+beforeEach(async (t) => {
+  await useTestDatabase(t, { global: true })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-images-'))
 })
@@ -469,8 +470,9 @@ test('images parks explicit 401/403 revocation, handles org disable, and rewrite
     return responses[idx] || upstream(200, { created: 1, data: [] })
   }
   const { res } = await images({ ops: { fetchImpl } })
-  assert.equal(res.statusCode, 200)
-  assert.equal(seen.length, 4)
+  assert.equal(res.statusCode, 403)
+  assert.equal(res.body.error.code, 'workspace_deactivated')
+  assert.equal(seen.length, 3, 'stop at the per-request account cap')
   assert.equal(getVm(root, seen[0]).unschedulable?.reason, 'oauth_revoked')
   assert.equal(getVm(root, seen[1]).unschedulable?.reason, 'oauth_revoked')
   assert.equal(getVm(root, seen[2]).unschedulable?.reason, 'organization_disabled')
