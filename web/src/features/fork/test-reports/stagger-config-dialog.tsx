@@ -55,8 +55,8 @@ const DEFAULTS: Record<Platform, { model: string; prompt: string }> = {
 }
 
 const DYNAMIC_PRESET_LABELS: Record<DynamicPreset, string> = {
-  pigeonhole_mix: '综合手感抽屉混合（推荐：3 类高区分度题型轮换）',
-  tactile_cross: '异形交叉配对（A配B，原糖果题通用变体）',
+  tactile_cross: '异形交叉配对（推荐 · 原糖果题同构无歧义）',
+  pigeonhole_mix: '综合手感抽屉混合（3 类高区分度题型轮换）',
   tactile_same2: '同品异形配对（2 目标类 + 干扰类）',
   tactile_same3: '三品异形配对（3 目标类 + 干扰类）',
 }
@@ -248,7 +248,7 @@ export function StaggerConfigDialog({
   const [prompt, setPrompt] = useState(DEFAULTS.anthropic.prompt)
   const [poolItems, setPoolItems] = useState<EditablePoolItem[]>([])
   const [dynamicPreset, setDynamicPreset] =
-    useState<DynamicPreset>('pigeonhole_mix')
+    useState<DynamicPreset>('tactile_cross')
   const [dynamicWhenUnmatched, setDynamicWhenUnmatched] = useState<
     'pending' | 'fail'
   >('fail')

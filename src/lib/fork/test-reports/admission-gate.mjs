@@ -210,7 +210,8 @@ export function evaluateTestAdmission({
   if (
     liveNode?.schedulable === false &&
     liveNode?.unschedulable_reason &&
-    liveNode.unschedulable_reason !== 'test_auto_pause'
+    liveNode.unschedulable_reason !== 'test_auto_pause' &&
+    !(allowTestHold && vm.test_schedule_hold && liveNode.unschedulable_reason === 'schedulable_false')
   ) {
     return blockedResult(
       `unschedulable:${liveNode.unschedulable_reason}`,

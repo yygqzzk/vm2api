@@ -7,8 +7,11 @@ import {
   normalizePromptPool,
   resolveStaggerPrompt,
   solveTactileCross,
+  solveTactileCrossAdaptive,
   solveTactileSame2,
+  solveTactileSame2Adaptive,
   solveTactileSame3,
+  solveTactileSame3Adaptive,
   staggerPlanHasPrompt,
   staggerPlanProvidesRule,
 } from '../../src/lib/fork/test-reports/prompt-pool.mjs'
@@ -192,6 +195,42 @@ test('evaluateRule enforces exact final number on last_line to prevent intermedi
 
   const formattedPass = evaluateRule(rule, { complete: true, text: '推导略...\n最终答案：23' }, true)
   assert.equal(formattedPass.verdict, 'pass')
+})
+
+test('adaptive DP reproduces record-8655 divergence and generated prompts enforce fixed === adaptive equality', () => {
+  assert.equal(solveTactileSame2({ a1: 8, b1: 10, c1: 7, a2: 6, b2: 9, c2: 7 }), 25)
+  assert.equal(solveTactileSame2Adaptive({ a1: 8, b1: 10, c1: 7, a2: 6, b2: 9, c2: 7 }), 24)
+  assert.equal(solveTactileCrossAdaptive({ a1: 7, b1: 9, c1: 8, a2: 7, b2: 6, c2: 4 }), 21)
+
+  const rng = makePrng(20261208)
+  for (const preset of ['tactile_cross', 'tactile_same2', 'tactile_same3']) {
+    for (let i = 0; i < 100; i++) {
+      const q = generateDynamicPrompt({ preset, whenUnmatched: 'fail', rng })
+      const lines = q.prompt.split('\n')
+      const row1 = lines[2].match(/\d+/g).map(Number)
+      const row2 = lines[3].match(/\d+/g).map(Number)
+      if (preset === 'tactile_cross') {
+        const c = { a1: row1[0], b1: row1[1], c1: row1[2], a2: row2[0], b2: row2[1], c2: row2[2] }
+        assert.equal(solveTactileCross(c), q.answer)
+        assert.equal(solveTactileCrossAdaptive(c), q.answer)
+        const naive = Math.min(c.a1 + c.b1 + c.c1 + c.c2 + 1, c.a2 + c.b2 + c.c2 + c.c1 + 1)
+        assert.ok(naive - q.answer >= 5, `cross naive-opt < 5: ${naive} - ${q.answer}`)
+      } else if (preset === 'tactile_same2') {
+        const c = { a1: row1[0], b1: row1[1], c1: row1[2], a2: row2[0], b2: row2[1], c2: row2[2] }
+        assert.equal(solveTactileSame2(c), q.answer)
+        assert.equal(solveTactileSame2Adaptive(c), q.answer)
+        const naive = Math.min(c.a1 + c.b1 + c.c1 + c.c2 + 1, c.a2 + c.b2 + c.c2 + c.c1 + 1)
+        assert.ok(naive - q.answer >= 5, `same2 naive-opt < 5: ${naive} - ${q.answer}`)
+      } else {
+        assert.equal(solveTactileSame3(row1, row2), q.answer)
+        assert.equal(solveTactileSame3Adaptive(row1, row2), q.answer)
+        const sumL = row1[0] + row1[1] + row1[2] + row1[3]
+        const sumR = row2[0] + row2[1] + row2[2] + row2[3]
+        const naive = Math.min(sumL + row2[3] + 1, sumR + row1[3] + 1)
+        assert.ok(naive - q.answer >= 5, `same3 naive-opt < 5: ${naive} - ${q.answer}`)
+      }
+    }
+  }
 })
 
 test('normalizePromptPool validates items and resolveStaggerPrompt avoids consecutive repeats per VM', () => {
