@@ -1306,6 +1306,7 @@ usageProbeMonitor = createUsageProbeMonitor({
       routingConfig,
       includeResetCreditDetails: false,
       applyVmConcurrency,
+      applyVmRpm,
     }),
 })
 catalogMonitor = createCatalogMonitor({
@@ -1856,6 +1857,7 @@ const importCommit = createImportCommit({
   slotRegistry,
   lifecycleTracker,
   applyVmConcurrency,
+  applyVmRpm,
   probeUsageOne: (vmId) => usageProbeMonitor?.probeNow?.(vmId, 'post_import'),
 })
 
