@@ -64,7 +64,7 @@ import { queryClaudeResetCredits, redeemClaudeResetCredit } from '../oauth/claud
 import { canOfficialUsage, credentialModeOfVm, isSetupTokenMode } from '../oauth/credential-mode.mjs'
 import { attachUsageFetchMeta, getUsageCache, getUsageFetchMeta } from '../oauth/usage-cache.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
-import { filterVmsForPanel } from './resource-owner.mjs'
+import { filterVmsForPanel, normalizeOwnerId } from './resource-owner.mjs'
 import { attachSupplierFields } from '../afo/supplier-tags.mjs'
 import { nodePlatform } from '../cluster/placement.mjs'
 import { computeWeeklySplit, publicWeeklySplit, weeklySplitConfig } from '../pool/weekly-split.mjs'
@@ -403,8 +403,13 @@ export async function clearVmCooldown({ cfg, accountQuota, poolScheduler = null,
   const codex = isCodexVm(vm)
   const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
   if (codex) {
-    const cleared = await rt?.unrestNode?.(formatNodeKey('codex_vm', vm.id)).catch(() => null)
-    if (!cleared?.unrested) {
+    let cleared = false
+    if (typeof rt?.unrestNode === 'function') {
+      cleared = Boolean((await rt.unrestNode(formatNodeKey('codex_vm', vm.id)).catch(() => null))?.unrested)
+    } else if (typeof poolScheduler?.unrestCodexNode === 'function') {
+      cleared = Boolean(poolScheduler.unrestCodexNode(vm.id))
+    }
+    if (!cleared) {
       return fail(
         makeError({
           type: ErrorType.API,
@@ -529,13 +534,16 @@ export function resetVmCircuit({ cfg, poolScheduler = null, schedulerRuntime = n
     )
   }
   const accountId = accountIdOf(vm, cfg.paths.project)
+  const codex = isCodexVm(vm)
   let unrested = false
-  if (typeof poolScheduler?.unrestVmNode === 'function') {
+  if (codex && typeof poolScheduler?.unrestCodexNode === 'function') {
+    unrested = Boolean(poolScheduler.unrestCodexNode(vm.id))
+  } else if (!codex && typeof poolScheduler?.unrestVmNode === 'function') {
     unrested = Boolean(poolScheduler.unrestVmNode(vm.id))
   } else {
     const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
     if (rt && typeof rt.unrestNode === 'function') {
-      void rt.unrestNode(formatNodeKey('claude_vm', vm.id)).catch(() => {})
+      void rt.unrestNode(formatNodeKey(codex ? 'codex_vm' : 'claude_vm', vm.id)).catch(() => {})
       unrested = true
     }
   }
@@ -1217,9 +1225,14 @@ export async function buildVmList({
     proxy_pool: summarizeProxyPool(proxyPool),
     pool_queue: {
       global_queue_depth: Number(pool.pool_queue?.global_queue_depth) || 0,
+      ...(pool.pool_queue?.claude_queue_depth != null
+        ? { claude_queue_depth: Number(pool.pool_queue.claude_queue_depth) || 0 }
+        : {}),
       queue_max: pool.pool_queue?.queue_max ?? normalizePoolRouting(routingConfig?.pool).queue_max,
     },
-    ...(liveSnap?.main_pools || pool.main_pools ? { main_pools: liveSnap?.main_pools || pool.main_pools } : {}),
+    ...((role === 'admin' || role === 'super') && (liveSnap?.main_pools || pool.main_pools)
+      ? { main_pools: liveSnap?.main_pools || pool.main_pools }
+      : {}),
   })
 }
 
@@ -1240,6 +1253,7 @@ export async function buildVmDetail({
   slotRegistry = null,
   lifecycleTracker = null,
   role = 'admin',
+  ownerUserId = null,
   bypass = false,
 }) {
   const vm = getVm(cfg.paths.project, id)
@@ -1262,12 +1276,17 @@ export async function buildVmDetail({
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = [summarizeVm(vm, cfg.paths.project, routingConfig)]
-  const [liveById, snap, codexObs, lcDetail] = await Promise.all([
+  const [liveById, snap, codexObs, lcDetailRaw] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0, mirror: false }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
     lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
   ])
+  const lcDetail = scopeLifecycleDetailForRole(lcDetailRaw, {
+    role,
+    ownerUserId,
+    vmOwnerUserId: vm.owner_user_id,
+  })
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const liveNodesByKey = new Map()
   if (Array.isArray(liveSnap?.nodes)) {
@@ -1671,6 +1690,7 @@ export async function buildProbeOne({
   lifecycleTracker = null,
   includeResetCreditDetails = true,
   applyVmConcurrency = null,
+  applyVmRpm = null,
 } = {}) {
   const vm = getVm(cfg.paths.project, id)
   if (!vm) {
@@ -1970,6 +1990,7 @@ export async function buildProbeOne({
         routingConfig,
         accountQuota,
         applyVmConcurrency,
+        applyVmRpm,
       })
     } catch {}
   }
@@ -2093,11 +2114,21 @@ export async function buildProbeAll({
   force = true,
   routingConfig = {},
   applyVmConcurrency = null,
+  applyVmRpm = null,
 } = {}) {
   const vms = listVms(cfg.paths.project, routingConfig)
   const items = []
   for (const s of vms) {
-    const one = await buildProbeOne({ cfg, accountQuota, id: s.id, hop, force, routingConfig, applyVmConcurrency })
+    const one = await buildProbeOne({
+      cfg,
+      accountQuota,
+      id: s.id,
+      hop,
+      force,
+      routingConfig,
+      applyVmConcurrency,
+      applyVmRpm,
+    })
     if (one.ok === false || one.status) {
       const err = one.body?.error || one
       items.push({ vm_id: s.id, ok: false, error: err?.message || err?.code || String(err || 'probe_failed') })
@@ -2648,7 +2679,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
       : null
   const resetPriority = extras.routingConfig?.pool?.reset_priority !== false
   const scheduleLevel = isCodex
-    ? codexScheduleLevel(v, { resetPriority })
+    ? codexScheduleLevel(v, Date.now(), undefined, { resetPriority })
     : resolveCredentialScheduleLevel({
         manualLevel: v.schedule_level_manual,
         unified: acc?.unified || {},
@@ -3152,6 +3183,36 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     schedule_hold: v.schedule_hold || null,
     test_schedule_hold: v.test_schedule_hold || null,
     created_at: v.created_at || null,
+    auto_stop: autoStopForRole(v.auto_stop, extras.role),
+  }
+}
+
+// auto_stop 里的 last_error 是宿主停机报错原文，只给管理侧看；租户只拿状态、原因与时间。
+function autoStopForRole(autoStop, role) {
+  if (!autoStop || typeof autoStop !== 'object') return autoStop ?? null
+  if (role !== 'user') return autoStop
+  const { last_error: _omit, ...rest } = autoStop
+  return rest
+}
+
+export function scopeLifecycleDetailForRole(detail, { role = 'admin', ownerUserId = null, vmOwnerUserId = null } = {}) {
+  if (!detail || role !== 'user') return detail
+  const owner = normalizeOwnerId(ownerUserId)
+  const slotIsMine = owner !== null && normalizeOwnerId(vmOwnerUserId) === owner
+  // 当前记录：owner_user_id 缺失的历史行，以槽位自身属主为准（调用者拥有该槽位才算本人）。
+  const ownCurrent = (row) => {
+    if (!row || owner === null) return false
+    const rowOwner = normalizeOwnerId(row.owner_user_id)
+    return rowOwner === null ? slotIsMine : rowOwner === owner
+  }
+  // 历史记录：只留 owner_user_id 明确等于本人的行，owner 为空的历史行不外泄。
+  const ownHistory = (row) => Boolean(row) && owner !== null && normalizeOwnerId(row.owner_user_id) === owner
+  const strip = (row) => (row ? { ...row, actor: null } : row)
+  return {
+    ...detail,
+    credential_lifecycle: ownCurrent(detail.credential_lifecycle) ? strip(detail.credential_lifecycle) : null,
+    credential_aggregate: null,
+    credential_history: (detail.credential_history || []).filter(ownHistory).map(strip),
   }
 }
 

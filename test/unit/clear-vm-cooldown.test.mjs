@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { clearVmCooldown } from '../../src/lib/admin/panel-api.mjs'
+import { clearVmCooldown, resetVmCircuit } from '../../src/lib/admin/panel-api.mjs'
 
 function seedVm(project, id = 'vm-11') {
   const dir = path.join(project, 'vms')
@@ -166,4 +166,48 @@ test('Codex manual clear waits for its own node and reports scheduler failure', 
     throw new Error('offline')
   }
   assert.equal((await clearVmCooldown(opts)).status, 503)
+})
+
+test('resetVmCircuit and clearVmCooldown unrest a Codex slot through unrestCodexNode, never the Claude-only unrestVmNode', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cool-'))
+  fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    path.join(project, 'vms', 'vm-x1.json'),
+    JSON.stringify({
+      id: 'vm-x1',
+      status: 'running',
+      schedulable: true,
+      platform: 'openai',
+      codex_kernel: true,
+      codex: {},
+    }),
+  )
+  fs.writeFileSync(
+    path.join(project, 'vms', 'vm-c1.json'),
+    JSON.stringify({ id: 'vm-c1', status: 'running', schedulable: true, claude: {} }),
+  )
+  const claude = []
+  const codex = []
+  const poolScheduler = {
+    unrestVmNode: (vmId) => (claude.push(vmId), true),
+    unrestCodexNode: (vmId) => (codex.push(vmId), true),
+  }
+  const cfg = { paths: { project } }
+
+  const resetCodex = resetVmCircuit({ cfg, poolScheduler, id: 'vm-x1' })
+  assert.equal(resetCodex.ok, true)
+  assert.equal(resetCodex.data.unrested, true)
+  assert.deepEqual(codex, ['vm-x1'])
+  assert.deepEqual(claude, [])
+
+  const clearCodex = await clearVmCooldown({ cfg, poolScheduler, id: 'vm-x1' })
+  assert.equal(clearCodex.ok, true)
+  assert.deepEqual(codex, ['vm-x1', 'vm-x1'])
+  assert.deepEqual(claude, [])
+
+  // A Claude slot keeps using the Claude-only path.
+  resetVmCircuit({ cfg, poolScheduler, id: 'vm-c1' })
+  await clearVmCooldown({ cfg, poolScheduler, id: 'vm-c1' })
+  assert.deepEqual(claude, ['vm-c1', 'vm-c1'])
+  assert.deepEqual(codex, ['vm-x1', 'vm-x1'])
 })
