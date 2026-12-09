@@ -99,6 +99,10 @@ pub fn build_router_with_cache_sink(
             "/internal/v1/daily-session/continuing",
             get(handle_get_daily_continuing),
         )
+        .route(
+            "/internal/v1/nodes/codex-quota-recovery",
+            post(handle_codex_quota_recovery),
+        )
         .route("/internal/v1/admin/unrest", post(handle_unrest))
         .route(
             "/internal/v1/cache/invalidate",
@@ -396,6 +400,13 @@ async fn handle_delete_sticky(
         }
     }
     Ok(Json(state.engine.delete_sticky(&query)))
+}
+
+async fn handle_codex_quota_recovery(
+    State(state): State<AppState>,
+    Json(sample): Json<scheduler_proto::CodexQuotaRecovery>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": true, "cleared": state.engine.recover_codex_quota(&sample) }))
 }
 
 async fn handle_unrest(

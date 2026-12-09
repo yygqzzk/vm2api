@@ -388,7 +388,7 @@ export function publicPhysicalFeatures(vm) {
 }
 
 /** Clear runtime cooldown, leftover /usage 429 flag, and sticky pins for a slot. */
-export function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, schedulerRuntime = null, id } = {}) {
+export async function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, schedulerRuntime = null, id } = {}) {
   const vm = getVm(cfg?.paths?.project, id)
   if (!vm) {
     return fail(
@@ -399,6 +399,21 @@ export function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, sched
         status: 404,
       }),
     )
+  }
+  const codex = isCodexVm(vm)
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
+  if (codex) {
+    const cleared = await rt?.unrestNode?.(formatNodeKey('codex_vm', vm.id)).catch(() => null)
+    if (!cleared?.unrested) {
+      return fail(
+        makeError({
+          type: ErrorType.API,
+          code: ErrorCode.SCHEDULER_UNAVAILABLE,
+          message: '调度器未能确认解除 Codex 节点冷却，请重试',
+          status: 503,
+        }),
+      )
+    }
   }
   const acc = findAccount(accountQuota, vm)
   const keys = [...new Set([vm.account_uuid, vm.claude?.account_uuid, acc?.account_id, vm.id].filter(Boolean))]
@@ -430,12 +445,11 @@ export function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, sched
     } catch {}
   }
   try {
-    const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
     const accountId = acc?.account_id || vm.claude?.account_uuid || vm.account_uuid || vm.id
-    if (typeof poolScheduler?.releaseAccountSessions === 'function') {
+    if (!codex && typeof poolScheduler?.releaseAccountSessions === 'function') {
       poolScheduler.releaseAccountSessions({ accountId, vmId: vm.id })
     } else if (typeof rt?.deleteSticky === 'function') {
-      void rt.deleteSticky({ node_key: formatNodeKey('claude_vm', vm.id) }).catch(() => {})
+      void rt.deleteSticky({ node_key: formatNodeKey(codex ? 'codex_vm' : 'claude_vm', vm.id) }).catch(() => {})
     }
   } catch {}
   const vmPath = path.join(cfg.paths.project, 'vms', `${vm.id}.json`)
@@ -447,7 +461,7 @@ export function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, sched
     poolScheduler?.syncQuotaSchedule?.(live, acc)
   } catch {}
   try {
-    poolScheduler?.unrestVmNode?.(vm.id)
+    if (!codex) poolScheduler?.unrestVmNode?.(vm.id)
   } catch {}
   try {
     poolScheduler?.notifyCapacity?.(acc?.account_id || vm.claude?.account_uuid || vm.id)

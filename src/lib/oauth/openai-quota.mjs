@@ -54,6 +54,11 @@ export const CODEX_CREDITS_REFRESH_COOLDOWN_MS = 60_000
 const CODEX_BETA = 'codex-1'
 const HARD_UNAVAILABLE_STATUS = new Set(['dead', 'error', 'disabled'])
 const staleCreditsRefreshState = new Map()
+let recoverSchedulerQuota = null
+
+export function setCodexQuotaRecoveryHandler(handler) {
+  recoverSchedulerQuota = handler
+}
 
 function num(value) {
   if (value == null || value === '') return null
@@ -932,6 +937,7 @@ async function queryUpstream(
     includeResetCreditDetails = true,
   } = {},
 ) {
+  const probeStartedMs = now ?? Date.now()
   let pack = null
   const sharedCtx = await resolveSharedQuotaContext(slot, projectRoot, vmId, {
     fetchImpl,
@@ -1082,12 +1088,41 @@ async function queryUpstream(
     } catch {}
   }
   const syncedVm = getVm(projectRoot, vmId)
-  syncCodexQuotaSchedule(projectRoot, syncedVm, {
+  const schedule = syncCodexQuotaSchedule(projectRoot, syncedVm, {
     now: stampNow,
     policy,
   })
   if (credits && hasSpendableCodexCredits(syncedVm, stampNow)) {
     clearRefreshCooldown(projectRoot, vmId)
+  }
+  const limit = pack.usage.payload?.rate_limit || pack.usage.payload?.rateLimit
+  const used5h = extra.codex_5h_used_percent
+  const used7d = extra.codex_7d_used_percent
+  const reset5h = Date.parse(extra.codex_5h_reset_at) || null
+  const reset7d = Date.parse(extra.codex_7d_reset_at) || null
+  let recoveryWarning
+  if (
+    recoverSchedulerQuota &&
+    syncedVm &&
+    !schedule.reason &&
+    (!reset5h || reset5h > stampNow) &&
+    (!reset7d || reset7d > stampNow) &&
+    limit?.allowed !== false &&
+    (limit?.limit_reached ?? limit?.limitReached) !== true &&
+    [used5h, used7d].every((value) => Number.isFinite(value) && value >= 0 && value < 100)
+  ) {
+    try {
+      await recoverSchedulerQuota(vmId, {
+        probe_started_ms: probeStartedMs,
+        used_5h_percent: used5h,
+        used_7d_percent: used7d,
+        reset_5h_at_ms: reset5h,
+        reset_7d_at_ms: reset7d,
+      })
+    } catch {
+      // Redemption has already succeeded. A quota refresh can retry scheduler reconciliation.
+      recoveryWarning = 'quota_scheduler_recovery_failed'
+    }
   }
   const reportedResetCredits =
     persistable || syncedVm?.codex?.reset_credits || slot.vm?.codex?.reset_credits || resetCredits
@@ -1095,7 +1130,8 @@ async function queryUpstream(
     ok: true,
     ...publicUsage(extra, reportedResetCredits, credits, pack.usage.payload || {}),
     fetched_at: reportedResetCredits.fetched_at || resetCredits.fetched_at,
-    warning: includeResetCreditDetails && !persistable ? 'reset_credit_cache_refresh_failed' : undefined,
+    warning:
+      recoveryWarning || (includeResetCreditDetails && !persistable ? 'reset_credit_cache_refresh_failed' : undefined),
   }
 }
 

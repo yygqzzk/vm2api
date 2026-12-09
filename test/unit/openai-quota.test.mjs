@@ -11,6 +11,7 @@ import {
   buildOpenaiQuotaHeaders,
   queryOpenaiQuota,
   resetOpenaiQuota,
+  setCodexQuotaRecoveryHandler,
   refreshCodexSlotAccessToken,
   resetCodexRefreshNegCache,
   needsStaleCodexCreditsRefresh,
@@ -265,6 +266,65 @@ test('resetOpenaiQuota posts redeem_request_id then re-queries', async () => {
   assert.equal(consume.method, 'POST')
   const body = JSON.parse(consume.body)
   assert.match(body.redeem_request_id, /^[0-9a-f-]{36}$/i)
+})
+
+test('a redeemed reset credit reconciles only freshly available quota and refresh retries without consuming a card', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-quota-recovery-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  t.after(() => setCodexQuotaRecoveryHandler(null))
+  writeGptSlot(root)
+  const id = 'vm-codex-01'
+  const started = Date.now()
+  let consumed = 0
+  let attempts = 0
+  let status = 200
+  const windows = {
+    primary_window: { used_percent: 0, limit_window_seconds: 18000, reset_after_seconds: 18000 },
+    secondary_window: { used_percent: 0, limit_window_seconds: 604800, reset_after_seconds: 604800 },
+    allowed: true,
+  }
+  const opts = {
+    projectRoot: root,
+    vmId: id,
+    now: started,
+    rotate: false,
+    fetchImpl: async (url) => {
+      if (String(url) === CHATGPT_RESET_CONSUME_URL) {
+        consumed++
+        return { status: 200, json: async () => ({ code: 'ok', windows_reset: 2 }) }
+      }
+      if (String(url).startsWith(CHATGPT_USAGE_URL)) {
+        return { status, json: async () => ({ rate_limit: windows }) }
+      }
+      return { status: 200, json: async () => ({ available_count: 0, credits: [] }) }
+    },
+  }
+  setCodexQuotaRecoveryHandler(async (vmId, sample) => {
+    attempts++
+    assert.equal(vmId, id)
+    assert.ok(sample.probe_started_ms >= started && sample.probe_started_ms <= Date.now())
+    assert.equal(sample.used_5h_percent, 0)
+    assert.equal(sample.used_7d_percent, 0)
+    if (attempts === 1) throw new Error('scheduler temporarily unavailable')
+  })
+  const redeemed = await resetOpenaiQuota(opts)
+  assert.equal(redeemed.ok, true)
+  assert.equal(redeemed.warning, 'quota_scheduler_recovery_failed')
+  assert.equal((await queryOpenaiQuota(opts)).warning, undefined)
+  windows.secondary_window.used_percent = 80
+  await queryOpenaiQuota({ ...opts, policy: { limit_7d: 0.75 } })
+  windows.secondary_window.used_percent = 100
+  await queryOpenaiQuota(opts)
+  windows.secondary_window.used_percent = 0
+  windows.allowed = false
+  await queryOpenaiQuota(opts)
+  windows.allowed = true
+  delete windows.primary_window
+  await queryOpenaiQuota(opts)
+  status = 503
+  assert.equal((await queryOpenaiQuota(opts)).ok, false)
+  assert.equal(attempts, 2)
+  assert.equal(consumed, 1)
 })
 
 test('queryOpenaiQuota rejects Claude slots', async () => {

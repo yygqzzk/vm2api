@@ -156,6 +156,16 @@ export function describeCodexCredits(
   }
 }
 
+export function quotaRecoveryWarning(
+  data: OpenaiQuotaPayload,
+  redeemed: boolean
+) {
+  if (data?.warning !== 'quota_scheduler_recovery_failed') return null
+  return redeemed
+    ? '重置券已消费，调度器暂未确认恢复，请点刷新'
+    : '额度已刷新，调度器暂未确认恢复，请再点刷新'
+}
+
 export function formatOpenaiQuotaRefreshToast(
   data: OpenaiQuotaPayload | null | undefined
 ): string {

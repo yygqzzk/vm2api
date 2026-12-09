@@ -1422,6 +1422,13 @@ export class SchedulerClient {
     })
   }
 
+  async recoverCodexQuota(sample) {
+    return this.#requestWithReconnect('POST', '/internal/v1/nodes/codex-quota-recovery', sample, {
+      timeoutMs: DEFAULT_TIMEOUTS.unrestNode,
+      allowRetry: true,
+    })
+  }
+
   async unrestNode(nodeKeyOrPayload, { timeoutMs = DEFAULT_TIMEOUTS.unrestNode, signal } = {}) {
     const body = typeof nodeKeyOrPayload === 'string' ? { node_key: nodeKeyOrPayload } : nodeKeyOrPayload
     return this.#requestWithReconnect('POST', '/internal/v1/admin/unrest', body, {

@@ -634,6 +634,16 @@ pub struct StickyDeleteResponse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CodexQuotaRecovery {
+    pub node_key: NodeKey,
+    pub probe_started_ms: u64,
+    pub used_5h_percent: f32,
+    pub used_7d_percent: f32,
+    pub reset_5h_at_ms: Option<u64>,
+    pub reset_7d_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnrestRequest {
     pub node_key: NodeKey,
     #[serde(default)]

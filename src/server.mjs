@@ -244,6 +244,7 @@ import {
   stripWorkerCredentialEmail,
 } from './lib/oauth/oauth-credentials.mjs'
 import { createSlotIdentityRegistry } from './lib/vm/slot-code.mjs'
+import { setCodexQuotaRecoveryHandler } from './lib/oauth/openai-quota.mjs'
 import { setCodexSlotTrackers } from './lib/vm/codex-slot.mjs'
 import { createCredentialLifecycleTracker } from './lib/stats/credential-lifecycle-tracker.mjs'
 import { normalizeCredentialMode } from './lib/oauth/credential-mode.mjs'
@@ -2325,6 +2326,7 @@ schedulerRuntime = createSchedulerRuntime({
     console.warn(`[scheduler-runtime] ${info?.phase || 'error'}:`, err?.message || err)
   },
 })
+setCodexQuotaRecoveryHandler((id, sample) => schedulerRuntime.recoverCodexQuota(id, sample))
 schedulerRuntime.setResetSlotKernelHandler(async ({ filter = {}, nodeKey = null, sessionIds = [] } = {}) => {
   const allowAll = Boolean(filter.allowAll || filter.all)
   const targetSession = filter.session_id ? String(filter.session_id).trim() : null

@@ -11,6 +11,7 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   describeCodexCredits,
   formatOpenaiQuotaRefreshToast,
+  quotaRecoveryWarning,
   type CodexCreditsStatusKey,
   type OpenaiQuotaPayload,
 } from '@/features/vm/openai-credits'
@@ -53,6 +54,11 @@ function useOpenaiQuotaActions(vm: Vm) {
       ),
     onSuccess: async (data) => {
       await refreshAll()
+      const warning = quotaRecoveryWarning(data, false)
+      if (warning) {
+        toast.warning(warning)
+        return
+      }
       toast.success(formatOpenaiQuotaRefreshToast(data))
     },
     onError: (error: Error) => toast.error(error.message),
@@ -67,6 +73,11 @@ function useOpenaiQuotaActions(vm: Vm) {
     onSuccess: async (data) => {
       setConfirm(false)
       await refreshAll()
+      const warning = quotaRecoveryWarning(data, true)
+      if (warning) {
+        toast.warning(warning)
+        return
+      }
       if (data?.warning === 'reset_credit_cache_refresh_failed') {
         toast.warning('重置券已消费，但回读额度失败，请再点刷新')
         return

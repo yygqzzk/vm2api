@@ -1537,6 +1537,116 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
 }
 
 #[tokio::test]
+async fn codex_quota_recovery_clears_only_the_older_account_quota_penalty() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let now = eng.now_ms();
+    let key = CompactString::const_new("codex_vm:c15");
+    let penalty = NodePenaltyDto {
+        node_key: key.clone(),
+        node_type: NodeType::CodexVm,
+        node_id: "c15".into(),
+        model_scope: "*".into(),
+        reason: "quota_exhausted".into(),
+        cooldown_until_ms: now + 600_000,
+        ladder_step: 1,
+        permanent: false,
+        updated_at_ms: now - 1,
+    };
+    let model = NodePenaltyDto {
+        model_scope: "gpt-model".into(),
+        ..penalty.clone()
+    };
+    let mut config = sample_snapshot(1, 1);
+    let node = &mut config.nodes[0];
+    node.node_key = key.clone();
+    node.node_type = NodeType::CodexVm;
+    node.provider = Provider::Openai;
+    node.node_id = penalty.node_id.clone();
+    config.pools[0].provider_scope = ProviderScope::Openai;
+    let member = &mut config.pools[0].members[0];
+    member.node_key = key.clone();
+    member.node_type = node.node_type;
+    member.node_id = node.node_id.clone();
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        active_penalties: vec![penalty.clone(), model],
+        initial_telemetry: vec![NodeTelemetryUpdate {
+            node_key: key.clone(),
+            quota_util_5h_pct: Some(100.0),
+            ..Default::default()
+        }],
+        active_sticky_bindings: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+    let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
+    let invoke = |started, used| {
+        send_router(
+            &app,
+            Method::POST,
+            "/internal/v1/nodes/codex-quota-recovery",
+            Some(TEST_TOKEN),
+            Some(
+                serde_json::json!({ "node_key": key, "probe_started_ms": started,
+            "used_5h_percent": used, "used_7d_percent": 0.0 }),
+            ),
+        )
+    };
+    assert_eq!(invoke(now - 1, 0.0).await.1["cleared"], false);
+    assert_eq!(invoke(now, 100.0).await.1["cleared"], false);
+    let (status, result) = invoke(now, 0.0).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["cleared"], true);
+    assert_eq!(invoke(now, 0.0).await.1["cleared"], false);
+    let live = eng.live_snapshot();
+    let recovered = live.nodes.iter().find(|node| node.node_key == key).unwrap();
+    assert_eq!(recovered.node_cooldown_until_ms, 0);
+    assert_eq!(recovered.model_cooldowns.len(), 1);
+    let mut request = make_acquire("after-reset", "fresh-session", None);
+    request.model = "gpt-5.4".into();
+    request.model_family = ModelFamily::Openai;
+    request.protocol = "openai".into();
+    request.no_queue = true;
+    assert_eq!(
+        eng.acquire(request).await.unwrap().selected_node.node_key,
+        key
+    );
+    let drain = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(
+        drain.penalty_deletes,
+        vec![PenaltyDeleteKeyDto {
+            node_key: key.clone(),
+            model_scope: "*".into()
+        }]
+    );
+    eng.hydrate_persisted_state(
+        &[],
+        &[NodePenaltyDto {
+            reason: "auth_error".into(),
+            ..penalty.clone()
+        }],
+        &[],
+    );
+    assert_eq!(invoke(now, 0.0).await.1["cleared"], false);
+    eng.hydrate_persisted_state(
+        &[],
+        &[
+            penalty.clone(),
+            NodePenaltyDto {
+                permanent: true,
+                reason: "oauth_revoked".into(),
+                ..penalty
+            },
+        ],
+        &[],
+    );
+    assert_eq!(invoke(now, 0.0).await.1["cleared"], false);
+}
+
+#[tokio::test]
 async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
     let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     eng.bootstrap(BootstrapRequest {

@@ -565,6 +565,7 @@ impl SchedulerEngine {
                 st.node_cooldown_until_ms = st.node_cooldown_until_ms.max(p.cooldown_until_ms);
                 st.node_cooldown_reason = Some(p.reason.clone());
                 st.node_cooldown_step = p.ladder_step;
+                st.last_health_failure_ms = st.last_health_failure_ms.max(p.updated_at_ms);
             } else {
                 st.model_cooldowns.insert(
                     p.model_scope.clone(),
@@ -764,6 +765,7 @@ impl SchedulerEngine {
                 st.node_cooldown_until_ms = st.node_cooldown_until_ms.max(p.cooldown_until_ms);
                 st.node_cooldown_reason = Some(p.reason.clone());
                 st.node_cooldown_step = p.ladder_step;
+                st.last_health_failure_ms = st.last_health_failure_ms.max(p.updated_at_ms);
             } else {
                 st.model_cooldowns.insert(
                     p.model_scope.clone(),
@@ -4253,6 +4255,45 @@ impl SchedulerEngine {
             deleted,
             reset_watermarks: bumped.into_values().collect(),
         }
+    }
+
+    /// Reconcile a fresh WHAM read with the account-wide quota penalty only.
+    pub fn recover_codex_quota(&self, sample: &scheduler_proto::CodexQuotaRecovery) -> bool {
+        let now = self.now_ms();
+        if infer_node_type_from_key(&sample.node_key) != Some(NodeType::CodexVm)
+            || sample.probe_started_ms > now
+            || !(0.0..100.0).contains(&sample.used_5h_percent)
+            || !(0.0..100.0).contains(&sample.used_7d_percent)
+        {
+            return false;
+        }
+        {
+            let Some(rt) = self.nodes.get(&sample.node_key) else {
+                return false;
+            };
+            let mut st = rt.inner.lock();
+            if st.node_cooldown_reason.as_deref() != Some("quota_exhausted")
+                || st.permanent_unschedulable
+                || st.last_health_failure_ms >= sample.probe_started_ms
+            {
+                return false;
+            }
+            st.node_cooldown_until_ms = 0;
+            st.node_cooldown_reason = None;
+            st.node_cooldown_step = 0;
+            st.quota_util_5h_pct = sample.used_5h_percent;
+            st.quota_util_7d_pct = sample.used_7d_percent;
+            st.quota_reset_5h_at_ms = sample.reset_5h_at_ms;
+            st.quota_reset_7d_at_ms = sample.reset_7d_at_ms;
+            st.sync_fast(&rt.fast);
+            self.delta_ring
+                .record_penalty_delete(scheduler_proto::PenaltyDeleteKeyDto {
+                    node_key: sample.node_key.clone(),
+                    model_scope: CompactString::const_new("*"),
+                });
+        }
+        self.try_handoff_for_node(&sample.node_key);
+        true
     }
 
     /// `POST /internal/v1/admin/unrest`

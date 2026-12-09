@@ -348,6 +348,7 @@ pub fn apply_failure(
 
     {
         let mut st = node_rt.inner.lock();
+        st.last_health_failure_ms = now_ms;
         match effective_class {
             ErrorClass::RateLimit429 => {
                 let scope = resolve_cooldown_scope(lease, failure, true);

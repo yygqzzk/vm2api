@@ -7378,7 +7378,7 @@ export function createPanelHandler(ctx) {
       // POST /api/panel/vms/:id/cooldown/clear — drop 401/quota leftover so the slot re-enters
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/cooldown\/clear$/.test(p)) {
         const id = p.split('/')[4]
-        const result = panel.clearVmCooldown({
+        const result = await panel.clearVmCooldown({
           cfg,
           accountQuota,
           poolScheduler: ctx.poolScheduler,

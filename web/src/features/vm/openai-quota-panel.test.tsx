@@ -199,6 +199,26 @@ describe('OpenaiQuotaPanel and OpenaiQuotaActions', () => {
     expect(actionsHtml).toContain('余额待刷新（25 分钟前）')
   })
 
+  it('directs users to refresh after a redeemed card when the scheduler is unavailable', async () => {
+    const vm = makeVm()
+    for (const view of [
+      <OpenaiQuotaPanel key='detail' vm={vm} now={NOW} u5={0} u7={0} />,
+      <OpenaiQuotaActions key='card' vm={vm} now={NOW} />,
+    ]) {
+      mocks.mutations = []
+      renderToStaticMarkup(view)
+      const result = { warning: 'quota_scheduler_recovery_failed' }
+      await mocks.mutations[1].onSuccess?.(result)
+      expect(toast.warning).toHaveBeenLastCalledWith(
+        '重置券已消费，调度器暂未确认恢复，请点刷新'
+      )
+      await mocks.mutations[0].onSuccess?.(result)
+      expect(toast.warning).toHaveBeenLastCalledWith(
+        '额度已刷新，调度器暂未确认恢复，请再点刷新'
+      )
+    }
+  })
+
   it('renders unlimited credits and toasts refreshed quota, credits, and reset vouchers together', async () => {
     const unlimitedVm = makeVm({
       codex_credits: {

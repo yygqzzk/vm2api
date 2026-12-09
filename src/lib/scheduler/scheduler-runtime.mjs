@@ -5606,6 +5606,16 @@ export class SchedulerRuntime {
     return out
   }
 
+  async recoverCodexQuota(vmId, sample) {
+    const result = await this.#client.recoverCodexQuota({ node_key: formatNodeKey('codex_vm', vmId), ...sample })
+    if (result.cleared) {
+      this.invalidateLiveSnapshot()
+      this.#activePenaltiesCache = null
+      await this.fetchLiveSnapshot({ force: true })
+    }
+    return result
+  }
+
   async unrestNode(nodeKey, opts = {}) {
     const key = String(nodeKey || '').trim()
     const modelScope = opts.modelScope ?? opts.model_scope ?? null
