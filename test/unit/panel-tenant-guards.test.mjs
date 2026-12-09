@@ -1,4 +1,3 @@
-import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import '../fixtures/kin-computer-test-env.mjs'
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -6,6 +5,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 
 // Panel sessions persist under KIN_DATA_DIR at module load; keep them in an owned temp dir.
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tenant-guards-data-'))
@@ -25,13 +25,14 @@ const { parseAllowedVms } = await import('../../src/lib/admin/key-scope.mjs')
 const { parseKeyAllowedModels } = await import('../../src/lib/admin/key-models.mjs')
 const { createVmPool } = await import('../../src/lib/admin/vm-pools.mjs')
 const { VmPoolsRepo } = await import('../../src/lib/db/repos/vm-pools-repo.mjs')
-const { closeDatabase } = await import('../../src/lib/db/database.mjs')
+const { openTestDatabase } = await import('../lib/pg-test-db.mjs')
 const { createPanelSession, verifyPanelSession } = await import('../../src/lib/core/security.mjs')
 const { beginTwoFactorSetup, clearAttempts, confirmTwoFactorSetup, isTwoFactorEnabled, twoFactorStatus } = await import(
   '../../src/lib/core/panel-2fa.mjs'
 )
 const { generateCode } = await import('../../src/lib/core/totp.mjs')
 const { readCodexAccounts, upsertCodexAccount } = await import('../../src/lib/vm/codex-slot.mjs')
+const { ProxyPool } = await import('../../src/lib/vm/proxy-pool.mjs')
 
 const TENANT = { panelUser: 'tenant', panelRole: 'user', panelUserId: 'u-1' }
 const ADMIN = { panelUser: 'boss', panelRole: 'admin', panelUserId: 'u-1' }
@@ -152,7 +153,9 @@ async function keyFixture(t) {
   const root = makeProject(t)
   claudeVm(root, 'vm-mine', 'u-1')
   claudeVm(root, 'vm-other', 'u-2')
-  const store = new ApiKeyStore({ db: await useTestDatabase(t) })
+  const pgHandle = await openTestDatabase({ prefix: 'vm2api_t_kfix' })
+  t.after(() => pgHandle.close())
+  const store = new ApiKeyStore({ dataDir: fs.mkdtempSync(path.join(root, 'keys-')), db: pgHandle.db })
   const key = store.create({ name: 'mine', user_id: 'u-1', group_id: 1 })
   return { root, store, key }
 }
@@ -549,16 +552,12 @@ test('tenant key create/patch vm_pool_id guard; admin can set pool', async (t) =
 })
 
 async function usersFixture(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tenant-guards-users-'))
   // The user routes read the 2FA flag through a bare `SettingsRepo()`, which
-  // resolves the process-wide handle, so a detached `createDatabase()` is not
-  // enough here. Close it afterwards so the handle does not outlive the test.
-  const db = await useTestDatabase(t, { global: true })
-  t.after(() => {
-    closeDatabase()
-    fs.rmSync(dir, { recursive: true, force: true })
-  })
-  const panelUsers = new PanelUserStore({ db })
+  // resolves the process-wide handle (`global: true`). Close it afterwards so
+  // the handle and test schema do not outlive the test.
+  const pgHandle = await openTestDatabase({ prefix: 'vm2api_t_ufix', global: true })
+  t.after(() => pgHandle.close())
+  const panelUsers = new PanelUserStore({ db: pgHandle.db })
   panelUsers.create({ username: 'boss', password: 'boss-pass-1', role: 'admin' })
   return panelUsers
 }
@@ -758,4 +757,233 @@ test('active usage query enforces slot ownership before reading credentials', as
   assert.equal(missing.status, 404)
   const denied = await makeHandler(root, { ...TENANT, panelRole: 'super' }, {}).call('POST', url('vm-mine'))
   assert.equal(denied.status, 403)
+})
+
+function createFailClosedStubDb() {
+  return {
+    prepare: () => ({
+      all: () => [],
+      get: () => undefined,
+      run: () => ({ changes: 1 }),
+    }),
+    exec: () => {},
+  }
+}
+
+function makeFailClosedPanelReq(
+  method,
+  url,
+  { role = 'user', panelUser = 'alice', panelUserId = null, body = null } = {},
+) {
+  const payload = body == null ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
+  const req = Readable.from(payload)
+  req.method = method
+  req.url = url
+  req.headers = { host: '127.0.0.1:8787', origin: 'http://127.0.0.1:8787' }
+  req.socket = { remoteAddress: '127.0.0.1' }
+  req.panelUser = panelUser
+  req.panelRole = role
+  req.panelUserId = panelUserId
+  req.panelVmCreateQuota = 2
+  return req
+}
+
+function makeFailClosedRes() {
+  return {
+    status: 200,
+    headers: {},
+    body: null,
+    setHeader(k, v) {
+      this.headers[String(k).toLowerCase()] = v
+    },
+    getHeader(k) {
+      return this.headers[String(k).toLowerCase()]
+    },
+    writeHead(status, headers = {}) {
+      this.status = status
+      for (const [k, v] of Object.entries(headers)) {
+        this.headers[String(k).toLowerCase()] = v
+      }
+    },
+    end(raw) {
+      if (raw != null && this.body == null) {
+        try {
+          this.body = JSON.parse(String(raw))
+        } catch {
+          this.body = String(raw)
+        }
+      }
+    },
+  }
+}
+
+test('ProxyPool.panelSnapshot fails closed for role=user when ownerUserId is null or empty instead of leaking global proxies', (t) => {
+  const dir = makeProject(t)
+  const pool = new ProxyPool({ dataDir: dir, db: createFailClosedStubDb() })
+  pool.importLines('socks5://10.0.0.1:1080\nsocks5://10.0.0.2:1080', { ownerUserId: null })
+  pool.importLines('socks5://10.0.0.3:1080', { ownerUserId: 'usr_bob' })
+
+  const adminSnap = pool.panelSnapshot({ role: 'admin', vms: [], nodes: [] })
+  assert.equal(adminSnap.proxies.length, 3)
+
+  for (const missing of [null, undefined, '', '   ']) {
+    const tenantSnap = pool.panelSnapshot({ role: 'user', ownerUserId: missing, vms: [], nodes: [] })
+    assert.deepEqual(tenantSnap.proxies, [], `role=user with ownerUserId=${JSON.stringify(missing)} must see 0 proxies`)
+    assert.equal(tenantSnap.totals.total, 0)
+  }
+
+  const bobSnap = pool.panelSnapshot({ role: 'user', ownerUserId: 'usr_bob', vms: [], nodes: [] })
+  assert.equal(bobSnap.proxies.length, 1)
+  assert.equal(bobSnap.proxies[0].host, '10.0.0.3')
+})
+
+test('panel routes fail closed to __missing_tenant_id__ / 403 / 404 when role=user has missing panelUserId', async (t) => {
+  const projectDir = makeProject(t)
+  const vmsDir = path.join(projectDir, 'vms')
+  fs.mkdirSync(vmsDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(vmsDir, 'vm-platform-1.json'),
+    JSON.stringify({ id: 'vm-platform-1', status: 'running', owner_user_id: null }),
+  )
+
+  const proxyPool = new ProxyPool({ dataDir: projectDir, db: createFailClosedStubDb() })
+  proxyPool.importLines('socks5://10.10.0.1:1080', { ownerUserId: null })
+
+  const seenOwners = []
+  const syncedTestSchedules = []
+
+  const requestLog = {
+    mutedErrorClasses: [],
+    repo: {
+      db: {},
+      belongsToOwner(requestId, ownerId) {
+        seenOwners.push(['belongsToOwner', requestId, ownerId])
+        return false
+      },
+    },
+    snapshot: () => ({ mode: 'normal', muted_error_classes: [] }),
+    hasSuccessfulRequest({ owner_user_id }) {
+      seenOwners.push(['hasSuccessfulRequest', owner_user_id])
+      return owner_user_id == null
+    },
+    listDebug({ owner_user_id }) {
+      seenOwners.push(['listDebug', owner_user_id])
+      return owner_user_id == null ? [{ id: 'admin-debug-1' }] : []
+    },
+    queryNormal({ owner_user_id }) {
+      seenOwners.push(['queryNormal', owner_user_id])
+      return owner_user_id == null ? { items: [{ id: 'admin-row-1' }], total: 1 } : { items: [], total: 0 }
+    },
+    async aggregateAsync({ owner_user_id }) {
+      seenOwners.push(['aggregateAsync', owner_user_id])
+      return owner_user_id == null ? [{ requests: 99 }] : []
+    },
+    async windowStatsAsync({ owner_user_id }) {
+      seenOwners.push(['windowStatsAsync', owner_user_id])
+      return { total_requests: owner_user_id == null ? 99 : 0 }
+    },
+    getDebug(id, { owner_user_id } = {}) {
+      seenOwners.push(['getDebug', id, owner_user_id])
+      if (owner_user_id && owner_user_id !== 'admin') return null
+      return { request_id: id, secret: 'admin-payload' }
+    },
+    async ownerBillingAsync({ ownerUserId }) {
+      seenOwners.push(['ownerBillingAsync', ownerUserId])
+      return { items: ownerUserId == null ? [{ id: 'vm-platform-1', total_cost: 42 }] : [], totals: {} }
+    },
+  }
+
+  const handler = createPanelHandler({
+    cfg: { paths: { project: projectDir, data: projectDir }, base_url: 'http://127.0.0.1:8787' },
+    routingConfig: {},
+    requestLog,
+    attemptsRepo: {
+      async listAsync() {
+        return [{ attempt_no: 1, vm_id: 'vm-platform-1' }]
+      },
+    },
+    proxyPool,
+    apiKeyStore: {
+      snapshot: () => ({
+        keys: [{ id: 'key_admin', status: 'active', user_id: null }],
+      }),
+    },
+    panelUsers: {
+      getByUsername: () => ({ username: 'alice', role: 'user', vm_create_quota: 2 }),
+      getById: () => null,
+    },
+    vmTestSchedule: {
+      syncSchedules(input) {
+        syncedTestSchedules.push(input)
+        return { synced: input.vmIds?.length || 0 }
+      },
+    },
+    readBody: async (req) => {
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      const raw = Buffer.concat(chunks).toString('utf8')
+      return raw ? JSON.parse(raw) : {}
+    },
+    json(res, status, body) {
+      res.status = status
+      res.body = body
+    },
+    requireAuth: () => true,
+    requireAuthAsync: async () => true,
+  })
+
+  const call = async (method, url, opts = {}) => {
+    const req = makeFailClosedPanelReq(method, url, opts)
+    const res = makeFailClosedRes()
+    await handler(req, res, new URL(url, 'http://127.0.0.1:8787'))
+    return res
+  }
+
+  const normalRes = await call('GET', '/api/panel/request-logs')
+  assert.equal(normalRes.status, 200)
+  assert.deepEqual(normalRes.body?.items, [])
+
+  const debugListRes = await call('GET', '/api/panel/request-logs?mode=debug')
+  assert.equal(debugListRes.status, 200)
+  assert.deepEqual(debugListRes.body?.items, [])
+
+  const statsRes = await call('GET', '/api/panel/request-logs/stats')
+  assert.equal(statsRes.status, 200)
+  assert.equal(statsRes.body?.window?.total_requests, 0)
+
+  const detailRes = await call('GET', '/api/panel/request-logs/req_secret_1')
+  assert.equal(detailRes.status, 404)
+
+  const attemptsRes = await call('GET', '/api/panel/request-logs/req_secret_1/attempts')
+  assert.equal(attemptsRes.status, 404)
+
+  const billingRes = await call('GET', '/api/panel/billing')
+  assert.equal(billingRes.status, 200)
+  assert.deepEqual(billingRes.body?.data?.items, [])
+
+  const proxiesRes = await call('GET', '/api/panel/proxies')
+  assert.equal(proxiesRes.status, 403)
+
+  const importProxyRes = await call('POST', '/api/panel/proxies/import', {
+    body: { text: 'socks5://10.20.0.1:1080' },
+  })
+  assert.equal(importProxyRes.status, 403)
+  assert.equal(proxyPool.snapshot().proxies.length, 1, 'platform proxy pool must stay untouched')
+
+  const schedAllRes = await call('POST', '/api/panel/test-schedule/sync', {
+    body: { scope: 'all', schedule: { enabled: false } },
+  })
+  assert.equal(schedAllRes.status, 200)
+  assert.deepEqual(syncedTestSchedules[0]?.vmIds, [])
+
+  const schedIdsRes = await call('POST', '/api/panel/test-schedule/sync', {
+    body: { scope: 'ids', vm_ids: ['vm-platform-1'], schedule: { enabled: false } },
+  })
+  assert.equal(schedIdsRes.status, 200)
+  assert.deepEqual(syncedTestSchedules[1]?.vmIds, [])
+
+  for (const entry of seenOwners) {
+    const ownerArg = entry[entry.length - 1]
+    assert.equal(ownerArg, '__missing_tenant_id__', `expected fail-closed sentinel for ${entry[0]}, got ${ownerArg}`)
+  }
 })

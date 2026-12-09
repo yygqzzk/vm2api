@@ -74,6 +74,7 @@ fn req(req_id: &str, pool_id: &str, model: &str, sid: &str) -> AcquireRequest {
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
         is_ephemeral_probe: false,
@@ -2718,6 +2719,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         protocol: CompactString::const_new("google"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
         is_ephemeral_probe: false,
@@ -3036,6 +3038,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
         protocol: CompactString::const_new("google"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
         is_ephemeral_probe: false,
@@ -3350,7 +3353,11 @@ async fn balanced_fill_cache_first_strict_priority_and_weight_invariants() {
         id: CompactString::const_new("p_strat"),
         intra_tier_strategy: strategy,
         machine_sticky_enabled: true,
-        unbound_idle_first_window_seconds: 3_600,
+        unbound_idle_first_window_seconds: if strategy == IntraTierStrategy::CacheFirst {
+            3_600
+        } else {
+            0
+        },
         queue_wait_ms: 0,
         members: vec![
             member("claude_vm:a_t9_w10", "a_t9_w10", MemberRole::Active, 1),
@@ -4836,4 +4843,460 @@ async fn gemini_explicit_star_quota_exhausted_cools_entire_node_across_all_model
         eng.acquire(r2).await.is_err(),
         "cooled GeminiEnv must not be routed even on a different model_group"
     );
+}
+
+#[tokio::test]
+async fn google_auth_dead_node_never_probes_and_evicts_sticky_sessions() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 9, 10, 4, 8);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 8, 10, 4, 8);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+    let mut m2 = member("gemini_env:g2", "g2", MemberRole::Active, 1);
+    m2.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem_auth"),
+        provider_scope: ProviderScope::Google,
+        session_sticky_enabled: true,
+        queue_wait_ms: 0,
+        members: vec![m1, m2],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1, g2], vec![]);
+
+    let gem_req = |rid: &str, sid: &str| {
+        let mut r = req(rid, "p_gem_auth", "gemini-2.5-pro", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("google");
+        r
+    };
+
+    // 1. Bind & commit sticky session on g1.
+    let l1 = eng.acquire(gem_req("ga_1", "sess_ga")).await.unwrap();
+    assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
+    eng.commit(CommitRequest {
+        lease_id: l1.lease_id.clone(),
+    });
+    release_ok(&eng, &l1.lease_id);
+
+    // 2. Subsequent turn hits HTTP 403 AuthError on g1 -> sticky must disconnect immediately.
+    let l2 = eng.acquire(gem_req("ga_2", "sess_ga")).await.unwrap();
+    assert_eq!(l2.selected_node.node_key, "gemini_env:g1");
+    eng.commit(CommitRequest {
+        lease_id: l2.lease_id.clone(),
+    });
+    eng.release(ReleaseRequest {
+        lease_id: l2.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(ErrorClass::AuthError),
+        error_signature: Some("validation_required".to_owned()),
+        error_message: Some("VALIDATION_REQUIRED".to_owned()),
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
+
+    assert_eq!(
+        eng.query_sticky(&StickyQuery {
+            node_key: Some(CompactString::const_new("gemini_env:g1")),
+            record_reset: Some(false),
+            ..Default::default()
+        })
+        .total,
+        0,
+        "auth_error on g1 must disconnect sticky sessions pinned to g1"
+    );
+
+    // 3. Even when g2 is also unschedulable (all nodes down -> probeOne path),
+    //    AuthDead g1 MUST NEVER be dispatched via probeOne!
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("gemini_env:g2"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("manual_off"))),
+            ..Default::default()
+        }],
+    });
+    let err = eng.acquire(gem_req("ga_3", "sess_probe_check")).await;
+    assert!(
+        err.is_err(),
+        "AuthDead node in auth_error cooldown must never enter probeOne"
+    );
+}
+
+#[tokio::test]
+async fn auth_error_403_across_two_healthy_google_nodes_never_triggers_poison_abort_or_rollback() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("__virtual_gemini__"),
+        main_pool: Some(scheduler_proto::MainPoolKind::Google),
+        provider_scope: scheduler_proto::ProviderScope::Google,
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 300,
+        members: vec![
+            member("gemini_env:g1", "g1", MemberRole::Active, 1),
+            member("gemini_env:g2", "g2", MemberRole::Active, 2),
+            member("gemini_env:g3", "g3", MemberRole::Active, 3),
+        ],
+        ..Default::default()
+    };
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 10, 10, 4, 20);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut g2 = node_cfg("gemini_env:g2", "g2", 10, 10, 4, 20);
+    g2.node_type = NodeType::GeminiEnv;
+    g2.provider = Provider::Google;
+    let mut g3 = node_cfg("gemini_env:g3", "g3", 10, 10, 4, 20);
+    g3.node_type = NodeType::GeminiEnv;
+    g3.provider = Provider::Google;
+
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1, g2, g3], vec![]);
+
+    let make_gem_req = |rid: &str, sid: &str, attempt_no: u32| {
+        let mut r = req(rid, "__virtual_gemini__", "gemini-4-hydrogen", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("google.gemini");
+        r.attempt_no = attempt_no;
+        r
+    };
+
+    // Prime provider health via a real 200 on one request so poison_tracker is armed.
+    let ok_lease = eng
+        .acquire(make_gem_req("prime_ok", "sess_prime", 1))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: ok_lease.lease_id.clone(),
+    });
+    release_ok(&eng, &ok_lease.lease_id);
+
+    // Request hits two distinct Google nodes returning identical 403 AuthError bodies:
+    // MUST NOT PoisonAbort, MUST keep cooldowns on both failed nodes, and MUST fail over to 3rd node!
+    let r1 = eng
+        .acquire(make_gem_req("req_auth_403", "sess_failover", 1))
+        .await
+        .unwrap();
+    let n1 = r1.selected_node.node_key.clone();
+    let r2 = eng
+        .switch(SwitchRequest {
+            release_lease_id: r1.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("upstream_403".to_owned()),
+                error_message: Some("PERMISSION_DENIED: account unauthorized".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: make_gem_req("req_auth_403", "sess_failover", 2),
+        })
+        .await
+        .expect("first 403 AuthError must switch to 2nd node");
+    let n2 = r2.selected_node.node_key.clone();
+    assert_ne!(n1, n2);
+
+    let r3 = eng
+        .switch(SwitchRequest {
+            release_lease_id: r2.lease_id,
+            failure: FailureReport {
+                http_status: 403,
+                error_class: ErrorClass::AuthError,
+                error_signature: Some("upstream_403".to_owned()),
+                error_message: Some("PERMISSION_DENIED: account unauthorized".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: make_gem_req("req_auth_403", "sess_failover", 3),
+        })
+        .await
+        .expect("identical 403 AuthError on 2nd node must NOT trigger PoisonAbort; must fail over to 3rd node");
+    let n3 = r3.selected_node.node_key.clone();
+    assert_ne!(n3, n1);
+    assert_ne!(n3, n2);
+
+    let now = scheduler_core::now_ms();
+    assert!(
+        eng.node_health_snapshot(n1.as_str()).0 > now,
+        "1st failed node cooldown must NOT be rolled back"
+    );
+    assert!(
+        eng.node_health_snapshot(n2.as_str()).0 > now,
+        "2nd failed node cooldown must NOT be rolled back"
+    );
+    release_ok(&eng, &r3.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fresh_sessions() {
+    // Reproduces the single-account hammering bug in mixed-weight sticky pools:
+    // 6 equal sw=10 accounts + 1 sw=1 account holding a busy sticky conversation.
+    // Previously, every sticky turn on the sw=1 node refunded `+tier_total` back to `last_picked`,
+    // pinning every fresh session onto the same sw=10 account endlessly.
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_swrr_norefund"),
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        session_sticky_enabled: true,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![
+            member("claude_vm:n1", "n1", MemberRole::Active, 1),
+            member("claude_vm:n2", "n2", MemberRole::Active, 2),
+            member("claude_vm:n3", "n3", MemberRole::Active, 3),
+            member("claude_vm:n4", "n4", MemberRole::Active, 4),
+            member("claude_vm:n5", "n5", MemberRole::Active, 5),
+            member("claude_vm:n6", "n6", MemberRole::Active, 6),
+            member("claude_vm:low", "low", MemberRole::Active, 7),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![
+            node_cfg("claude_vm:n1", "n1", 10, 10, 4, 4),
+            node_cfg("claude_vm:n2", "n2", 10, 10, 4, 4),
+            node_cfg("claude_vm:n3", "n3", 10, 10, 4, 4),
+            node_cfg("claude_vm:n4", "n4", 10, 10, 4, 4),
+            node_cfg("claude_vm:n5", "n5", 10, 10, 4, 4),
+            node_cfg("claude_vm:n6", "n6", 10, 10, 4, 4),
+            node_cfg("claude_vm:low", "low", 10, 1, 4, 4),
+        ],
+        vec![],
+    );
+
+    // Pin a sticky session on `low` (sw=1) by temporarily excluding n1..n6.
+    let mut seed_low = req(
+        "seed_low",
+        "p_swrr_norefund",
+        "claude-sonnet-4-6",
+        "sess_low",
+    );
+    seed_low.exclude_nodes = vec![
+        CompactString::const_new("claude_vm:n1"),
+        CompactString::const_new("claude_vm:n2"),
+        CompactString::const_new("claude_vm:n3"),
+        CompactString::const_new("claude_vm:n4"),
+        CompactString::const_new("claude_vm:n5"),
+        CompactString::const_new("claude_vm:n6"),
+    ];
+    let r_low = eng.acquire(seed_low).await.unwrap();
+    assert_eq!(r_low.selected_node.node_key, "claude_vm:low");
+    eng.commit(CommitRequest {
+        lease_id: r_low.lease_id.clone(),
+    });
+    release_ok(&eng, &r_low.lease_id);
+
+    // Interleave fresh sessions with sticky turns on `low` -> 6 fresh sessions MUST hit 6 distinct n1..n6!
+    let mut fresh_nodes = Vec::new();
+    for i in 0..6usize {
+        let fresh = eng
+            .acquire(req(
+                &format!("fresh_{i}"),
+                "p_swrr_norefund",
+                "claude-sonnet-4-6",
+                &format!("sess_fresh_{i}"),
+            ))
+            .await
+            .unwrap();
+        fresh_nodes.push(fresh.selected_node.node_key.clone());
+        eng.commit(CommitRequest {
+            lease_id: fresh.lease_id.clone(),
+        });
+        release_ok(&eng, &fresh.lease_id);
+
+        // Fire 2 sticky turns on `low` between every fresh session.
+        for j in 0..2usize {
+            let sticky_turn = eng
+                .acquire(req(
+                    &format!("sticky_{i}_{j}"),
+                    "p_swrr_norefund",
+                    "claude-sonnet-4-6",
+                    "sess_low",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(sticky_turn.selected_node.node_key, "claude_vm:low");
+            assert_eq!(
+                sticky_turn.explain.affinity.why,
+                Some(AffinityWhy::SessionHit)
+            );
+            eng.commit(CommitRequest {
+                lease_id: sticky_turn.lease_id.clone(),
+            });
+            release_ok(&eng, &sticky_turn.lease_id);
+        }
+    }
+
+    let unique: std::collections::HashSet<_> = fresh_nodes.iter().collect();
+    assert_eq!(
+        unique.len(),
+        6,
+        "sticky turns on peer must never refund SWRR to last_picked; got {fresh_nodes:?}"
+    );
+}
+
+#[tokio::test]
+async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_snapshot() {
+    use scheduler_core::ManualClock;
+
+    let clock = Arc::new(ManualClock::new(1_790_000_000_000));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_held_seats"),
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 3_600,
+        unbound_idle_first_window_seconds: 300,
+        session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+        queue_wait_ms: 0,
+        members: vec![
+            member("claude_vm:a1", "a1", MemberRole::Active, 1),
+            member("claude_vm:a2", "a2", MemberRole::Active, 2),
+            member("claude_vm:a3", "a3", MemberRole::Active, 3),
+            member("claude_vm:t7", "t7", MemberRole::Active, 4),
+        ],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_held"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![
+                node_cfg("claude_vm:a1", "a1", 10, 10, 2, 1),
+                node_cfg("claude_vm:a2", "a2", 10, 10, 2, 1),
+                node_cfg("claude_vm:a3", "a3", 10, 10, 2, 1),
+                node_cfg("claude_vm:t7", "t7", 7, 10, 2, 1),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    // 1. 3 serial committed sessions fill a1, a2, a3 (1/1 seat each) at distinct timestamps.
+    let mut assigned = Vec::new();
+    for (idx, sid) in ["s1", "s2", "s3"].iter().enumerate() {
+        clock.advance_ms(1_000);
+        let acq = eng
+            .acquire(req(
+                &format!("r_{idx}"),
+                "p_held_seats",
+                "claude-sonnet-4-6",
+                sid,
+            ))
+            .await
+            .unwrap();
+        assigned.push((sid.to_string(), acq.selected_node.node_key.clone()));
+        eng.commit(CommitRequest {
+            lease_id: acq.lease_id.clone(),
+        });
+        release_ok(&eng, &acq.lease_id);
+    }
+    let unique_nodes: std::collections::HashSet<_> =
+        assigned.iter().map(|(_, nk)| nk.clone()).collect();
+    assert_eq!(
+        unique_nodes.len(),
+        3,
+        "each session must take a distinct free seat"
+    );
+    assert!(!unique_nodes.contains("claude_vm:t7"));
+
+    // live_snapshot MUST report all 3 held seats (active_sessions=1, inflight=0, held_until_ms=Some).
+    let snap = eng.live_snapshot();
+    for (_, nk) in &assigned {
+        let node_live = snap.nodes.iter().find(|n| n.node_key == *nk).unwrap();
+        assert_eq!(
+            node_live.active_sessions, 1,
+            "held seat must count as occupied"
+        );
+        assert_eq!(node_live.sessions.len(), 1);
+        assert_eq!(node_live.sessions[0].inflight, 0);
+        assert!(node_live.sessions[0].held_until_ms.is_some());
+    }
+
+    // 2. Refresh s1 so s2 becomes the oldest idle held seat (LRU).
+    clock.advance_ms(1_000);
+    let s1_turn2 = eng
+        .acquire(req("r_s1_t2", "p_held_seats", "claude-sonnet-4-6", "s1"))
+        .await
+        .unwrap();
+    assert_eq!(s1_turn2.selected_node.node_key, assigned[0].1);
+    assert_eq!(s1_turn2.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    eng.commit(CommitRequest {
+        lease_id: s1_turn2.lease_id.clone(),
+    });
+    release_ok(&eng, &s1_turn2.lease_id);
+
+    // 3. 4th fresh session arrives while all Tier-10 seats are idle-held:
+    //    MUST evict s2's seat (oldest idle held seat in Tier 10), NEVER spilling to Tier 7!
+    clock.advance_ms(1_000);
+    let s4 = eng
+        .acquire(req("r_s4", "p_held_seats", "claude-sonnet-4-6", "s4"))
+        .await
+        .unwrap();
+    assert_eq!(
+        s4.selected_node.node_key, assigned[1].1,
+        "4th session must evict global LRU idle held seat (s2's node) inside Tier 10"
+    );
+    eng.commit(CommitRequest {
+        lease_id: s4.lease_id.clone(),
+    });
+    // Keep s4 IN-FLIGHT! Now s4's seat is actively in-flight and MUST NOT be evicted.
+
+    // 4. 5th fresh session arrives while s4 is in-flight: must evict s3's idle held seat (oldest remaining).
+    clock.advance_ms(1_000);
+    let s5 = eng
+        .acquire(req("r_s5", "p_held_seats", "claude-sonnet-4-6", "s5"))
+        .await
+        .unwrap();
+    assert_eq!(
+        s5.selected_node.node_key, assigned[2].1,
+        "active in-flight seat must never be evicted; must evict next oldest idle seat (s3's node)"
+    );
+    eng.commit(CommitRequest {
+        lease_id: s5.lease_id.clone(),
+    });
+    release_ok(&eng, &s5.lease_id);
+
+    // 5. While s4 still occupies s2's original home node in-flight, s2 returns:
+    //    transient busy spill MUST borrow a stand-in WITHOUT overwriting s2's home pin (`keep_session_pin=true`).
+    clock.advance_ms(1_000);
+    let s2_busy_spill = eng
+        .acquire(req("r_s2_spill", "p_held_seats", "claude-sonnet-4-6", "s2"))
+        .await
+        .unwrap();
+    assert_ne!(s2_busy_spill.selected_node.node_key, assigned[1].1);
+    assert!(
+        s2_busy_spill.keep_session_pin,
+        "transient busy spill must keep home pin as temporary stand-in"
+    );
+    eng.commit(CommitRequest {
+        lease_id: s2_busy_spill.lease_id.clone(),
+    });
+    release_ok(&eng, &s2_busy_spill.lease_id);
+
+    // Once s4 finishes, s2's next turn returns to its home node (evicting s4's idle hold)!
+    release_ok(&eng, &s4.lease_id);
+    clock.advance_ms(1_000);
+    let s2_home = eng
+        .acquire(req("r_s2_home", "p_held_seats", "claude-sonnet-4-6", "s2"))
+        .await
+        .unwrap();
+    assert_eq!(s2_home.selected_node.node_key, assigned[1].1);
+    assert_eq!(s2_home.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &s2_home.lease_id);
 }

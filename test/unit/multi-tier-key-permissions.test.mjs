@@ -1,11 +1,12 @@
-import { useTestDatabase } from '../lib/pg-test-db.mjs'
+import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
-import { closeDatabase } from '../../src/lib/db/database.mjs'
+import { closeCacheRuntime, getCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
 import { GeminiOwnersRepo } from '../../src/lib/db/repos/gemini-owners-repo.mjs'
@@ -27,7 +28,6 @@ import {
   keyScopeFromRequest,
   keyTierPolicyFromRecord,
 } from '../../src/lib/admin/key-scope.mjs'
-import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -65,10 +65,10 @@ function makeRes() {
   }
 }
 
-test('two-way official API endpoint isolation across platform, tenant, and resource tiers', async (t) => {
+test('two-way official API endpoint isolation across platform, tenant, and resource tiers', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-multitier-ep-'))
+  const { db, close } = await openTestDatabase()
   try {
-    const db = await useTestDatabase(t, { global: true })
     const epStore = new ApiEndpointStore({ db })
     const keyStore = new ApiKeyStore({ db })
     const scheduler = new ApiScheduler()
@@ -195,17 +195,16 @@ test('two-way official API endpoint isolation across platform, tenant, and resou
     assert.equal(keyAllowsEndpoint(keyTierPolicyFromRecord(supAPinnedKey), epSupA1), true)
     assert.equal(keyAllowsEndpoint(keyTierPolicyFromRecord(supAPinnedKey), epSupA2), false)
     assert.equal(epSupB.owner_user_id, 'supplier-b')
-
-    closeDatabase()
   } finally {
+    await close()
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
 
-test('two-way Gemini environment isolation across platform, tenant, and resource tiers', async (t) => {
+test('two-way Gemini environment isolation across platform, tenant, and resource tiers', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-multitier-gem-'))
+  const { db, close } = await openTestDatabase()
   try {
-    const db = await useTestDatabase(t, { global: true })
     const gemOwners = new GeminiOwnersRepo(db)
     gemOwners.setOwner('gem-sup-a-1', 'supplier-a')
     gemOwners.setOwner('gem-sup-a-2', 'supplier-a')
@@ -231,27 +230,37 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
               id: e.id,
               proxy_id: e.proxy_id,
               auth_state: 'authorized',
-              auth_method: 'oauth',
-              models_discovered: true,
+              auth_method: 'api_key',
               capabilities: [...FULL_GEMINI_CAPABILITIES],
+              models_discovered: true,
               models: e.models,
             })),
           }
         }
         if (op === 'get') {
           const hit = envSpecs.find((e) => e.id === payload.id)
-          return { id: hit.id, proxy_id: hit.proxy_id, auth_method: 'oauth' }
+          return { id: hit.id, proxy_id: hit.proxy_id, auth_method: 'api_key' }
+        }
+        if (op === 'test-chat') {
+          inferredEnvs.push(payload.id)
+          return { run_id: 'a'.repeat(32) }
+        }
+        if (op === 'test-chat-status') {
+          return { state: 'completed', text: `ok:${payload.id}`, usage: { input_tokens: 1, output_tokens: 1 } }
         }
         throw new Error(`unexpected op ${op}`)
       },
-      callHostStream: async (op, { id }) => {
+      callHostStream: async (op, payload) => {
         assert.equal(op, 'infer')
-        inferredEnvs.push(id)
-        const response = { candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] }
-        return Object.assign(Readable.from(['data: ' + JSON.stringify({ response }) + '\n\n']), {
-          statusCode: 200,
-          headers: { 'content-type': 'text/event-stream' },
+        inferredEnvs.push(payload.id)
+        const frame = JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: `ok:${payload.id}` }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 },
         })
+        const stream = Readable.from([`data: ${frame}\n\n`])
+        stream.statusCode = 200
+        stream.headers = { 'content-type': 'text/event-stream' }
+        return stream
       },
       resolveProxy: () => 'socks5h://1.2.3.4:1080',
     })
@@ -352,9 +361,8 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
       pinDeniedRes,
     )
     assert.equal(pinDeniedRes.status, 404)
-
-    closeDatabase()
   } finally {
+    await close()
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
@@ -520,7 +528,7 @@ test('protocol dispatch enforces supplier-only official API access and blocks pl
   }
 })
 
-test('write-side anti-escalation guards block cross-owner binding and integration API hides upstream API secrets', async (t) => {
+test('write-side anti-escalation guards block cross-owner binding and integration API hides upstream API secrets', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-write-iso-'))
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
   const writeVm = (id, owner) => {
@@ -533,8 +541,8 @@ test('write-side anti-escalation guards block cross-owner binding and integratio
   writeVm('vm-supa-1', 'supplier-a')
   writeVm('vm-supb-1', 'supplier-b')
 
+  const { db, close } = await openTestDatabase()
   try {
-    const db = await useTestDatabase(t, { global: true })
     const apiKeyStore = new ApiKeyStore({ db })
     const apiEndpointStore = new ApiEndpointStore({ db })
     const apiScheduler = new ApiScheduler()
@@ -686,9 +694,67 @@ test('write-side anti-escalation guards block cross-owner binding and integratio
 
     const delRes = await call('DELETE', `/api/integration/v1/api-keys/${resOk.body.data.id}`)
     assert.equal(delRes.status, 200)
-
-    closeDatabase()
   } finally {
+    await close()
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('GeminiOwnersRepo propagates real DB failures (no fail-open to admin), tolerates 42P01, and notifies cache listeners on mutation', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+
+  const mutatedTables = []
+  const origOnMutated = getCacheRuntime().onDbTablesMutated.bind(getCacheRuntime())
+  t.mock.method(getCacheRuntime(), 'onDbTablesMutated', (tables, opts) => {
+    mutatedTables.push(...tables)
+    return origOnMutated(tables, opts)
+  })
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+  assert.equal(repo.setOwner('env-tenant-1', 'user-a'), 'user-a')
+  assert.equal(repo.getOwner('env-tenant-1'), 'user-a')
+  assert.equal(await repo.getOwnerAsync('env-tenant-1'), 'user-a')
+  assert.deepEqual(await repo.listEnvIdsByOwnerAsync('user-a'), ['env-tenant-1'])
+  assert.equal((await repo.ownerMapAsync()).get('env-tenant-1'), 'user-a')
+
+  const countAfterSet = mutatedTables.filter((tbl) => tbl === 'gemini_environment_owners').length
+  assert.equal(countAfterSet >= 1, true)
+
+  // Removing a non-existent env must not emit spurious cache invalidations.
+  assert.equal(repo.remove('env-does-not-exist'), false)
+  assert.equal(mutatedTables.filter((tbl) => tbl === 'gemini_environment_owners').length, countAfterSet)
+
+  assert.equal(repo.remove('env-tenant-1'), true)
+  assert.equal(mutatedTables.filter((tbl) => tbl === 'gemini_environment_owners').length >= countAfterSet + 1, true)
+  assert.equal(await repo.getOwnerAsync('env-tenant-1'), null)
+
+  // Transient PG pool failure must NOT return empty Map / null (which would fail-open tenant envs to admin scope).
+  const brokenPgPool = {
+    async query() {
+      const err = new Error('connection terminated unexpectedly')
+      err.code = '57P01'
+      throw err
+    },
+  }
+  const brokenRepo = new GeminiOwnersRepo(db, { pgPool: brokenPgPool })
+  await assert.rejects(() => brokenRepo.ownerMapAsync(), /connection terminated unexpectedly/)
+  await assert.rejects(() => brokenRepo.getOwnerAsync('env-tenant-1'), /connection terminated unexpectedly/)
+  await assert.rejects(() => brokenRepo.listEnvIdsByOwnerAsync('user-a'), /connection terminated unexpectedly/)
+
+  // Missing table (42P01) still returns empty defaults for pre-migration compatibility.
+  const unmigratedPgPool = {
+    async query() {
+      const err = new Error('relation "gemini_environment_owners" does not exist')
+      err.code = '42P01'
+      throw err
+    },
+  }
+  const compatRepo = new GeminiOwnersRepo(db, { pgPool: unmigratedPgPool })
+  assert.deepEqual(await compatRepo.ownerMapAsync(), new Map())
+  assert.equal(await compatRepo.getOwnerAsync('env-tenant-1'), null)
+  assert.deepEqual(await compatRepo.listEnvIdsByOwnerAsync('user-a'), [])
 })

@@ -199,7 +199,6 @@ async function fixture(t, { mode = 'setup-token', headers = true, failed = false
   }
   quota.repo.save(acc)
   t.after(() => {
-    db.close()
     fs.rmSync(project, { recursive: true, force: true })
   })
   const args = { cfg: { paths: { project }, rewrite: {} }, id: 'vm-02', force: true, hop: true }
@@ -625,4 +624,130 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
   assert.equal(vmPinnedAfter.policy.maxConcurrency, 3)
   assert.equal(vmPinnedAfter.policy.concurrencyOverride, true)
   assert.equal(f.quota.repo.get('account-pinned').max_concurrency, 3)
+})
+
+test('buildProbeOne skips oauth_revoked and re-probes once when access_token rotates mid-probe (#3460)', async (t) => {
+  const f = await fixture(t, { mode: 'oauth' })
+  const root = f.args.cfg.paths.project
+  const home = path.join(root, 'vms/vm-02/cli-home')
+  writeWorkerCredentialFile(home, { access_token: 'at-old', refresh_token: 'rt-old' })
+
+  let loadCalls = 0
+  let clearCalls = 0
+  let endedCalls = 0
+  const lifecycleTracker = {
+    getSlotLifecycleSummary: () => ({ last_refreshed_at: null }),
+    onCredentialEnded: () => {
+      endedCalls += 1
+    },
+  }
+  const cache = {
+    clear() {
+      clearCalls += 1
+    },
+    async load() {
+      loadCalls += 1
+      if (loadCalls === 1) {
+        writeWorkerCredentialFile(home, { access_token: 'at-new', refresh_token: 'rt-new' })
+        return {
+          ok: false,
+          source: 'official-cc-usage',
+          via: 'worker',
+          usage_status: 401,
+          usage_error: 'OAuth access token has been revoked.',
+          probed_at: '2026-12-08T09:21:54.100Z',
+        }
+      }
+      return {
+        ok: true,
+        source: 'official-cc-usage',
+        via: 'worker',
+        usage_status: 200,
+        limits_present: true,
+        five_hour: { utilization: 0.12 },
+        seven_day: { utilization: 0.34 },
+        probed_at: '2026-12-08T09:21:54.200Z',
+      }
+    },
+  }
+
+  const result = (
+    await buildProbeOne({
+      ...f.args,
+      accountQuota: f.quota,
+      usageCache: cache,
+      lifecycleTracker,
+    })
+  ).data
+
+  assert.equal(loadCalls, 2)
+  assert.equal(clearCalls, 2)
+  assert.equal(endedCalls, 0)
+  assert.equal(result.ok, true)
+  const vm = JSON.parse(fs.readFileSync(path.join(root, 'vms/vm-02.json'), 'utf8'))
+  assert.notEqual(vm.schedulable, false)
+  assert.equal(vm.schedule_disabled_reason, undefined)
+  assert.equal(vm.claude?.refresh_error, undefined)
+})
+
+test('buildProbeOne skips oauth_revoked and re-probes once when last_refreshed_at rotates mid-probe (#3460)', async (t) => {
+  const f = await fixture(t, { mode: 'oauth' })
+  const root = f.args.cfg.paths.project
+  const vmFile = path.join(root, 'vms/vm-02.json')
+  const vmInit = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  vmInit.claude.refreshed_at = '2026-12-08T09:16:53.000Z'
+  fs.writeFileSync(vmFile, JSON.stringify(vmInit))
+
+  let lastRefreshedAt = '2026-12-08T09:16:53.000Z'
+  let loadCalls = 0
+  let endedCalls = 0
+  const lifecycleTracker = {
+    getSlotLifecycleSummary: () => ({ last_refreshed_at: lastRefreshedAt }),
+    onCredentialEnded: () => {
+      endedCalls += 1
+    },
+  }
+  const cache = {
+    clear() {},
+    async load() {
+      loadCalls += 1
+      if (loadCalls === 1) {
+        lastRefreshedAt = '2026-12-08T09:21:53.244Z'
+        return {
+          ok: false,
+          source: 'official-cc-usage',
+          via: 'worker',
+          usage_status: 401,
+          usage_error: 'OAuth access token has been revoked.',
+          probed_at: '2026-12-08T09:21:54.100Z',
+        }
+      }
+      return {
+        ok: true,
+        source: 'official-cc-usage',
+        via: 'worker',
+        usage_status: 200,
+        limits_present: true,
+        five_hour: { utilization: 0.1 },
+        seven_day: { utilization: 0.2 },
+        probed_at: '2026-12-08T09:21:54.200Z',
+      }
+    },
+  }
+
+  const result = (
+    await buildProbeOne({
+      ...f.args,
+      accountQuota: f.quota,
+      usageCache: cache,
+      lifecycleTracker,
+    })
+  ).data
+
+  assert.equal(loadCalls, 2)
+  assert.equal(endedCalls, 0)
+  assert.equal(result.ok, true)
+  const vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  assert.notEqual(vm.schedulable, false)
+  assert.equal(vm.claude?.refresh_error, undefined)
 })
