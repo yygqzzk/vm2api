@@ -7,6 +7,7 @@ import { SettingsRepo } from '../../db/repos/settings-repo.mjs'
 import { getVm } from '../../vm/vm-registry.mjs'
 import { isCodexVm } from '../../vm/vm-kind.mjs'
 import { resolveSlotState } from '../../pool/schedule-state.mjs'
+import { readPoolLayout } from './pool-transfer.mjs'
 import { TestAutoSchedule } from './auto-schedule.mjs'
 import { answerSample, DEFAULT_RULE, evaluateRule, normalizeRule, TestReportError } from './rules.mjs'
 
@@ -83,6 +84,8 @@ export class TestReports {
     now = () => Date.now(),
     schedule = null,
     stagger = null,
+    routing,
+    onPoolsChanged,
   }) {
     const migrationsDir = fileURLToPath(
       new URL(db?.engine === 'postgres' ? './pg-migrations/' : './migrations/', import.meta.url),
@@ -101,6 +104,8 @@ export class TestReports {
       rule: (id) => this.rule(id),
       now,
       stagger,
+      routing,
+      onPoolsChanged,
     })
     this.insert = db.prepare(
       'INSERT INTO fork_test_reports (vm_id, source, model, verdict, started_at, record_json) VALUES (?, ?, ?, ?, ?, ?)',
@@ -222,7 +227,12 @@ export class TestReports {
     })
     const action = this.auto.applyPending(record.vm_id)
     if (saved.automation.action && action?.report_id === saved.id) {
-      saved.automation.action_status = action.status
+      if (action.target_pool_name) {
+        saved.automation.target_pool_name = action.target_pool_name
+        saved.automation.original_pools = action.original_pools
+        saved.automation.missing_pools = action.missing_pools
+      }
+      saved.automation.action_status = action.kind === 'manual_pool_change' ? 'skipped' : action.status
       saved.automation.action_error = this.auto.view(record.vm_id).action_error
       this.db.prepare('UPDATE fork_test_reports SET record_json = ? WHERE id = ?').run(JSON.stringify(saved), saved.id)
     }
@@ -337,6 +347,10 @@ export class TestReports {
       )
       .all(...vms.map((vm) => vm.id))
     for (const row of rows) histories.get(row.vm_id).push(decode(row))
+    const layout = readPoolLayout(
+      this.db,
+      vms.map((vm) => vm.id),
+    )
     return vms.map((vm) => {
       const records = histories.get(vm.id).slice(0, REPORT_LIMIT_PER_VM)
       const raw = this.vm(vm.id) || vm
@@ -367,7 +381,7 @@ export class TestReports {
           schedulable: raw.schedulable !== false,
           status: raw.status || null,
         },
-        automatic: this.auto.view(vm.id),
+        automatic: this.auto.view(vm.id, layout),
         test_schedule: staggerStatus?.managed
           ? {
               enabled: true,

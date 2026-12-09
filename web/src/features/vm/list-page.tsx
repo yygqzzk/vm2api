@@ -277,7 +277,7 @@ export function VmListPage() {
   const gemini = useQuery({ ...geminiInventoryOptions(), enabled: isAdmin })
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: isAdmin })
   const schedulerPools = useQuery({
-    ...schedulerPoolsQueryOptions(),
+    ...schedulerPoolsQueryOptions(10_000),
     enabled: isAdmin,
     retry: false,
   })

@@ -26,6 +26,8 @@ const row: SlotHistory = {
   },
   automatic: {
     policy: {
+      action_mode: 'pause',
+      degraded_pool_id: null,
       enabled: true,
       pause_on: ['pending'],
       pause_after: 3,
@@ -36,6 +38,10 @@ const row: SlotHistory = {
     pause_streak: 2,
     resume_streak: 0,
     paused: false,
+    transferred: false,
+    pool_transfer: null,
+    degraded_pool_name: null,
+    current_pools: [],
     pending_action: null,
     hold: null,
     blocked_reason: null,
@@ -171,4 +177,54 @@ describe('test scheduling presentation', () => {
     expect(html).toContain('错峰 60m / 1槽')
     expect(html).toContain('恢复补测：')
   })
+})
+
+it('validates the target and shows transfer and recovery progress', () => {
+  const policy = {
+    ...row.automatic.policy,
+    action_mode: 'move_pool' as const,
+    degraded_pool_id: 'd',
+  }
+  const pool = {
+    id: 'd',
+    name: '质量观察',
+    slug: 'degraded',
+    provider_scope: 'mixed' as const,
+    pool_role: 'downgrade' as const,
+    enabled: true,
+    exclusive_members: false,
+  }
+  expect(policyFormError(policy, 1, true)).toMatch(/目标分组/)
+  expect(
+    policyFormError(policy, 1, true, [{ ...pool, enabled: false }])
+  ).toMatch(/目标分组/)
+  expect(policyFormError(policy, 1, true, [pool])).toBeNull()
+  const watching = {
+    ...row,
+    automatic: { ...row.automatic, policy, degraded_pool_name: pool.name },
+  }
+  expect(
+    renderToStaticMarkup(<AutoScheduleProgress row={watching} />)
+  ).toContain('再出现 1 次将移入「质量观察」')
+  const moved = {
+    ...watching,
+    automatic: {
+      ...watching.automatic,
+      transferred: true,
+      resume_streak: 1,
+      pool_transfer: {
+        target_pool_id: 'd',
+        target_pool_name: pool.name,
+        original_pools: [{ id: 'a', name: '主池', exists: true }],
+      },
+    },
+  }
+  expect(slotScheduleStatus(moved).key).toBe('degraded_pool')
+  expect(renderToStaticMarkup(<ScheduleBadge row={moved} />)).toContain(
+    '降智分组'
+  )
+  const progress = renderToStaticMarkup(<AutoScheduleProgress row={moved} />)
+  expect(progress).toContain('已移入「质量观察」')
+  expect(progress).toContain('主池')
+  expect(progress).toContain('再成功 1 次移回原分组')
 })

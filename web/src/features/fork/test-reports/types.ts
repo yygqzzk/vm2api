@@ -1,9 +1,29 @@
+import type { SchedulerPool } from '@/types/panel-pools'
+
 export const REPORT_KEY = ['panel', 'fork-test-reports'] as const
 export const REPORT_API = '/api/panel/fork/test-reports'
 export type Verdict = 'pass' | 'pending' | 'fail' | 'skipped'
 export type OutcomeTone = 'pass' | 'warn' | 'error' | 'skipped'
 export type PauseOutcome = 'pending' | 'fail' | 'error'
+export type PoolOption = Pick<
+  SchedulerPool,
+  | 'id'
+  | 'name'
+  | 'slug'
+  | 'provider_scope'
+  | 'pool_role'
+  | 'enabled'
+  | 'exclusive_members'
+>
+type OriginalPool = { id: string; name: string; exists: boolean }
+export type PoolTransferState = {
+  target_pool_id: string
+  target_pool_name: string
+  original_pools: OriginalPool[]
+}
 export type AutoPolicy = {
+  action_mode: 'pause' | 'move_pool'
+  degraded_pool_id: string | null
   enabled: boolean
   pause_on: PauseOutcome[]
   pause_after: number
@@ -17,6 +37,7 @@ export type AutoAction = {
   report_id?: number
   threshold?: number
   outcome?: string
+  missing_pools?: string[]
   status: 'pending' | 'applied' | 'failed'
 }
 export type AutoSchedule = {
@@ -24,7 +45,12 @@ export type AutoSchedule = {
   pause_streak: number
   resume_streak: number
   paused: boolean
-  pending_action: 'hold' | 'release' | 'manual' | null
+  transferred: boolean
+  pool_transfer: PoolTransferState | null
+  current_pools: { id: string; name: string }[]
+  degraded_pool_name: string | null
+  pending_action:
+    'hold' | 'release' | 'manual' | 'transfer_pool' | 'restore_pool' | null
   hold: { at: string; threshold: number; outcome: string } | null
   blocked_reason: string | null
   last_action: AutoAction | null
@@ -90,8 +116,11 @@ export type AutoDecision = {
   pause_streak?: number
   resume_streak?: number
   policy_revision?: string
-  action: 'pause' | 'resume' | null
-  action_status?: 'pending' | 'applied' | 'failed'
+  action: 'pause' | 'resume' | 'transfer_pool' | 'restore_pool' | null
+  target_pool_name?: string
+  original_pools?: OriginalPool[]
+  missing_pools?: string[]
+  action_status?: 'pending' | 'applied' | 'failed' | 'skipped'
   action_error?: string | null
   threshold?: number | null
 }
@@ -101,6 +130,12 @@ export const PAUSE_OUTCOMES: Record<PauseOutcome, string> = {
   error: '发送失败',
 }
 export const AUTO_ACTIONS: Record<string, string> = {
+  transfer_pool: '移入降智分组',
+  cancel_pool_transfer: '策略已变更，取消待执行移组',
+  restore_pool: '自动移回原分组',
+  manual_restore_pool: '人工移回原分组',
+  keep_degraded_pool: '留在降智分组，转人工管理',
+  manual_pool_change: '分组已被人工修改，重新观察',
   pause: '触发测试停调',
   resume: '解除测试停调',
   release: '人工解除测试停调',
@@ -179,6 +214,8 @@ export type SlotOption = {
   name?: string | null
   platform?: string | null
   auto_paused?: boolean
+  auto_transferred?: boolean
+  degraded_pool_id?: string | null
 }
 export type HistoryEntry = {
   id: number

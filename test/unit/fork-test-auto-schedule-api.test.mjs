@@ -85,6 +85,52 @@ test('auto schedule APIs enforce scope, validate all targets, preserve manual pr
     await handler({ method, headers: {} }, {}, new URL(`http://localhost${url}`))
     return response
   }
+  const ddl = fs.readFileSync(
+    new URL('../../src/lib/db/pg/pg-migrations/008_scheduler_center.sql', import.meta.url),
+    'utf8',
+  )
+  db.exec(ddl.split('CREATE TABLE IF NOT EXISTS api_key_pool_bindings')[0])
+  db.exec(
+    "INSERT INTO scheduler_pools(id,name,slug,provider_scope,created_at,updated_at) VALUES('target','降智分组','target','anthropic','then','then')",
+  )
+  const readAuto = async (role) => (await call(role, 'GET', ROOT + '/auto-schedule?vm_id=vm-mine')).body.data
+  assert.deepEqual((await readAuto('user')).pools, [])
+  assert.equal((await readAuto('super')).can_move_pool, false)
+  assert.equal((await readAuto('admin')).pools[0].id, 'target')
+  const moving = {
+    ...DEFAULT_AUTO_POLICY,
+    enabled: true,
+    action_mode: 'move_pool',
+    degraded_pool_id: 'target',
+    pause_after: 1,
+  }
+  const putPool = (role, ids, policy, paused_action) =>
+    call(role, 'PUT', ROOT + '/auto-schedule', { vm_ids: ids, policy, paused_action })
+  assert.equal((await putPool('user', ['vm-mine'], moving)).status, 403)
+  patchVmRecord(root, 'vm-other', { platform: 'openai' })
+  assert.equal((await putPool('admin', ['vm-mine', 'vm-other'], moving)).status, 400)
+  assert.equal(reports.auto.view('vm-mine').policy.enabled, false)
+  patchVmRecord(root, 'vm-other', { platform: 'anthropic' })
+  assert.equal((await putPool('admin', ['vm-mine'], moving)).status, 200)
+  reports.finish(reports.begin('vm-mine', 'scheduled', plan), { ok: true, text: 'miss', stop_reason: 'completed' })
+  assert.equal((await readAuto('admin')).automatic.transferred, true)
+  const paused = { ...DEFAULT_AUTO_POLICY, enabled: true, pause_after: 1 }
+  await putPool('admin', ['vm-other'], paused)
+  reports.finish(reports.begin('vm-other', 'scheduled', plan), { ok: true, text: 'miss', stop_reason: 'completed' })
+  assert.equal((await putPool('admin', ['vm-mine', 'vm-other'], DEFAULT_AUTO_POLICY, 'restore_pool')).status, 409)
+  assert.equal(reports.auto.view('vm-mine').transferred, true)
+  assert.equal(reports.auto.view('vm-other').paused, true)
+  await putPool('admin', ['vm-other'], DEFAULT_AUTO_POLICY, 'release')
+  for (const role of ['super', 'user']) {
+    for (const mode of ['restore', 'keep_pool']) {
+      assert.equal((await call(role, 'POST', ROOT + '/auto-schedule/release', { vm_id: 'vm-mine', mode })).status, 403)
+    }
+  }
+  assert.equal((await putPool('user', ['vm-mine'], DEFAULT_AUTO_POLICY, 'keep_pool')).status, 403)
+  const release = await call('admin', 'POST', ROOT + '/auto-schedule/release', { vm_id: 'vm-mine', mode: 'keep_pool' })
+  assert.equal(release.body.data.automatic.transferred, false)
+  assert.deepEqual(release.body.data.automatic.current_pools, [{ id: 'target', name: '降智分组' }])
+  assert.equal((await putPool('admin', ['vm-mine'], DEFAULT_AUTO_POLICY)).status, 200)
   const policy = { ...DEFAULT_AUTO_POLICY, enabled: true, pause_after: 1 }
   assert.equal((await call('user', 'GET', `${ROOT}/auto-schedule?vm_id=vm-other`)).status, 404)
   assert.equal((await call('super', 'GET', `${ROOT}/auto-schedule?vm_id=vm-other`)).status, 200)

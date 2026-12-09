@@ -2,6 +2,8 @@ import { withTransaction } from '../../db/database.mjs'
 import { isCodexVm } from '../../vm/vm-kind.mjs'
 import { normalizeRule, TestReportError } from './rules.mjs'
 import { staggerOwnerKey } from './stagger-scheduler.mjs'
+import { readPoolLayout } from './pool-transfer.mjs'
+import { staggerPlanProvidesRule } from './prompt-pool.mjs'
 
 const ROOT = '/api/panel/fork/test-reports'
 
@@ -125,7 +127,7 @@ export async function handleTestReports(
             rule = reports.saveRule(targets, normalizedRule)
           }
           if (body?.policy != null && targets.length) {
-            policy = reports.auto.save(targets, body.policy, body.paused_action, { deferApply: true })
+            policy = reports.auto.save(targets, body.policy, body.paused_action, { deferApply: true, role })
           }
           if (body?.clear_slot_cron === true && vmTestSchedule) {
             for (const id of targets) {
@@ -188,13 +190,17 @@ export async function handleTestReports(
     if (path === `${ROOT}/auto-schedule` && req.method === 'GET') {
       const id = url.searchParams.get('vm_id')
       if (!ids.includes(id)) throw new TestReportError('vm not found', 404)
-      const schedule = reports.schedule?.(id) || reports.auto.plan(id)
+      const layout = readPoolLayout(reports.db, [id])
+      const plan = reports.auto.plan(id)
+      const schedule = reports.schedule?.(id) || plan
       const staggerStatus = reports.stagger?.slotStatus?.(id) || null
       return json(res, 200, {
         ok: true,
         data: {
-          automatic: reports.auto.view(id),
-          rule_enabled: reports.rule(id).enabled,
+          automatic: reports.auto.view(id, layout),
+          pools: role === 'admin' ? [...layout.pools.values()] : [],
+          can_move_pool: role === 'admin',
+          rule_enabled: reports.rule(id).enabled || Boolean(plan?.managed && staggerPlanProvidesRule(plan)),
           stagger: staggerStatus,
           test_schedule: staggerStatus?.managed
             ? {
@@ -214,7 +220,7 @@ export async function handleTestReports(
         throw new TestReportError('无效的 JSON 或请求体过大')
       }
       if (!visibleVms().some((vm) => vm.id === body?.vm_id)) throw new TestReportError('vm not found', 404)
-      const automatic = reports.auto.release(body.vm_id)
+      const automatic = reports.auto.release(body.vm_id, { mode: body.mode, role })
       if (automatic.action_error) throw new TestReportError(automatic.action_error, 409)
       return json(res, 200, { ok: true, data: { automatic } })
     }
@@ -233,7 +239,7 @@ export async function handleTestReports(
         throw new TestReportError('vm not found', 404)
       const targets = [...new Set(body.vm_ids)]
       if (path === `${ROOT}/auto-schedule`) {
-        const policy = reports.auto.save(targets, body.policy, body.paused_action)
+        const policy = reports.auto.save(targets, body.policy, body.paused_action, { role })
         const action_errors = targets.flatMap((id) => {
           const message = reports.auto.view(id).action_error
           return message ? [{ id, message }] : []

@@ -163,6 +163,8 @@ function HistoryPanel({
     id: row.vm_id,
     name: row.vm_name,
     platform: row.platform,
+    auto_transferred: row.automatic.transferred,
+    degraded_pool_id: row.automatic.pool_transfer?.target_pool_id,
     auto_paused:
       row.automatic.paused || row.automatic.pending_action === 'hold',
   }))
@@ -194,6 +196,7 @@ function HistoryPanel({
                 <SelectItem value='all'>全部状态</SelectItem>
                 <SelectItem value='on'>调度中</SelectItem>
                 <SelectItem value='automatic'>自动停调</SelectItem>
+                <SelectItem value='degraded_pool'>降智分组</SelectItem>
                 <SelectItem value='manual'>人工关闭</SelectItem>
                 <SelectItem value='blocked'>不可调度</SelectItem>
                 <SelectItem value='restricted'>其他受限</SelectItem>
@@ -240,7 +243,9 @@ function HistoryPanel({
           <div className='flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground'>
             <p>
               全部 {items.length} · 自动停调{' '}
-              {items.filter((row) => row.automatic.paused).length} · 人工关闭{' '}
+              {items.filter((row) => row.automatic.paused).length} · 降智分组{' '}
+              {items.filter((row) => row.automatic.transferred).length} ·
+              人工关闭{' '}
               {
                 items.filter((row) => slotScheduleStatus(row).key === 'manual')
                   .length
@@ -362,7 +367,12 @@ function HistoryPanel({
                   </p>
                 </div>
                 <div className='flex flex-wrap items-center gap-2'>
-                  {canSchedule ? <ScheduleActions row={row} /> : null}
+                  {canSchedule ? (
+                    <ScheduleActions
+                      row={row}
+                      canMovePool={me.data?.role === 'admin'}
+                    />
+                  ) : null}
                   {canConfigure ? (
                     <Button
                       size='sm'
