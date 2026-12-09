@@ -1,3 +1,5 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -40,7 +42,7 @@ const plan = {
   reasoning_effort: null,
 }
 
-function fixture(t) {
+function fixture(t, { poolDb, onPoolsChanged } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-auto-schedule-'))
   fs.mkdirSync(path.join(root, 'vms'))
   fs.writeFileSync(
@@ -57,10 +59,10 @@ function fixture(t) {
     }),
   )
   const database = path.join(root, 'reports.sqlite')
-  let db = new DatabaseSync(database)
-  db.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
+  let db = poolDb ?? new DatabaseSync(database)
+  if (!poolDb) db.exec('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
   let clock = 1793232000000
-  let reports = new TestReports({ db, projectRoot: root, now: () => ++clock })
+  let reports = new TestReports({ db, projectRoot: root, now: () => ++clock, onPoolsChanged })
   const runner = new VmTestScheduleRunner({
     projectRoot: root,
     settings: reports.settings,
@@ -72,7 +74,7 @@ function fixture(t) {
   reports.auto.save(['vm-01'], policy())
   t.after(() => {
     runner.stop()
-    db.close()
+    if (!poolDb) db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   return {
@@ -88,7 +90,7 @@ function fixture(t) {
     reopen() {
       db.close()
       db = new DatabaseSync(database)
-      reports = new TestReports({ db, projectRoot: root, now: () => ++clock })
+      reports = new TestReports({ db, projectRoot: root, now: () => ++clock, onPoolsChanged })
       return reports
     },
   }
@@ -379,4 +381,263 @@ test('the actual schedule runner keeps testing a parked slot and restores it wit
   await f.runner.jobs.get('vm-01').trigger()
   assert.equal(f.vm().schedulable, true)
   assert.equal(f.reports.list(['vm-01']).total, 3)
+})
+
+const move = (extra = {}) =>
+  policy({ action_mode: 'move_pool', degraded_pool_id: 'degraded', pause_after: 1, ...extra })
+const admin = { role: 'admin' }
+
+function poolFixture(t, poolDb) {
+  const notifications = []
+  const f = fixture(t, { poolDb, onPoolsChanged: (reason) => notifications.push(reason) })
+  const db = f.reports.db
+  if (!poolDb) {
+    const ddl = fs.readFileSync(
+      new URL('../../src/lib/db/pg/pg-migrations/008_scheduler_center.sql', import.meta.url),
+      'utf8',
+    )
+    db.exec(ddl.split('CREATE TABLE IF NOT EXISTS api_key_pool_bindings')[0])
+  }
+  const pool = (id, scope = 'mixed', exclusive = 0, prompt = 'official') =>
+    db
+      .prepare(
+        'INSERT INTO scheduler_pools (id,slug,name,provider_scope,exclusive_members,system_prompt_mode,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
+      )
+      .run(id, id, id, scope, exclusive, prompt, 'then', 'then')
+  const member = (id, enabled = 1, node = 'claude_vm') =>
+    db
+      .prepare(
+        "INSERT INTO scheduler_pool_members (pool_id,node_id,node_type,enabled,member_role,weight_tier_override,sub_weight_override,member_order,created_at,updated_at) VALUES (?,'vm-01',?,?,'standby',7,81,5,'then','then')",
+      )
+      .run(id, node, enabled)
+  const rows = () =>
+    db
+      .prepare(
+        "SELECT pool_id, enabled, member_role, weight_tier_override, sub_weight_override, member_order, created_at FROM scheduler_pool_members WHERE node_id = 'vm-01' ORDER BY pool_id",
+      )
+      .all()
+  pool('degraded', 'mixed', 1, 'zero_inject')
+  const save = (input = move(), choice = null) => f.reports.auto.save(['vm-01'], input, choice, admin)
+  const view = () => f.reports.auto.view('vm-01')
+  return { f, db, notifications, pool, member, rows, save, view }
+}
+
+for (const engine of ['sqlite', 'postgres']) {
+  test('move/restore on ' + engine + ' preserves all members and reaches the scheduler snapshot', async (t) => {
+    const pg = engine === 'postgres' ? await openTestDatabase() : null
+    if (pg) t.after(() => pg.close())
+    const { f, pool, member, rows, save, view, notifications, db } = poolFixture(t, pg?.db)
+    patchVmRecord(f.root, 'vm-01', { runtime_kind: 'cli-node' })
+    pool('a')
+    pool('b')
+    member('a')
+    member('b', 0)
+    member('degraded', 0)
+    const before = rows()
+    save()
+    const moved = f.add('miss')
+    assert.equal(moved.automation.action_status, 'applied', moved.automation.action_error)
+    assert.equal(moved.automation.target_pool_name, 'degraded')
+    assert.deepEqual(
+      rows().map((m) => [m.pool_id, m.enabled, m.member_role]),
+      [['degraded', 1, 'active']],
+    )
+    assert.equal(view().transferred, true)
+    assert.equal(f.vm().schedulable, true)
+    assert.equal(f.vm().test_schedule_hold, undefined)
+    let snapshot
+    if (pg) {
+      const runtime = createSchedulerRuntime({ getDb: () => db, getVms: () => [f.vm()], getRoutingConfig: () => ({}) })
+      snapshot = () => runtime.buildConfigSnapshot().pools
+      const pools = snapshot()
+      assert.equal(pools.find((p) => p.id === 'a').members.length, 0)
+      assert.equal(pools.find((p) => p.id === 'degraded').members[0].node_key, 'claude_vm:vm-01')
+    }
+    const stale = f.reports.begin('vm-01', 'scheduled', plan)
+    f.reports.saveRule(['vm-01'], rule())
+    assert.equal(f.reports.finish(stale, result()).automation.reason, 'stale_test')
+    assert.equal(view().transferred, true)
+    f.add('answer')
+    const restored = f.add('answer')
+    assert.equal(restored.automation.action, 'restore_pool')
+    assert.equal(restored.automation.action_status, 'applied', restored.automation.action_error)
+    assert.deepEqual(rows(), before)
+    assert.equal(view().transferred, false)
+    assert.deepEqual(notifications, ['test_auto_pool_transfer', 'test_auto_pool_restore'])
+    assert.deepEqual(
+      f.reports.detail(['vm-01'], restored.id).automation.original_pools.map((p) => p.id),
+      ['a', 'b', 'degraded'],
+    )
+    if (snapshot) assert.equal(snapshot().find((p) => p.id === 'a').members[0].member_role, 'standby')
+  })
+}
+
+test('manual pool edits and deleted targets relinquish recovery and invalidate in-flight results', (t) => {
+  const { f, pool, member, rows, save, view, db } = poolFixture(t)
+  pool('other')
+  save()
+  f.add('miss')
+  const stale = f.reports.begin('vm-01', 'scheduled', plan)
+  member('other')
+  assert.equal(view().last_action.kind, 'manual_pool_change')
+  assert.equal(f.reports.finish(stale, result()).automation.reason, 'stale_test')
+  assert.deepEqual(
+    rows().map((r) => r.pool_id),
+    ['degraded', 'other'],
+  )
+  f.add('miss')
+  db.prepare('DELETE FROM scheduler_pool_members WHERE pool_id = ?').run('degraded')
+  assert.equal(view().transferred, false)
+  f.add('miss')
+  db.prepare('DELETE FROM scheduler_pools WHERE id = ?').run('degraded')
+  assert.match(view().blocked_reason, /不存在/)
+  assert.equal(view().last_action.kind, 'manual_pool_change')
+})
+
+test('pool dispositions require an explicit choice and admin for each path; no originals and missing originals recover', (t) => {
+  const { f, pool, member, rows, save, view, db } = poolFixture(t)
+  pool('a')
+  pool('b')
+  save()
+  f.add('miss')
+  f.add()
+  f.add()
+  assert.deepEqual(rows(), [])
+  member('a')
+  member('b')
+  f.add('miss')
+  const disabled = move({ enabled: false })
+  for (const next of [disabled, policy(), move({ degraded_pool_id: 'b' })]) {
+    assert.throws(
+      () => save(next),
+      (e) => e.status === 409,
+    )
+  }
+  for (const role of ['user', 'super', undefined]) {
+    assert.throws(
+      () => f.reports.auto.save(['vm-01'], policy(), 'restore_pool', { role }),
+      (e) => e.status === 403,
+    )
+    assert.throws(
+      () => f.reports.auto.release('vm-01', { role }),
+      (e) => e.status === 403,
+    )
+  }
+  db.prepare("DELETE FROM scheduler_pools WHERE id = 'a'").run()
+  save(disabled, 'restore_pool')
+  assert.deepEqual(
+    rows().map((r) => r.pool_id),
+    ['b'],
+  )
+  assert.deepEqual(view().last_action.missing_pools, ['a'])
+  save()
+  f.add('miss')
+  db.prepare("DELETE FROM scheduler_pools WHERE id = 'b'").run()
+  f.reports.auto.release('vm-01', admin)
+  assert.deepEqual(rows(), [])
+  assert.deepEqual(view().last_action.missing_pools, ['b'])
+  f.add('miss')
+  save(disabled, 'keep_pool')
+  assert.equal(view().transferred, false)
+  assert.deepEqual(
+    rows().map((r) => r.pool_id),
+    ['degraded'],
+  )
+})
+
+test('targets match the VM provider and are enabled; old policy rows default to pause', (t) => {
+  const { f, db, pool, save, view } = poolFixture(t)
+  const key = 'fork_test_auto_schedule:vm-01'
+  const old = f.reports.settings.get(key)
+  delete old.policy.action_mode
+  delete old.policy.degraded_pool_id
+  f.reports.settings.set(key, old)
+  assert.equal(view().policy.action_mode, 'pause')
+  assert.equal(view().policy.degraded_pool_id, null)
+  pool('o', 'openai')
+  pool('c', 'anthropic')
+  assert.throws(() => save(move({ degraded_pool_id: 'o' })), /不兼容/)
+  assert.throws(() => save(move({ degraded_pool_id: 'missing' })), /不存在/)
+  assert.throws(() => save(move({ degraded_pool_id: '' })), /请选择/)
+  patchVmRecord(f.root, 'vm-01', { platform: 'openai' })
+  assert.throws(() => save(move({ degraded_pool_id: 'c' })), /不兼容/)
+  save(move({ degraded_pool_id: 'o' }))
+  f.add('miss')
+  assert.equal(view().pool_transfer.node_type, 'codex_vm')
+  f.reports.auto.release('vm-01', admin)
+  db.prepare("UPDATE scheduler_pools SET enabled=0 WHERE id='o'").run()
+  assert.throws(() => save(move({ degraded_pool_id: 'o' })), /停用/)
+})
+
+test('conflicting restoration rolls back and survives reopen; manual edits during a pending retry win', (t) => {
+  const { f, db, pool, member, rows, save, view, notifications } = poolFixture(t)
+  pool('a')
+  pool('b')
+  member('a')
+  member('b')
+  patchVmRecord(f.root, 'vm-01', { runtime_kind: 'cli-node' })
+  save()
+  f.add('miss')
+  db.prepare("UPDATE scheduler_pools SET system_prompt_mode='override' WHERE id='a'").run()
+  f.add()
+  const failed = f.add()
+  assert.equal(failed.automation.action_status, 'failed')
+  assert.match(view().action_error, /Prompt/)
+  assert.deepEqual(
+    rows().map((r) => r.pool_id),
+    ['degraded'],
+  )
+  db.prepare("UPDATE scheduler_pools SET system_prompt_mode='official' WHERE id='a'").run()
+  // Force a SQL failure after deletion, not just a pre-write conflict.
+  db.exec(
+    "CREATE TRIGGER reject_restore BEFORE INSERT ON scheduler_pool_members WHEN NEW.pool_id='b' BEGIN SELECT RAISE(ABORT,'test write failure'); END",
+  )
+  f.reports.auto.reconcile()
+  assert.match(view().action_error, /test write failure/)
+  assert.deepEqual(
+    rows().map((r) => r.pool_id),
+    ['degraded'],
+  )
+  assert.equal(notifications.length, 1)
+  db.exec('DROP TRIGGER reject_restore')
+  f.reopen().auto.reconcile()
+  assert.equal(view().transferred, false)
+  assert.deepEqual(
+    view().current_pools.map((p) => p.id),
+    ['a', 'b'],
+  )
+  f.add('miss')
+  f.reports.db.prepare("UPDATE scheduler_pools SET exclusive_members=1 WHERE id='b'").run()
+  f.add()
+  f.add()
+  assert.match(view().action_error, /独占/)
+  f.reports.db.prepare("DELETE FROM scheduler_pool_members WHERE pool_id='degraded'").run()
+  f.reports.auto.reconcile()
+  assert.equal(view().last_action.kind, 'manual_pool_change')
+  assert.deepEqual(view().current_pools, [])
+})
+
+test('replacing credentials, rebuilding and editing the plan fence older tests while preserving the transfer', (t) => {
+  const { f, save, view, db } = poolFixture(t)
+  save()
+  f.add('miss')
+  const token = view().pool_transfer.token
+  for (const change of [
+    () => patchVmRecord(f.root, 'vm-01', { claude: { has_access: true, account_uuid: 'replacement' } }),
+    () => patchVmRecord(f.root, 'vm-01', { fingerprint: { device_id: 'rebuilt' } }),
+    () => f.runner.save('vm-01', { ...plan, prompt: 'updated' }),
+  ]) {
+    const late = f.reports.begin('vm-01', 'scheduled', plan)
+    change()
+    assert.equal(f.reports.finish(late, result()).automation.reason, 'stale_test')
+    assert.equal(view().pool_transfer.token, token)
+    assert.equal(view().resume_streak, 0)
+  }
+  db.exec("UPDATE scheduler_pool_members SET member_role='standby' WHERE pool_id='degraded'")
+  assert.equal(view().last_action.kind, 'manual_pool_change')
+  assert.equal(view().transferred, false)
+  assert.equal(
+    db.prepare("SELECT member_role FROM scheduler_pool_members WHERE pool_id='degraded'").get().member_role,
+    'standby',
+  )
 })

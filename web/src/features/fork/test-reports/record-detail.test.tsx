@@ -189,3 +189,33 @@ describe('test report detail', () => {
     expect(html).toContain('未消耗额度')
   })
 })
+
+it('shows the target and the surviving and deleted original pools from this report', () => {
+  const html = renderToStaticMarkup(
+    <ReportBody
+      item={{
+        ...report,
+        automation: {
+          participating: true,
+          reason: 'counted',
+          action: 'restore_pool',
+          action_status: 'applied',
+          threshold: 2,
+          target_pool_name: '降智组',
+          original_pools: [
+            { id: 'a', name: '主池', exists: true },
+            { id: 'b', name: '备池', exists: false },
+          ],
+        },
+      }}
+    />
+  )
+  for (const label of [
+    '自动移回原分组',
+    '降智组',
+    '主池',
+    '备池（已删除）',
+    '已完成',
+  ])
+    expect(html).toContain(label)
+})

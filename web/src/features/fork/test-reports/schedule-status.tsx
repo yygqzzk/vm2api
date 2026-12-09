@@ -1,4 +1,4 @@
-import { Pause, Play, ShieldCheck } from 'lucide-react'
+import { ArrowRightLeft, Pause, Play, ShieldCheck } from 'lucide-react'
 import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { AUTO_ACTIONS, PAUSE_OUTCOMES, type SlotHistory } from './types'
@@ -15,6 +15,8 @@ export function slotScheduleStatus(row: SlotHistory) {
     }
   if (row.automatic.paused)
     return { key: 'automatic', label: '自动停调', tone: 'warn' }
+  if (row.automatic.transferred)
+    return { key: 'degraded_pool', label: '降智分组', tone: 'warn' }
   if (s.schedule_state === 'restricted')
     return {
       key: 'restricted',
@@ -43,6 +45,8 @@ export function ScheduleBadge({ row }: { row: SlotHistory }) {
     >
       {status.key === 'on' ? (
         <ShieldCheck className='size-3' />
+      ) : status.key === 'degraded_pool' ? (
+        <ArrowRightLeft className='size-3' />
       ) : (
         <Pause className='size-3' />
       )}
@@ -58,8 +62,15 @@ export function AutoScheduleProgress({ row }: { row: SlotHistory }) {
   const conditions = policy.pause_on
     .map((value) => PAUSE_OUTCOMES[value])
     .join(' / ')
-  const count = auto.paused ? auto.resume_streak : auto.pause_streak
-  const target = auto.paused ? policy.resume_after : policy.pause_after
+  const isolated = auto.paused || auto.transferred
+  const poolName =
+    auto.pool_transfer?.target_pool_name ??
+    auto.degraded_pool_name ??
+    '降智分组'
+  const trigger =
+    policy.action_mode === 'move_pool' ? `移入「${poolName}」` : '停调'
+  const count = isolated ? auto.resume_streak : auto.pause_streak
+  const target = isolated ? policy.resume_after : policy.pause_after
   const progress = Math.min(100, (count / target) * 100)
   return (
     <div className='mt-2 space-y-2 border-t border-dashed pt-3 text-xs text-muted-foreground'>
@@ -73,7 +84,8 @@ export function AutoScheduleProgress({ row }: { row: SlotHistory }) {
           <span>{policy.enabled ? '自动策略已启用' : '自动策略未启用'}</span>
           {policy.enabled ? (
             <span>
-              连续 {policy.pause_after} 次{conditions}停调 ·{' '}
+              连续 {policy.pause_after} 次{conditions}
+              {trigger} ·{' '}
               {policy.resume_enabled
                 ? `成功 ${policy.resume_after} 次恢复`
                 : '仅人工恢复'}
@@ -102,11 +114,27 @@ export function AutoScheduleProgress({ row }: { row: SlotHistory }) {
             : ''}
         </p>
       ) : null}
+      {auto.pool_transfer ? (
+        <p>
+          已移入「{poolName}」（原分组：
+          {auto.pool_transfer.original_pools.map((p) => p.name).join('、') ||
+            '无'}
+          ）
+        </p>
+      ) : auto.current_pools?.length ? (
+        <p>当前分组：{auto.current_pools.map((p) => p.name).join('、')}</p>
+      ) : null}
       {status.key === 'manual' ? (
         <p>人工关闭优先，自动策略不会恢复；重新开启后从零观察。</p>
       ) : auto.blocked_reason ? (
         <p className='text-amber-700 dark:text-amber-400' role='status'>
           {auto.blocked_reason}
+        </p>
+      ) : auto.transferred ? (
+        <p>
+          {policy.enabled && policy.resume_enabled
+            ? `连续成功 ${count}/${target} · 再成功 ${Math.max(0, target - count)} 次移回原分组`
+            : '等待管理员处理分组'}
         </p>
       ) : auto.paused ? (
         <div className='flex flex-wrap items-center gap-3'>
@@ -133,8 +161,8 @@ export function AutoScheduleProgress({ row }: { row: SlotHistory }) {
             )}
           >
             连续{conditions} {count}/{target}
-            {count > 0
-              ? ` · 再出现 ${Math.max(0, target - count)} 次将停调`
+            {count > 0 || policy.action_mode === 'move_pool'
+              ? ` · 再出现 ${Math.max(0, target - count)} 次将${trigger}`
               : ' · 观察中'}
           </span>
         </div>
@@ -142,11 +170,17 @@ export function AutoScheduleProgress({ row }: { row: SlotHistory }) {
       {policy.enabled &&
       status.key !== 'manual' &&
       !auto.blocked_reason &&
-      (!auto.paused || policy.resume_enabled) ? (
+      (!isolated || policy.resume_enabled) ? (
         <div
           className='h-1 w-full max-w-64 overflow-hidden rounded-full bg-muted'
           role='progressbar'
-          aria-label={auto.paused ? '自动恢复进度' : '自动停调进度'}
+          aria-label={
+            isolated
+              ? '自动恢复进度'
+              : policy.action_mode === 'move_pool'
+                ? '自动移组进度'
+                : '自动停调进度'
+          }
           aria-valuenow={count}
           aria-valuemin={0}
           aria-valuemax={target}
@@ -154,7 +188,7 @@ export function AutoScheduleProgress({ row }: { row: SlotHistory }) {
           <div
             className={cn(
               'h-full rounded-full transition-[width]',
-              auto.paused ? 'bg-emerald-500' : 'bg-amber-500'
+              isolated ? 'bg-emerald-500' : 'bg-amber-500'
             )}
             style={{ width: `${progress}%` }}
           />
@@ -170,6 +204,9 @@ export function AutoScheduleProgress({ row }: { row: SlotHistory }) {
           最近动作：
           {AUTO_ACTIONS[auto.last_action.kind] || auto.last_action.kind} ·{' '}
           {fmtExpiresAt(auto.last_action.at)}
+          {auto.last_action.missing_pools?.length
+            ? ` · 原分组已删除：${auto.last_action.missing_pools.join('、')}`
+            : ''}
           {auto.last_action.status === 'failed'
             ? ' · 执行失败'
             : auto.last_action.status === 'pending'

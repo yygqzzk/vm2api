@@ -195,7 +195,7 @@ import { isTelemetryPath, telemetryInterceptResponse } from './lib/identity/tele
 import { openDatabaseAsync, closeDatabaseAsync, getDb, getDbEngine, getPgPool, isDbOpen } from './lib/db/database.mjs'
 import { startDashboardAggregator, stopDashboardAggregator } from './lib/db/pg/dashboard-aggregator.mjs'
 import { startPgLogWriter, stopPgLogWriter } from './lib/db/pg/pg-log-writer.mjs'
-import { closeCacheRuntime, getCacheRuntime, snapshotCacheMetrics } from './lib/cache/index.mjs'
+import { closeCacheRuntime, getCacheRuntime, notifyDbTablesMutated, snapshotCacheMetrics } from './lib/cache/index.mjs'
 import { armWriteBehind, flushWrites } from './lib/db/write-behind.mjs'
 import { DISTILL_RULES_SETTING, loadDistillRulesFromSettings } from './lib/core/distill-detect.mjs'
 import { JevUsageRepo } from './lib/db/repos/jev-usage-repo.mjs'
@@ -1139,6 +1139,14 @@ const staggerScheduler = new StaggerTestScheduler({
     }),
 })
 testReports = new TestReports({
+  routing: () => routingConfig,
+  onPoolsChanged(reason) {
+    notifyDbTablesMutated(['scheduler_pool_members', 'scheduler_pools'], { skipDashboard: true })
+    const cache = getCacheRuntime()
+    cache.dashboard.invalidateNamespace('panel').catch(() => {})
+    cache.entity.invalidatePoolAccess().catch(() => {})
+    schedulerRuntime?.syncConfigNow(reason).catch((error) => console.warn('[test-auto] scheduler sync:', error.message))
+  },
   db: getDb(),
   projectRoot: cfg.paths.project,
   schedule: (id) => vmTestSchedule.get(id),
@@ -3447,7 +3455,7 @@ if (embeddedControlPlanePolicy.skipApiKernelBoot) {
 } else {
   await bootApiKernel(cfg)
 }
-testReports.auto.reconcile()
+runAtActivation('test-auto-reconcile', () => testReports.auto.reconcile())
 if (GATEWAY_EMBEDDED || process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedulerRuntime.client.paths.binPath)) {
   try {
     await schedulerRuntime.start({ waitMs: 5_000, startLoops: true })

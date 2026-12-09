@@ -86,9 +86,19 @@ export function ReportBody({ item }: { item: Report }) {
                     ? '已完成'
                     : item.automation.action_status === 'failed'
                       ? '执行失败'
-                      : '等待执行 / 以当前槽位状态为准'}
+                      : item.automation.action_status === 'skipped'
+                        ? '已由人工接管'
+                        : '等待执行 / 以当前槽位状态为准'}
                 </p>
               ) : null}
+              {item.automation.target_pool_name && (
+                <p>
+                  降智分组：{item.automation.target_pool_name} · 原分组：
+                  {item.automation.original_pools
+                    ?.map((p) => (p.exists ? p.name : `${p.name}（已删除）`))
+                    .join('、') || '无'}
+                </p>
+              )}
               {item.automation.action_error ? (
                 <p className='text-destructive'>
                   {item.automation.action_error}

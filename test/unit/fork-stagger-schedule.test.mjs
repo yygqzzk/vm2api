@@ -593,6 +593,22 @@ test('stagger panel routes enforce tenant scope, clear only non-preheat crons, a
   })
   assert.equal(foreignPut.status, 404)
 
+  const deniedPool = await call('PUT', ROOT + '/stagger', {
+    platform: 'anthropic',
+    config: { enabled: true, scope: 'selected', vm_ids: ['vm-u1'], model: 'claude-sonnet-4-6', prompt: '21' },
+    policy: {
+      enabled: true,
+      resume_enabled: true,
+      resume_after: 1,
+      pause_after: 1,
+      pause_on: ['error'],
+      action_mode: 'move_pool',
+      degraded_pool_id: 'target',
+    },
+  })
+  assert.equal(deniedPool.status, 403)
+  assert.equal(reports.auto.view('vm-u1').policy.enabled, false)
+
   // Save stagger + rule 21 + policy + clear_slot_cron=true for tenant u-1
   const okPut = await call('PUT', `${ROOT}/stagger`, {
     platform: 'anthropic',

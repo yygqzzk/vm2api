@@ -161,7 +161,7 @@ export function VmDetailBody({
   })
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: perms.admin })
   const schedulerPools = useQuery({
-    ...schedulerPoolsQueryOptions(),
+    ...schedulerPoolsQueryOptions(10_000),
     enabled: perms.admin,
     retry: false,
   })
