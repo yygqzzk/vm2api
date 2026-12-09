@@ -6,8 +6,10 @@ import {
   acquireCodexKernelInFlight,
   codexKernelDescribe,
   codexKernelPaths,
+  deleteCodexAccount,
   getCodexKernelInFlight,
   invalidateCodexKernelHealthCache,
+  upsertCodexAccount,
   withCodexKernelExec,
 } from '../../src/lib/transport/codex-kernel-client.mjs'
 import {
@@ -732,7 +734,7 @@ test('stopIdleCodexKernel skips untracked or busy kernels, stops idle kernels, a
   assert.equal(codexKernelTracked(vmId), true)
 })
 
-function writeFakeSharedUdsKernel(binPath, { version = '0.5.0', abi = 2, capabilities = null } = {}) {
+function writeFakeSharedUdsKernel(binPath, { version = '0.5.0', abi = 2, capabilities = null, tracePath = null } = {}) {
   const caps = capabilities || [
     'responses',
     'responses_websocket',
@@ -748,10 +750,12 @@ const http = require('node:http')
 const isShared = process.argv[2] === '--shared'
 const cfgPath = isShared ? process.argv[3] : process.argv[2]
 const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+const tracePath = ${JSON.stringify(tracePath)}
 try { fs.unlinkSync(cfg.socket_path) } catch {}
 let registryState = 'empty'
 let revision = 1
 const accounts = new Map()
+const tombstones = new Map()
 const server = http.createServer((req, res) => {
   const chunks = []
   req.on('data', (c) => chunks.push(c))
@@ -803,8 +807,23 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ error: { code: 'generation_conflict', message: 'revision mismatch' } }))
         return
       }
+      const nextList = Array.isArray(body.accounts) ? body.accounts : []
+      for (const acc of nextList) {
+        if (Number(acc.env_generation || 0) <= (tombstones.get(acc.ref) || 0)) {
+          res.writeHead(409, { 'content-type': 'application/json', 'x-kin-upstream-sent': '0' })
+          res.end(JSON.stringify({ error: { code: 'stale_generation', message: 'stale generation' } }))
+          return
+        }
+      }
+      const nextRefs = new Set(nextList.map((acc) => acc.ref))
+      for (const [oldRef, oldAcc] of accounts.entries()) {
+        if (!nextRefs.has(oldRef)) {
+          const tomb = Math.max(tombstones.get(oldRef) || 0, Number(oldAcc?.env_generation || 0))
+          if (tomb >= 1) tombstones.set(oldRef, tomb)
+        }
+      }
       accounts.clear()
-      for (const acc of body.accounts || []) accounts.set(acc.ref, acc)
+      for (const acc of nextList) accounts.set(acc.ref, acc)
       registryState = 'ready'
       revision += 1
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -819,7 +838,24 @@ const server = http.createServer((req, res) => {
         return
       }
       const ref = decodeURIComponent(m[1])
+      if (tracePath) {
+        fs.appendFileSync(
+          tracePath,
+          JSON.stringify({
+            method: 'PUT',
+            ref,
+            env_generation: body.env_generation,
+            expected_env_generation: body.expected_env_generation,
+          }) + '\\n',
+        )
+      }
       const prev = accounts.get(ref)
+      const gen = Number(body.env_generation || 0)
+      if ((!prev && gen <= (tombstones.get(ref) || 0)) || (prev && gen <= Number(prev.env_generation || 0))) {
+        res.writeHead(409, { 'content-type': 'application/json', 'x-kin-upstream-sent': '0' })
+        res.end(JSON.stringify({ error: { code: 'stale_generation', message: 'stale generation' } }))
+        return
+      }
       const status = prev ? 200 : 201
       accounts.set(ref, body)
       revision += 1
@@ -829,10 +865,13 @@ const server = http.createServer((req, res) => {
     }
     if (m && req.method === 'DELETE') {
       const ref = decodeURIComponent(m[1])
+      const prev = accounts.get(ref)
+      const tomb = Math.max(tombstones.get(ref) || 0, Number(body.env_generation || 0), Number(prev?.env_generation || 0))
+      tombstones.set(ref, tomb)
       accounts.delete(ref)
       revision += 1
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, ref, tombstone_generation: body.env_generation, inflight: 0 }))
+      res.end(JSON.stringify({ ok: true, ref, tombstone_generation: tomb, inflight: 0 }))
       return
     }
     res.writeHead(404)
@@ -1117,4 +1156,93 @@ test('upsertSharedCodexAccount after writeCodexKernelConfig picks up proxy rebin
   assert.equal(updated.envGeneration, 2)
   assert.equal(updated.accountEnv.proxy_url, 'socks5h://127.0.0.1:56660')
   assert.equal(updated.accountEnv.device_id, id2)
+})
+
+test('ABI 2 shared tombstone: in-process floor prevents stale_generation, cold cache probes past tombstones, and daemon restart resets floor', async (t) => {
+  if (process.platform === 'win32') return t.skip('Unix domain sockets test runs on Linux/WSL')
+  resetCodexKernelSupervisorCachesForTests()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-tomb-'))
+  const bin = path.join(root, 'kin-codex-kernel')
+  const tracePath = path.join(root, 'put-trace.jsonl')
+  writeFakeSharedUdsKernel(bin, { version: '0.5.0', abi: 2, tracePath })
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin, KIN_CODEX_KERNEL_MODE: 'shared' })
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    resetCodexKernelSupervisorCachesForTests()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const vm = {
+    id: 'vm-tombstone',
+    platform: 'openai',
+    proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+  }
+
+  // 1. In-process upsert(1 -> 2 -> 3) -> remove -> upsert must succeed on the very first PUT at gen=4.
+  const u1 = await upsertSharedCodexAccount(vm, { projectRoot: root, timeoutMs: 3000 })
+  assert.equal(u1.ok, true)
+  assert.equal(u1.envGeneration, 1)
+  const u2 = await upsertSharedCodexAccount(vm, { projectRoot: root, force: true, timeoutMs: 3000 })
+  assert.equal(u2.ok, true)
+  assert.equal(u2.envGeneration, 2)
+  const u3 = await upsertSharedCodexAccount(vm, { projectRoot: root, force: true, timeoutMs: 3000 })
+  assert.equal(u3.ok, true)
+  assert.equal(u3.envGeneration, 3)
+
+  const del1 = await removeSharedCodexAccount(vm.id, { projectRoot: root })
+  assert.equal(del1.ok, true)
+  assert.equal(del1.tombstone_generation, 3)
+
+  fs.writeFileSync(tracePath, '')
+  const u4 = await upsertSharedCodexAccount(vm, { projectRoot: root, timeoutMs: 3000 })
+  assert.equal(u4.ok, true, `in-process re-upsert failed: ${JSON.stringify(u4)}`)
+  assert.equal(u4.envGeneration, 4)
+  const putsAfterRemove = fs
+    .readFileSync(tracePath, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+  assert.equal(putsAfterRemove.length, 1, 'in-process floor must avoid stale_generation retry round-trips')
+  assert.equal(putsAfterRemove[0].env_generation, 4)
+
+  // 2. In-process remove -> reconcileSharedCodexAccounts must advance past tombstone(4) to gen=5.
+  const del2 = await removeSharedCodexAccount(vm.id, { projectRoot: root })
+  assert.equal(del2.ok, true)
+  assert.equal(del2.tombstone_generation, 4)
+  const rec = await reconcileSharedCodexAccounts([vm], { projectRoot: root })
+  assert.equal(rec.ok, true, `reconcile past tombstone failed: ${JSON.stringify(rec)}`)
+  assert.equal(rec.generations[vm.id], 5)
+
+  // 3. Cold / detached daemon recovery: remove at gen=5, clear all supervisor caches while daemon stays alive.
+  const del3 = await removeSharedCodexAccount(vm.id, { projectRoot: root })
+  assert.equal(del3.ok, true)
+  assert.equal(del3.tombstone_generation, 5)
+  resetCodexKernelSupervisorCachesForTests()
+
+  const coldRec = await upsertSharedCodexAccount(vm, { projectRoot: root, timeoutMs: 3000 })
+  assert.equal(coldRec.ok, true, `cold recovery past tombstone=5 failed: ${JSON.stringify(coldRec)}`)
+  assert.ok(coldRec.envGeneration > 5, `expected envGeneration > 5, got ${coldRec.envGeneration}`)
+  assert.equal(getSharedCodexAccountGen(vm.id), coldRec.envGeneration)
+
+  // Also test high tombstone (300) invisible to GET /accounts.
+  const target = { mode: 'shared', socketPath: coldRec.socketPath, tokenPath: coldRec.tokenPath, token: coldRec.token }
+  const seed300 = await upsertCodexAccount(target, vm.id, { ...coldRec.accountEnv, env_generation: 300 })
+  assert.equal(seed300.ok, true)
+  const del300 = await deleteCodexAccount(target, vm.id, { env_generation: 300, force: true })
+  assert.equal(del300.ok, true)
+  assert.equal(del300.tombstone_generation, 300)
+  resetCodexKernelSupervisorCachesForTests()
+
+  const highRec = await upsertSharedCodexAccount(vm, { projectRoot: root, timeoutMs: 3000 })
+  assert.equal(highRec.ok, true, `cold recovery past high tombstone=300 failed: ${JSON.stringify(highRec)}`)
+  assert.ok(highRec.envGeneration > 300, `expected envGeneration > 300, got ${highRec.envGeneration}`)
+  assert.equal(getSharedCodexAccountGen(vm.id), highRec.envGeneration)
+
+  // 4. Stopping and restarting the shared daemon clears the floor for that socket and starts back at gen=1.
+  const stopped = await stopSharedCodexKernel({ projectRoot: root })
+  assert.equal(stopped.ok, true)
+  const fresh = await upsertSharedCodexAccount(vm, { projectRoot: root, timeoutMs: 3000 })
+  assert.equal(fresh.ok, true)
+  assert.equal(fresh.envGeneration, 1)
 })

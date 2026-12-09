@@ -67,6 +67,7 @@ const sharedEnsuring = new Map()
 const sharedStopping = new Map()
 const binSharedCapabilityCache = new Map()
 const sharedAccountState = new Map()
+const sharedAccountGenFloor = new Map()
 let activeSharedKey = null
 
 const supervisorStats = {
@@ -94,6 +95,7 @@ export function resetCodexKernelSupervisorCachesForTests() {
   latestSlotConfigMeta.clear()
   binSharedCapabilityCache.clear()
   sharedAccountState.clear()
+  sharedAccountGenFloor.clear()
   for (const state of sharedDaemons.values()) {
     state.cachedHealth = null
     state.cachedHealthAt = 0
@@ -749,6 +751,27 @@ function clearSharedAccountsForSocket(socketPath) {
   }
 }
 
+function recordSharedAccountGenFloor(socketPath, ref, gen) {
+  const n = Number(gen)
+  if (!socketPath || !ref || !Number.isSafeInteger(n) || n < 1) return
+  const key = `${socketPath}\0${ref}`
+  const prev = sharedAccountGenFloor.get(key) || 0
+  if (n > prev) sharedAccountGenFloor.set(key, n)
+}
+
+function getSharedAccountGenFloor(socketPath, ref) {
+  if (!socketPath || !ref) return 0
+  return sharedAccountGenFloor.get(`${socketPath}\0${ref}`) || 0
+}
+
+function clearSharedGenFloorsForSocket(socketPath) {
+  if (!socketPath) return
+  const prefix = `${socketPath}\0`
+  for (const key of [...sharedAccountGenFloor.keys()]) {
+    if (key.startsWith(prefix)) sharedAccountGenFloor.delete(key)
+  }
+}
+
 export function stopSharedCodexKernel(opts = {}) {
   const paths =
     opts.vmsDir || opts.projectRoot || opts.configPath || opts.socketPath
@@ -768,7 +791,10 @@ export function stopSharedCodexKernel(opts = {}) {
         state.cachedHealth = null
         state.cachedHealthAt = 0
       }
-      if (!fs.existsSync(paths.socketPath)) return { ok: true, stopped: false }
+      if (!fs.existsSync(paths.socketPath)) {
+        clearSharedGenFloorsForSocket(paths.socketPath)
+        return { ok: true, stopped: false }
+      }
       let token = state?.token || ''
       if (!token) {
         try {
@@ -776,10 +802,14 @@ export function stopSharedCodexKernel(opts = {}) {
         } catch {}
       }
       const health = await healthCodexKernel({ socketPath: paths.socketPath, token }, { timeoutMs: 500 })
-      if (health.code === 'ENOENT' || health.code === 'ECONNREFUSED') return { ok: true, stopped: false }
+      if (health.code === 'ENOENT' || health.code === 'ECONNREFUSED') {
+        clearSharedGenFloorsForSocket(paths.socketPath)
+        return { ok: true, stopped: false }
+      }
       if (isOverlap() || handoverRole() !== 'leader') return { ok: false, reason: 'controller_overlap' }
       const stopped = await stopDetachedKernel(paths, opts)
       if (stopped.ok) {
+        clearSharedGenFloorsForSocket(paths.socketPath)
         sharedDaemons.delete(key)
         if (activeSharedKey === key) activeSharedKey = null
       }
@@ -787,6 +817,7 @@ export function stopSharedCodexKernel(opts = {}) {
     }
     const gone = await finishCodexRecycle(child, paths.socketPath, opts)
     if (!gone.exited) return { ok: false, reason: 'recycle_timeout' }
+    clearSharedGenFloorsForSocket(paths.socketPath)
     sharedDaemons.delete(key)
     if (activeSharedKey === key) activeSharedKey = null
     return { ok: true, stopped: true }
@@ -962,6 +993,7 @@ async function ensureSharedCodexKernelOnce(
 
   clearCodexKernelSocketCache(paths.socketPath)
   clearSharedAccountsForSocket(paths.socketPath)
+  clearSharedGenFloorsForSocket(paths.socketPath)
 
   const child = spawn(bin, ['--shared', paths.configPath], {
     env: kernelEnv(),
@@ -976,6 +1008,7 @@ async function ensureSharedCodexKernelOnce(
       current.cachedHealth = null
       current.cachedHealthAt = 0
       clearSharedAccountsForSocket(paths.socketPath)
+      clearSharedGenFloorsForSocket(paths.socketPath)
     }
   })
 
@@ -1219,11 +1252,13 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
       const ref = String(vm.id).trim()
       const cached = sharedAccountState.get(ref)
       const kernelGen = kernelGens.get(ref) || 0
+      const floorGen = getSharedAccountGenFloor(shared.socketPath, ref)
       const baseGen = Math.max(cached?.envGeneration || 0, kernelGen)
-      const probe = buildSharedAccountEnv(projectRoot, vm, opts, Math.max(1, baseGen), baseGen)
+      const minGen = Math.max(baseGen, floorGen)
+      const probe = buildSharedAccountEnv(projectRoot, vm, opts, Math.max(1, minGen), baseGen)
       const unchanged =
         cached && cached.socketPath === shared.socketPath && sameAccountEnvContent(cached.accountEnv, probe.accountEnv)
-      const nextGen = unchanged && baseGen >= 1 ? baseGen : baseGen + 1
+      const nextGen = unchanged && baseGen >= 1 && baseGen >= floorGen ? baseGen : minGen + 1
       const { accountEnv, identity } = buildSharedAccountEnv(projectRoot, vm, opts, nextGen, baseGen)
       built.push({ ref, accountEnv, identity })
     }
@@ -1261,6 +1296,7 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
   clearSharedAccountsForSocket(shared.socketPath)
   const generations = {}
   for (const item of built) {
+    recordSharedAccountGenFloor(shared.socketPath, item.ref, item.accountEnv.env_generation)
     sharedAccountState.set(item.ref, {
       envGeneration: item.accountEnv.env_generation,
       accountEnv: item.accountEnv,
@@ -1368,6 +1404,7 @@ export async function upsertSharedCodexAccount(vm, opts = {}) {
   const cached = sharedAccountState.get(ref)
   const sameSocket = cached && cached.socketPath === shared.socketPath
   const prevGen = sameSocket ? cached.envGeneration : 0
+  const floorGen = getSharedAccountGenFloor(shared.socketPath, ref)
   const probe = buildSharedAccountEnv(projectRoot, vm, opts, Math.max(1, prevGen), prevGen)
 
   // Fast path: already registered on this live shared daemon with identical AccountEnv.
@@ -1400,13 +1437,14 @@ export async function upsertSharedCodexAccount(vm, opts = {}) {
         existingAccounts.push(entry.accountEnv)
       }
     }
-    const { accountEnv, identity } = buildSharedAccountEnv(projectRoot, vm, opts, Math.max(1, prevGen + 1), 0)
+    const { accountEnv, identity } = buildSharedAccountEnv(projectRoot, vm, opts, Math.max(prevGen, floorGen) + 1, 0)
     const ack = await reconcileCodexAccounts(
       target,
       { accounts: [...existingAccounts, accountEnv] },
       { timeoutMs: opts.timeoutMs ?? 10_000 },
     )
     if (!ack.ok) return ack
+    recordSharedAccountGenFloor(shared.socketPath, ref, accountEnv.env_generation)
     sharedAccountState.set(ref, {
       envGeneration: accountEnv.env_generation,
       accountEnv,
@@ -1438,7 +1476,7 @@ export async function upsertSharedCodexAccount(vm, opts = {}) {
     }
   }
 
-  const nextGen = prevGen + 1
+  const nextGen = Math.max(prevGen, floorGen) + 1
   let { accountEnv, identity } = buildSharedAccountEnv(projectRoot, vm, opts, nextGen, prevGen)
   let putRes = await upsertCodexAccount(target, ref, accountEnv, { timeoutMs: opts.timeoutMs ?? 5000 })
 
@@ -1465,21 +1503,37 @@ export async function upsertSharedCodexAccount(vm, opts = {}) {
     putRes.status === 409 &&
     (putRes.code === 'generation_conflict' || putRes.code === 'stale_generation')
   ) {
-    // Adopted a detached shared daemon whose registry already holds a higher generation for this ref.
+    // Adopted a detached shared daemon whose registry holds a higher generation or tombstone for this ref.
     const listed = await listSharedCodexAccounts(target, { timeoutMs: opts.timeoutMs ?? 5000 })
     const row = listed.ok ? listed.accounts?.find((a) => a.ref === ref) : null
-    const kernelGen = Number(row?.env_generation || 0)
-    const bumpedGen = Math.max(kernelGen, nextGen) + 1
-    const rebuilt = buildSharedAccountEnv(projectRoot, vm, opts, bumpedGen, kernelGen)
-    accountEnv = rebuilt.accountEnv
-    identity = rebuilt.identity
-    putRes = await upsertCodexAccount(target, ref, accountEnv, { timeoutMs: opts.timeoutMs ?? 5000 })
+    if (row) {
+      const kernelGen = Number(row.env_generation || 0)
+      const bumpedGen = Math.max(kernelGen, nextGen, floorGen) + 1
+      const rebuilt = buildSharedAccountEnv(projectRoot, vm, opts, bumpedGen, kernelGen)
+      accountEnv = rebuilt.accountEnv
+      identity = rebuilt.identity
+      putRes = await upsertCodexAccount(target, ref, accountEnv, { timeoutMs: opts.timeoutMs ?? 5000 })
+    } else {
+      // Tombstoned refs are absent from GET /accounts and 409 omits the tombstone generation; probe past it.
+      let lastAttempt = accountEnv.env_generation
+      const targets = [lastAttempt + 1, lastAttempt + 3, lastAttempt + 15, lastAttempt + 255, Date.now()]
+      for (const targetGen of targets) {
+        const candidateGen = Math.max(lastAttempt + 1, targetGen)
+        const rebuilt = buildSharedAccountEnv(projectRoot, vm, opts, candidateGen, 0)
+        accountEnv = rebuilt.accountEnv
+        identity = rebuilt.identity
+        putRes = await upsertCodexAccount(target, ref, accountEnv, { timeoutMs: opts.timeoutMs ?? 5000 })
+        lastAttempt = candidateGen
+        if (putRes.ok || putRes.status !== 409 || putRes.code !== 'stale_generation') break
+      }
+    }
   }
 
   if (!putRes.ok) return putRes
 
   const finalGen = Number(putRes.env_generation || accountEnv.env_generation)
   accountEnv.env_generation = finalGen
+  recordSharedAccountGenFloor(shared.socketPath, ref, finalGen)
   sharedAccountState.set(ref, {
     envGeneration: finalGen,
     accountEnv,
@@ -1532,11 +1586,15 @@ export async function removeSharedCodexAccount(vmIdOrVm, opts = {}) {
     const row = listed.ok ? listed.accounts?.find((a) => a.ref === ref) : null
     envGeneration = Number(row?.env_generation || 1)
   }
+  recordSharedAccountGenFloor(socketPath, ref, envGeneration)
   const res = await deleteCodexAccount(target, ref, {
     env_generation: envGeneration,
     force: opts.force !== false,
     timeoutMs: opts.timeoutMs ?? 5000,
   })
+  if (res?.tombstone_generation != null) {
+    recordSharedAccountGenFloor(socketPath, ref, res.tombstone_generation)
+  }
   return { ...res, removed: res.ok }
 }
 
@@ -1872,5 +1930,6 @@ export function stopAllCodexKernels() {
     sharedDaemons.delete(key)
   }
   sharedAccountState.clear()
+  sharedAccountGenFloor.clear()
   activeSharedKey = null
 }
