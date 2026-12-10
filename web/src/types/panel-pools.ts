@@ -23,7 +23,7 @@ export type UnavailableReason =
 export type MainPoolStrategy = 'balanced' | 'fill' | 'cache_first'
 
 export type PoolRole =
-  'primary' | 'standard' | 'overflow' | 'downgrade' | 'dedicated'
+  'primary' | 'standard' | 'overflow' | 'downgrade' | 'dedicated' | 'image_only'
 
 export type IntraTierStrategy =
   'balanced' | 'fill' | 'cache_first' | 'ordered' | 'least_inflight_swrr'

@@ -640,7 +640,9 @@ export function PoolStickyTab({
           <div className='grid gap-3 sm:grid-cols-2'>
             <div className='space-y-1.5'>
               <Label htmlFor='pool-fallback-select' className='text-xs'>
-                Fallback 降级目标池（最大链深 3，自动判环）
+                {pool.pool_role === 'image_only'
+                  ? '生图池零成员时借用的普通池'
+                  : 'Fallback 降级目标池（最大链深 3，自动判环）'}
               </Label>
               <Select
                 value={fallbackPoolId || '__none__'}
@@ -657,7 +659,13 @@ export function PoolStickyTab({
                 <SelectContent>
                   <SelectItem value='__none__'>不配置 Fallback</SelectItem>
                   {allPools
-                    .filter((p) => p.id !== pool.id)
+                    .filter(
+                      (p) =>
+                        p.id !== pool.id &&
+                        (pool.pool_role !== 'image_only' ||
+                          (p.pool_role !== 'image_only' &&
+                            ['mixed', 'openai'].includes(p.provider_scope)))
+                    )
                     .map((p) => (
                       <SelectItem key={p.id} value={p.id}>
                         {p.name} ({p.provider_scope} · {p.system_prompt_mode})

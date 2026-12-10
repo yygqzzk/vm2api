@@ -98,6 +98,7 @@ export const POOL_ROLE_LABELS: Record<PoolRole, string> = {
   overflow: '溢出备用',
   downgrade: 'JEV 降级',
   dedicated: '专享池',
+  image_only: '生图专用',
 }
 
 export const SYSTEM_PROMPT_MODE_LABELS: Record<SystemPromptMode, string> = {

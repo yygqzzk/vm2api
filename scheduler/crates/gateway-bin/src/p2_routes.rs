@@ -1789,12 +1789,27 @@ pub async fn handle_models_route(
         .map(|v| models_from_policy_setting(&v, "anthropic", "claude", "model-policy"))
         .filter(|v| !v.is_empty())
         .unwrap_or_else(default_claude_seed_models);
-    let gpt_models = gpt_setting
-        .ok()
-        .flatten()
-        .map(|v| models_from_policy_setting(&v, "openai", "codex", "gpt-model-policy"))
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(default_gpt_seed_models);
+    let gpt_setting = gpt_setting.ok().flatten();
+    let image_pool = bound_pool.filter(|p| p.pool_role == scheduler_proto::PoolRole::ImageOnly);
+    let gpt_models = if image_pool.is_some() {
+        default_gpt_seed_models()
+            .into_iter()
+            .filter(|m| {
+                let id = m["id"].as_str().unwrap_or("");
+                scheduler_proto::is_gpt_image_model(id)
+                    && gpt_setting
+                        .as_ref()
+                        .and_then(|s| s["image_tools"][id]["enabled"].as_bool())
+                        != Some(false)
+            })
+            .collect()
+    } else {
+        gpt_setting
+            .as_ref()
+            .map(|v| models_from_policy_setting(&v, "openai", "codex", "gpt-model-policy"))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(default_gpt_seed_models)
+    };
     let gemini_models = gemini_setting
         .ok()
         .flatten()
@@ -1891,15 +1906,34 @@ pub async fn handle_models_route(
     // 2. Pool-bound member model filtering (`filterModelsForPoolAccess`)
     if pool_bound {
         if let Some(pool) = bound_pool {
-            let member_nodes: Vec<&scheduler_proto::BackendNodeConfig> = pool
-                .members
+            let mut member_pool = Some(pool);
+            let mut external = false;
+            if image_pool.is_some() {
+                catalog.retain(|item| {
+                    item["id"]
+                        .as_str()
+                        .is_some_and(scheduler_proto::is_gpt_image_model)
+                });
+                if pool.members.is_empty() {
+                    external = pool.fallback_pool_id.is_none();
+                    member_pool = pool.fallback_pool_id.as_ref().and_then(|id| {
+                        let (mode, _, grants) = api_key.resolve_scheduler_pool_scope(&pool.id);
+                        snap.get_pool(id).filter(|p| {
+                            p.enabled
+                                && p.pool_role != scheduler_proto::PoolRole::ImageOnly
+                                && (mode != PoolBindingMode::StrictPool || grants.contains(id))
+                        })
+                    });
+                }
+            }
+            let member_nodes: Vec<&scheduler_proto::BackendNodeConfig> = member_pool
+                .map(|p| p.members.as_slice())
+                .unwrap_or_default()
                 .iter()
                 .filter(|m| m.enabled)
                 .filter_map(|m| snap.raw.nodes.iter().find(|n| n.node_key == m.node_key))
                 .collect();
-            if member_nodes.is_empty() {
-                catalog.clear();
-            } else {
+            if !external {
                 catalog.retain(|item| {
                     item.get("id").and_then(Value::as_str).is_some_and(|id| {
                         member_nodes.iter().any(|node| node_serves_model(node, id))
@@ -3338,7 +3372,7 @@ fn build_action_acquire_request(
             pool_binding_mode,
             default_pool_id,
             allowed_pool_ids,
-            allowed_models: api_key.allowed_models.clone(),
+            allowed_models: api_key.effective_scheduler_allowed_models(model),
             owner_id: owner_id_opt,
             strict_tenant_only: owner_strict,
             allowed_node_keys,
@@ -3372,7 +3406,11 @@ fn build_action_acquire_request(
 
 fn schedule_error_to_response(err: ScheduleError) -> Response {
     let status = err.http_status_code();
-    let (code_str, details_json) = summarize_schedule_error(&err);
+    let (code_str, details_json) = if matches!(err, ScheduleError::ImagePoolEmpty) {
+        (err.code().as_str().to_owned(), None)
+    } else {
+        summarize_schedule_error(&err)
+    };
     let body = json!({
         "error": {
             "type": if status == 403 { "permission_error" } else if status == 429 { "rate_limit_error" } else if status >= 500 { "api_error" } else { "invalid_request_error" },
@@ -3858,7 +3896,16 @@ async fn execute_codex_account_op_with_failover(
                     ));
                     acq
                 }
-                Err(sched_err) => return Err(schedule_error_to_response(sched_err)),
+                Err(sched_err) => {
+                    let can_borrow =
+                        attempt_idx == 1 && matches!(sched_err, ScheduleError::ImagePoolEmpty);
+                    let mut resp = schedule_error_to_response(sched_err);
+                    if can_borrow {
+                        resp.headers_mut()
+                            .insert("x-vm2api-retry", HeaderValue::from_static("next-channel"));
+                    }
+                    return Err(resp);
+                }
             }
         };
 
@@ -4761,7 +4808,13 @@ async fn handle_images_inner(
         .resolve_requested_pool_id(requested_pool_hdr.as_deref())
         .unwrap_or_else(|| CompactString::const_new("__virtual_codex__"));
     let pool_cfg = snap.raw.pools.iter().find(|p| p.id == effective_pool_id);
-    let has_fallback_pool = pool_cfg.is_some_and(|p| p.fallback_pool_id.is_some());
+    let has_fallback_pool = pool_cfg.is_some_and(|p| {
+        if p.pool_role == scheduler_proto::PoolRole::ImageOnly {
+            p.members.is_empty()
+        } else {
+            p.fallback_pool_id.is_some()
+        }
+    });
 
     for node in snap
         .raw

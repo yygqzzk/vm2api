@@ -5987,3 +5987,149 @@ async fn idle_first_exemption_learns_machine_id_when_a_known_session_is_seen_aga
     assert_eq!(s5_other_machine.selected_node.node_key, "claude_vm:vm2");
     release_ok(&eng, &s5_other_machine.lease_id);
 }
+
+#[tokio::test]
+async fn image_pool_borrows_only_while_empty_and_isolates_global_pins() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let slot = |id: &str| member_cfg(&format!("codex_vm:{id}"), NodeType::CodexVm, id, 0);
+    let pool = |id: &str, members: Vec<PoolMemberConfig>| PoolConfig {
+        id: id.into(),
+        members,
+        queue_wait_ms: 0,
+        ..Default::default()
+    };
+    let mut snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![
+            PoolConfig {
+                pool_role: PoolRole::ImageOnly,
+                fallback_pool_id: Some("ordinary".into()),
+                ..pool("image", vec![])
+            },
+            pool("ordinary", vec![slot("normal")]),
+            pool("__virtual_codex__", vec![slot("reduced")]),
+        ],
+        nodes: ["reduced", "normal"]
+            .iter()
+            .map(|id| {
+                node_cfg(
+                    &format!("codex_vm:{id}"),
+                    NodeType::CodexVm,
+                    id,
+                    Provider::Openai,
+                    5,
+                    1,
+                    1,
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap.clone(),
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+    let mut image = base_req(
+        "borrow",
+        "image",
+        "gpt-image-2",
+        ModelFamily::Openai,
+        "same-session",
+        None,
+    );
+    image.protocol = "openai.images".into();
+    image.no_queue = true;
+    assert_eq!(
+        eng.acquire(image.clone()).await.unwrap_err().code(),
+        ErrorCode::PoolForbidden
+    );
+    image.api_key_scope.allowed_pool_ids.push("ordinary".into());
+    let borrowed = eng.acquire(image.clone()).await.unwrap();
+    assert_eq!(borrowed.selected_node.node_id, "normal");
+    assert!(
+        eng.commit(CommitRequest {
+            lease_id: borrowed.lease_id.clone()
+        })
+        .committed
+    );
+    release_ok(&eng, &borrowed.lease_id);
+
+    let mut text = base_req(
+        "text",
+        "__virtual_codex__",
+        "gpt-5.4",
+        ModelFamily::Openai,
+        "text-session",
+        None,
+    );
+    text.no_queue = true;
+    let old = eng.acquire(text.clone()).await.unwrap();
+    assert!(
+        eng.commit(CommitRequest {
+            lease_id: old.lease_id.clone()
+        })
+        .committed
+    );
+    release_ok(&eng, &old.lease_id);
+    snap.pools[0].members.push(slot("reduced"));
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: snap.clone(),
+    });
+    text.request_id = "text-after-transfer".into();
+    assert!(eng.acquire(text.clone()).await.is_err());
+    text.pin_node_key = Some("codex_vm:reduced".into());
+    text.is_admin_diagnostic = true;
+    assert!(eng.acquire(text.clone()).await.is_err());
+    text.protocol = "vm2api.slot-test".into();
+    let probe = eng.acquire(text.clone()).await.unwrap();
+    assert_eq!(probe.selected_node.node_id, "reduced");
+    release_ok(&eng, &probe.lease_id);
+    image.request_id = "after-transfer".into();
+    let own = eng.acquire(image.clone()).await.unwrap();
+    assert_eq!(own.selected_node.node_id, "reduced");
+    image.request_id = "busy".into();
+    image.session_id = "other".into();
+    assert!(eng.acquire(image.clone()).await.is_err());
+    release_ok(&eng, &own.lease_id);
+
+    snap.pools[0].members[0].enabled = false;
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 3,
+        config_snapshot: snap.clone(),
+    });
+    assert_eq!(
+        eng.acquire(image.clone()).await.unwrap_err().code(),
+        ErrorCode::PoolUnavailable
+    );
+    snap.pools[0].members.clear();
+    snap.pools[0].fallback_pool_id = None;
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 4,
+        config_snapshot: snap,
+    });
+    assert_eq!(
+        eng.acquire(image.clone()).await.unwrap_err().code(),
+        ErrorCode::ImagePoolEmpty
+    );
+    image.protocol = "openai.responses".into();
+    assert_eq!(
+        eng.acquire(image).await.unwrap_err().code(),
+        ErrorCode::PoolForbidden
+    );
+    text.protocol = "openai.responses".into();
+    text.is_admin_diagnostic = false;
+    text.pin_node_key = None;
+    text.request_id = "restored".into();
+    assert_eq!(
+        eng.acquire(text).await.unwrap().selected_node.node_id,
+        "reduced"
+    );
+}

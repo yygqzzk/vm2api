@@ -10,6 +10,7 @@ pub enum ErrorCode {
     SchedulerNotBootstrapped,
     ConfigVersionTimeout,
     PoolUnavailable,
+    ImagePoolEmpty,
     PoolForbidden,
     Forbidden,
     StandbyDrainForbidden,
@@ -35,6 +36,7 @@ impl ErrorCode {
             Self::SchedulerNotBootstrapped => "scheduler_not_bootstrapped",
             Self::ConfigVersionTimeout => "config_version_timeout",
             Self::PoolUnavailable => "pool_unavailable",
+            Self::ImagePoolEmpty => "image_pool_empty",
             Self::PoolForbidden => "pool_forbidden",
             Self::Forbidden => "forbidden",
             Self::StandbyDrainForbidden => "standby_drain_forbidden",
@@ -72,6 +74,7 @@ impl ErrorCode {
             Self::SchedulerNotBootstrapped
             | Self::ConfigVersionTimeout
             | Self::NodeBusy
+            | Self::ImagePoolEmpty
             | Self::PoolExhausted => 503,
             Self::InternalError => 500,
         }
@@ -108,6 +111,7 @@ pub enum ScheduleError {
     },
     BadRequest(String),
     PoolUnavailable(String),
+    ImagePoolEmpty,
     PoolForbidden(String),
     Forbidden(String),
     StandbyDrainForbidden,
@@ -149,6 +153,7 @@ impl ScheduleError {
             Self::ConfigVersionTimeout { .. } => ErrorCode::ConfigVersionTimeout,
             Self::BadRequest(_) => ErrorCode::BadRequest,
             Self::PoolUnavailable(_) => ErrorCode::PoolUnavailable,
+            Self::ImagePoolEmpty => ErrorCode::ImagePoolEmpty,
             Self::PoolForbidden(_) => ErrorCode::PoolForbidden,
             Self::Forbidden(_) => ErrorCode::Forbidden,
             Self::StandbyDrainForbidden => ErrorCode::StandbyDrainForbidden,
@@ -243,6 +248,7 @@ impl fmt::Display for ScheduleError {
                     "timed out waiting for config_version >= {requested} (current={current})"
                 )
             }
+            Self::ImagePoolEmpty => write!(f, "生图池当前没有成员"),
             Self::BadRequest(m)
             | Self::PoolUnavailable(m)
             | Self::PoolForbidden(m)

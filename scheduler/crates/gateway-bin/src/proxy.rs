@@ -1830,11 +1830,24 @@ async fn handle_unified_http_inner(
 
     // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
     // even before API-key/inbound-gate evaluation on non-owned families.
-    if !state.dataplane_platforms.all_enabled() {
-        let mut model_probe = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
+    let check_image_turn = matches!(
+        endpoint_kind,
+        InboundEndpointKind::OpenAiChatCompletions | InboundEndpointKind::OpenAiResponsesHttp
+    ) && dp.engine.config_snapshot().has_image_only_pools();
+    if check_image_turn || !state.dataplane_platforms.all_enabled() {
+        #[derive(serde::Deserialize)]
+        struct ModelProbe {
+            model: Option<String>,
+        }
+        let mut model_probe = serde_json::from_slice::<ModelProbe>(&plain_bytes)
             .ok()
-            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_owned))
+            .and_then(|v| v.model)
             .unwrap_or_default();
+        if check_image_turn && scheduler_proto::is_gpt_image_model(&model_probe) {
+            // Hosted Node translates explicit image-model chat/Responses turns to the Images protocol.
+            let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
+            return mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await);
+        }
         if model_probe.trim().is_empty() {
             if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
                 let (parser, _, _) =

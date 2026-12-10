@@ -396,6 +396,21 @@ pub struct AcquireRequest {
     pub bypass_model_group_quota: bool,
 }
 
+impl AcquireRequest {
+    pub fn is_image_generation(&self) -> bool {
+        self.protocol == "openai.images"
+            && self.model_family == ModelFamily::Openai
+            && (self.model.is_empty() || is_gpt_image_model(&self.model))
+    }
+}
+
+pub fn is_gpt_image_model(model: &str) -> bool {
+    let id = model.trim().rsplit('/').next().unwrap_or("");
+    id.get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("gpt-image-"))
+        && id.len() > 10
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SelectedNodeInfo {
     pub node_key: NodeKey,

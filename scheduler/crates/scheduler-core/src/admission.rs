@@ -1572,6 +1572,18 @@ pub fn filter_members_detailed<'a>(
             continue;
         }
 
+        if !snap.image_pool_allows_node(pool, req, &member.node_key) {
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: member.node_key.clone(),
+                    reason: ExcludeReason::CapabilityMismatch,
+                    detail: "image-only pool membership".into(),
+                });
+            }
+            continue;
+        }
+
         // Legacy per-node allowlist intersection
         if !req.api_key_scope.allowed_node_keys.is_empty()
             && !req.api_key_scope.allowed_node_keys.contains(&node.node_key)

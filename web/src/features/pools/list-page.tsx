@@ -458,6 +458,7 @@ export function PoolsListPage() {
                     'overflow',
                     'downgrade',
                     'dedicated',
+                    'image_only',
                   ] as const
                 ).map((role) => (
                   <SelectItem key={role} value={role}>

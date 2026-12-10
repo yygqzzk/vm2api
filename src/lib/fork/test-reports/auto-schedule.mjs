@@ -163,7 +163,18 @@ export class TestAutoSchedule {
     if (!policy.pause_on.includes('error') && !hasRule) return '请先启用内容判定规则，才能按待定或内容不通过停调'
     if (policy.action_mode === 'move_pool') {
       const { pools } = layout ?? readPoolLayout(this.settings.db, [])
-      return targetProblem(pools.get(policy.degraded_pool_id), this.vm(id))
+      const target = pools.get(policy.degraded_pool_id)
+      if (
+        target?.pool_role === 'image_only' &&
+        (!hasRule ||
+          policy.pause_on.length !== 1 ||
+          policy.pause_on[0] !== 'fail' ||
+          policy.pause_after !== 1 ||
+          !policy.resume_enabled ||
+          policy.resume_after !== 1)
+      )
+        return '生图专用池需要启用内容判定，并设置一次内容不通过移入、一次通过恢复'
+      return targetProblem(target, this.vm(id))
     }
     return null
   }
@@ -315,6 +326,8 @@ export class TestAutoSchedule {
     const layout = policy.action_mode === 'move_pool' ? readPoolLayout(this.settings.db, [record.vm_id]) : undefined
     if (this.blocked(record.vm_id, policy, layout)) return ignored('not_ready')
     if (record.id <= (state.last_report_id || 0) || record.run_id === state.last_run_id) return ignored('duplicate')
+    if (layout?.pools.get(policy.degraded_pool_id)?.pool_role === 'image_only' && !record.rule?.enabled)
+      return ignored('not_ready')
     const outcome = reportOutcome(record)
     let action = null
     let threshold = null

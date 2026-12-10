@@ -581,8 +581,13 @@ export function createRespond(cfg, options = {}) {
     if (res._kinRequestId) {
       headers['x-request-id'] = res._kinRequestId
       if (status >= 400) {
-        headers[GATEWAY_RETRY_HEADER] = res._kinGatewayRetry || 'never'
-        if (status === 429 && headers[GATEWAY_RETRY_HEADER] === 'never' && res._kinExternalFallback) {
+        headers[GATEWAY_RETRY_HEADER] = res._kinImagePoolRetry || res._kinGatewayRetry || 'never'
+        if (
+          status === 429 &&
+          headers[GATEWAY_RETRY_HEADER] === 'never' &&
+          res._kinExternalFallback &&
+          !res._kinImagePoolRetry
+        ) {
           headers['x-vm2api-fallback'] = 'non-vm-channel'
         }
       }

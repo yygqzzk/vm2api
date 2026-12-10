@@ -8,7 +8,9 @@ import path from 'node:path'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createRespond } from '../../src/lib/http/respond.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
-import { closeDatabase } from '../../src/lib/db/database.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
+import { closeDatabase, getDb } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
@@ -52,7 +54,7 @@ afterEach(() => {
 })
 
 /** Real HTTP server around handleProtocol; `upstream(url, body)` answers the Codex Images call. */
-async function serve(upstream) {
+async function serve(upstream, { key, schedulerRuntime } = {}) {
   const cfg = { rewrite: { enabled: false } }
   const respond = createRespond(cfg)
   const calls = []
@@ -63,6 +65,7 @@ async function serve(upstream) {
     readBody: respond.readBody,
     requireAuth: (req) => {
       req.apiKeyKind = 'managed'
+      req.apiKeyRecord = key
       return true
     },
     cfg: {
@@ -78,7 +81,8 @@ async function serve(upstream) {
     stats: { errors: 0, requests: 0, by_route: {} },
     groupsRepo: { rateMultiplier: () => 1 },
     routingConfig: {},
-    schedulerRuntime: createMockSchedulerRuntime({ projectRoot: root }),
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    schedulerRuntime: schedulerRuntime ?? createMockSchedulerRuntime({ projectRoot: root }),
     codexOps: {
       fetchImpl: async (url, init) => {
         const body = JSON.parse(init.body)
@@ -101,7 +105,12 @@ async function serve(upstream) {
     const text = await res.text()
     // The log row is written on 'finish', which can land just after the client reads the body.
     await new Promise((resolve) => setImmediate(resolve))
-    return { status: res.status, type: res.headers.get('content-type') || '', text }
+    return {
+      status: res.status,
+      type: res.headers.get('content-type') || '',
+      retry: res.headers.get('x-vm2api-retry'),
+      text,
+    }
   }
   return { post, calls, rows, close: () => new Promise((resolve) => server.close(resolve)) }
 }
@@ -296,4 +305,41 @@ test('gpt-image-2.6-flare and sunburst generate image through chat and responses
   } finally {
     await live.close()
   }
+})
+
+test('HTTP image channels signal external fallback only on first admission to a zero-member pool', async (t) => {
+  const repo = new SchedulerPoolsRepo(getDb())
+  const pool = repo.insert({ name: 'Images', pool_role: 'image_only', provider_scope: 'openai' })
+  let schedulerError = 'image_pool_empty'
+  let acquisitions = 0
+  const live = await serve(() => assert.fail('no dispatched request expected'), {
+    key: { id: 'image-key', pool_binding_mode: 'strict_pool', default_pool_id: pool.id },
+    schedulerRuntime: {
+      acquireNode: async (req) => {
+        assert.equal(req.originPoolId, pool.id)
+        assert.equal(req.protocol, 'openai.images')
+        acquisitions++
+        throw new SchedulerApiError({ code: schedulerError, status: 503, message: schedulerError })
+      },
+    },
+  })
+  t.after(live.close)
+  const body = { model: 'gpt-image-2', input: 'a cat' }
+  const text = await live.post('/v1/responses', { model: 'gpt-5.4', input: 'chat' })
+  assert.equal(text.status, 403)
+  assert.equal(text.retry, 'never')
+  assert.equal(acquisitions, 0)
+  const empty = await live.post('/v1/responses', body)
+  assert.equal(empty.status, 503)
+  assert.equal(empty.retry, 'next-channel')
+  assert.equal(JSON.parse(empty.text).error.code, 'image_pool_empty')
+
+  repo.setMembers(pool.id, [{ node_id: 'vm-a', node_type: 'codex_vm' }])
+  schedulerError = 'pool_exhausted'
+  const busy = await live.post('/v1/chat/completions', {
+    model: body.model,
+    messages: [{ role: 'user', content: body.input }],
+  })
+  assert.equal(busy.retry, 'never')
+  assert.equal(acquisitions, 2)
 })

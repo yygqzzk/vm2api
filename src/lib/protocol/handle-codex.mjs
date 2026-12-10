@@ -84,6 +84,7 @@ import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
+import { takeImagePoolTest } from '../fork/test-reports/image-pool-test.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
 import { isImageToolModelEnabled } from './gpt-model-policy.mjs'
 import { sessionIdForLog } from './log-fields.mjs'
@@ -1433,7 +1434,10 @@ export async function handleCodexProtocol({
     nodeTypes: ['codex_vm'],
     model: String(converted.body?.model || ''),
     modelFamily: 'openai',
-    protocol: protocol || 'openai.responses',
+    protocol:
+      preCheck.pin && takeImagePoolTest(preCheck.pin, req.headers?.['session-id'])
+        ? 'vm2api.slot-test'
+        : protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
     sessionId: resolvedAcquireSessionId,
     legacySessionId: !callerSession && effectiveIdentity?.legacySessionId ? effectiveIdentity.legacySessionId : null,
@@ -3142,7 +3146,11 @@ export async function handleCodexImages({
 
   const effectivePoolAccess = poolAccess || req?._poolAccess || null
   const isImageManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
-  const hasFallbackPool = Boolean(isImageManagedPool && effectivePoolAccess?.effectivePool?.fallback_pool_id)
+  const hasFallbackPool = Boolean(
+    isImageManagedPool &&
+      effectivePoolAccess.originPool?.pool_role !== 'image_only' &&
+      effectivePoolAccess.effectivePool?.fallback_pool_id,
+  )
   const excludedNodeKeys = new Set()
   let usable = 0
   let freeExcluded = 0
@@ -3214,6 +3222,8 @@ export async function handleCodexImages({
     model: model || '',
     modelFamily: 'openai',
     protocol: 'openai.images',
+    jevDowngradePoolId:
+      effectivePoolAccess?.originPool?.pool_role === 'image_only' ? logBag.jev_downgrade_pool_id : undefined,
     sessionId: imageTurnId ? deterministicUuidFromSeed(`codex-image-turn:${imageTurnId}`) : crypto.randomUUID(),
     isEphemeralProbe: !imageTurnId,
     noQueue: !queueAllowedByHeaders(req.headers),
@@ -3248,7 +3258,12 @@ export async function handleCodexImages({
         logBag.final_state = 'cancelled'
         return
       }
-      res._kinGatewayRetry = preCheck.pin ? 'never' : poolAdmissionRetry(formatSchedulerError(err).code)
+      const code = formatSchedulerError(err).code
+      if (code === 'image_pool_empty') {
+        res._kinImagePoolRetry = 'next-channel'
+        return reject(503, 'api_error', code, '生图池当前没有成员')
+      }
+      res._kinGatewayRetry = preCheck.pin ? 'never' : poolAdmissionRetry(code)
       return respondCodexSchedulerError({ res, json, stats, logBag, err })
     }
     activeLeaseId = acquired.lease_id

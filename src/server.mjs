@@ -124,6 +124,7 @@ import { collectOperationalSnapshot } from './lib/admin/notify/snapshot.mjs'
 import { NotifyAuditRepo } from './lib/db/repos/notify-audit-repo.mjs'
 import { localDisk, localDisks } from './lib/cluster/local-status.mjs'
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
+import { withImagePoolTest } from './lib/fork/test-reports/image-pool-test.mjs'
 import { resolveSelfLoopbackBaseUrl, runVmTestChat } from './lib/admin/vm-test-chat.mjs'
 import { VmTestScheduleRunner } from './lib/admin/vm-test-schedule.mjs'
 import { TestReports } from './lib/fork/test-reports/store.mjs'
@@ -1090,15 +1091,24 @@ healthMonitor = createHealthProbeMonitor({
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
     }),
 })
-const runScheduledTestChat = (vmId, params) =>
-  runVmTestChat({
-    projectRoot: cfg.paths.project,
-    vmId,
-    ...params,
-    baseUrl: resolveSelfLoopbackBaseUrl(cfg),
-    apiKey: cfg.api_key,
-    accountQuota,
-  })
+const runScheduledTestChat = (vmId, params) => {
+  const run = (baseUrl, sessionId) =>
+    runVmTestChat({
+      projectRoot: cfg.paths.project,
+      vmId,
+      ...params,
+      baseUrl,
+      sessionId: sessionId ?? params.sessionId,
+      apiKey: cfg.api_key,
+      accountQuota,
+    })
+  const imageMember = getDb()
+    .prepare(`SELECT 1 FROM scheduler_pool_members m JOIN scheduler_pools p ON p.id = m.pool_id
+    WHERE m.node_type = 'codex_vm' AND m.node_id = ? AND p.pool_role = 'image_only' LIMIT 1`)
+    .get(vmId)
+  if (imageMember) return withImagePoolTest(vmId, (sessionId) => run(resolveSelfLoopbackBaseUrl(cfg, {}), sessionId))
+  return run(resolveSelfLoopbackBaseUrl(cfg))
+}
 
 const checkTestAdmission = (vm, model = null, now = Date.now(), opts = {}) => {
   const rawFull = getVm(cfg.paths.project, vm?.id)
@@ -2937,6 +2947,7 @@ const server = http.createServer(async (req, res) => {
       const modelVms = listVms(cfg.paths.project)
       const modelApiEndpoints = apiEndpointStore.listRaw()
       const modelPoolAccess = resolvePoolAccessForKey({
+        catalogOnly: true,
         key: req.apiKeyRecord || null,
         apiKeyKind: req.apiKeyKind || null,
         requestedPoolId: requestedPoolIdFromHeaders(req.headers),

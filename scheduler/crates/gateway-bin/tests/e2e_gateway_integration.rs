@@ -6974,8 +6974,16 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     )
     .unwrap();
 
-    // 1) Mock Node `:8788` for platform-disabled fallback assertion (`codex=false` / `gemini=false`)
+    // Mock hosted Node also owns explicit image-model Chat and Responses translation.
     let mock_node = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|| async { Json(json!({"via":"image-turn"})) }),
+        )
+        .route(
+            "/v1/responses",
+            post(|| async { Json(json!({"via":"image-turn"})) }),
+        )
         .route(
             "/v1/alpha/search",
             post(|| async { (StatusCode::OK, Json(json!({ "via": "node-fallback" }))) }),
@@ -7128,6 +7136,8 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     let raw_rpm1 = "sk-p2-act-rpm1";
     seed_e2e_pg(&pg.pool, raw_all, "http://127.0.0.1:1").await;
     let secret = resolve_api_key_hash_secret(None);
+    let raw_image = "sk-p2-image-pool";
+    let h_image = hmac_sha256_hex(secret.as_bytes(), raw_image.as_bytes());
     let h_ant = hmac_sha256_hex(secret.as_bytes(), raw_ant.as_bytes());
     let h_free = hmac_sha256_hex(secret.as_bytes(), raw_free_only.as_bytes());
     let h_rpm1 = hmac_sha256_hex(secret.as_bytes(), raw_rpm1.as_bytes());
@@ -7137,6 +7147,8 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
             .batch_execute("DELETE FROM api_key_pool_bindings;")
             .await
             .unwrap();
+        client.execute("INSERT INTO api_keys (id,name,key,key_hash,status,category,group_type) VALUES ('ak_img','images','img',$1,'active','oauth','openai')", &[&h_image]).await.unwrap();
+        client.execute("INSERT INTO api_key_pool_bindings (api_key_id,pool_id,is_default) VALUES ('ak_img','images',1)", &[]).await.unwrap();
         client
             .execute(
                 "INSERT INTO api_keys (id, name, key, key_hash, status, category, group_type, allowed_vms, rpm)
@@ -7286,6 +7298,12 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
             ],
             pools: vec![
                 PoolConfig {
+                    id: "images".into(),
+                    pool_role: scheduler_proto::PoolRole::ImageOnly,
+                    provider_scope: scheduler_proto::ProviderScope::Openai,
+                    ..Default::default()
+                },
+                PoolConfig {
                     id: CompactString::const_new("__virtual_codex__"),
                     members: vec![
                         PoolMemberConfig {
@@ -7382,6 +7400,67 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         node_addr.to_string(),
         Some(wired.dataplane.clone()),
     ));
+
+    let empty = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/images/generations")
+                .header("x-api-key", raw_image)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"gpt-image-2","prompt":"draw"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        empty
+            .headers()
+            .get("x-vm2api-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("next-channel")
+    );
+    let (status, _, body) = resp_json_and_status(empty).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "image_pool_empty");
+    assert!(codex_captured.lock().unwrap().is_empty());
+    let (status, _, catalog) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::get("/v1/models")
+                    .header("x-api-key", raw_image)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let models = catalog["data"].as_array().unwrap();
+    assert!(!models.is_empty());
+    assert!(models.iter().all(|m| {
+        m["id"]
+            .as_str()
+            .is_some_and(scheduler_proto::is_gpt_image_model)
+    }));
+
+    for path in ["/v1/chat/completions", "/v1/responses"] {
+        let (status, _, body) = resp_json_and_status(
+            app.clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("x-api-key", raw_image)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"model":"gpt-image-2","input":"draw"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["via"], "image-turn");
+    }
 
     // A) Search rejections & failover + redaction roundtrip
     let (st_sgm, _, v_sgm) = resp_json_and_status(

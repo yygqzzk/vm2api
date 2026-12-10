@@ -1194,14 +1194,7 @@ impl SchedulerEngine {
         let snap = self.ensure_fresh_snapshot(req.min_config_version).await?;
 
         // 1. Fail-Closed authorization on origin_pool_id + trusted JEV downgrade pool check.
-        let origin_pool = snap.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
-        let (start_pool, is_downgraded) = match req.jev_downgrade_pool_id.as_deref() {
-            Some(dp_id) if !dp_id.is_empty() => (
-                snap.resolve_trusted_downgrade_pool(dp_id, &req.api_key_scope)?,
-                true,
-            ),
-            _ => (origin_pool, false),
-        };
+        let (start_pool, is_downgraded) = snap.request_start_pool(&req)?;
 
         // 2. Admin diagnostic pin_node_key bypass (strictly requires is_admin_diagnostic=true).
         if let Some(pin_key) = req.pin_node_key.as_deref().filter(|s| !s.is_empty()) {
@@ -1331,17 +1324,7 @@ impl SchedulerEngine {
         let snap = self
             .ensure_fresh_snapshot(req.next_attempt.min_config_version)
             .await?;
-        let origin_pool = snap.resolve_authorized_pool(
-            &req.next_attempt.origin_pool_id,
-            &req.next_attempt.api_key_scope,
-        )?;
-        let (start_pool, is_downgraded) = match req.next_attempt.jev_downgrade_pool_id.as_deref() {
-            Some(dp_id) if !dp_id.is_empty() => (
-                snap.resolve_trusted_downgrade_pool(dp_id, &req.next_attempt.api_key_scope)?,
-                true,
-            ),
-            _ => (origin_pool, false),
-        };
+        let (start_pool, is_downgraded) = snap.request_start_pool(&req.next_attempt)?;
 
         self.plan_and_reserve_holding_gate(
             &snap,
@@ -1688,7 +1671,10 @@ impl SchedulerEngine {
         }
 
         let now = self.now_ms();
-        let mut cur_pool = if !is_downgraded && !req.is_ephemeral_probe {
+        let image_origin = snap
+            .get_pool(&req.origin_pool_id)
+            .is_some_and(|p| p.pool_role == scheduler_proto::PoolRole::ImageOnly);
+        let mut cur_pool = if !image_origin && !is_downgraded && !req.is_ephemeral_probe {
             affinity::locate_existing_session_pool(
                 snap,
                 start_pool,
@@ -2449,6 +2435,8 @@ impl SchedulerEngine {
             match cur_pool.fallback_pool_id.as_ref() {
                 Some(next_id)
                     if !is_downgraded
+                        && !image_origin
+                        && cur_pool.pool_role != scheduler_proto::PoolRole::ImageOnly
                         && visited_pools.len() < 3
                         && !visited_pools.contains(next_id) =>
                 {
@@ -2564,6 +2552,24 @@ impl SchedulerEngine {
     ) -> Option<ReservedSlot> {
         let is_admin_pin =
             req.is_admin_diagnostic && req.pin_node_key.as_deref().is_some_and(|k| !k.is_empty());
+        let latest = self.config.load();
+        if !latest.image_pool_allows_node(pool, req, &node.node_key) {
+            return None;
+        }
+        if latest.config_version() != snap.config_version()
+            && !is_admin_pin
+            && latest
+                .get_pool(&req.origin_pool_id)
+                .is_some_and(|p| p.pool_role == scheduler_proto::PoolRole::ImageOnly)
+            && !latest.get_pool(&pool.id).is_some_and(|p| {
+                p.enabled
+                    && p.members
+                        .iter()
+                        .any(|m| m.enabled && m.node_key == node.node_key)
+            })
+        {
+            return None;
+        }
         let cap = &node.capacity;
 
         // 1. Lock-free single-word CAS reservation on `AtomicNodeFast::packed_cap` (zero lock if full/busy!).
@@ -3183,6 +3189,7 @@ impl SchedulerEngine {
                     t.only_node
                         .as_ref()
                         .is_none_or(|only| *only == node.node_key)
+                        && snap.image_pool_allows_node(pool, &t.req, &node.node_key)
                         && admission::request_matches_static_node(pool, member, node, &t.req)
                 })
             };

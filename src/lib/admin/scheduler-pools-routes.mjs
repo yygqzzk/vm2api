@@ -49,7 +49,7 @@ const SYSTEM_PROMPT_MAX_BYTES = 64 * 1024
 const MAX_FALLBACK_DEPTH = 3
 
 const VALID_PROVIDER_SCOPES = new Set(['anthropic', 'openai', 'google', 'api', 'mixed'])
-const VALID_POOL_ROLES = new Set(['primary', 'standard', 'overflow', 'downgrade', 'dedicated'])
+const VALID_POOL_ROLES = new Set(['primary', 'standard', 'overflow', 'downgrade', 'dedicated', 'image_only'])
 const VALID_INTRA_TIER = new Set(['least_inflight_swrr', 'balanced', 'fill', 'cache_first', 'ordered'])
 const VALID_OVERFLOW_POLICIES = new Set(['spill_immediately', 'wait_then_spill', 'strict'])
 const VALID_PROMPT_MODES = new Set(['official', 'zero_inject', 'override', 'append', 'passthrough', 'inherit_global'])
@@ -188,6 +188,13 @@ export function validateFallbackChain({ poolId, nextFallbackId, sourcePool, allP
       if (!target) {
         throw badRequest('fallback_pool_not_found', `Fallback 目标池不存在: ${cur}`)
       }
+      const from = simulated.get(seen[seen.length - 1])
+      if (
+        from?.pool_role === 'image_only' &&
+        (target.pool_role === 'image_only' || !['mixed', 'openai'].includes(target.provider_scope))
+      ) {
+        throw badRequest('invalid_image_fallback', '生图池只能向支持 Codex 的普通池借用')
+      }
       seen.push(cur)
       if (seen.length > MAX_FALLBACK_DEPTH) {
         throw badRequest('fallback_depth_exceeded', `Fallback 链长度不能超过 ${MAX_FALLBACK_DEPTH} 层`)
@@ -270,6 +277,9 @@ export function runtimeKindOfVm(vm, routing = {}) {
  */
 export function evaluatePoolMemberConflicts({ targetPool, members, allPools, vmById, routing = {} }) {
   const warnings = []
+  if (targetPool.pool_role === 'image_only' && members?.some((m) => m.node_type !== 'codex_vm')) {
+    throw badRequest('invalid_image_pool_member', '生图专用池只支持 Codex 槽位')
+  }
   const enabledMembers = (members || []).filter((m) => m.enabled !== false)
 
   for (const cand of enabledMembers) {
@@ -400,6 +410,9 @@ function validateAndNormalizePoolInput(body, { existing = null, routing = null }
       : (existing?.pool_role ?? SCHEDULER_POOL_DEFAULTS.pool_role)
   if (!VALID_POOL_ROLES.has(pool_role)) {
     throw badRequest('invalid_pool_role', `不支持的 pool_role: ${pool_role}`)
+  }
+  if (pool_role === 'image_only' && provider_scope !== 'openai') {
+    throw badRequest('invalid_provider_scope', '生图专用池需要选择 OpenAI 范围')
   }
 
   const intra_tier_strategy =
@@ -1587,6 +1600,7 @@ export function createSchedulerPoolsHandler({
         const allPools = repo.list()
         const warnings = []
         if (
+          nextPool.pool_role !== existing.pool_role ||
           nextPool.fallback_pool_id !== existing.fallback_pool_id ||
           nextPool.system_prompt_mode !== existing.system_prompt_mode ||
           nextPool.allow_cross_prompt_fallback !== existing.allow_cross_prompt_fallback ||
@@ -1604,6 +1618,7 @@ export function createSchedulerPoolsHandler({
         const liveCtx = buildLiveContext(repo)
         // Re-check member constraints if exclusive_members, enabled, provider_scope, or system_prompt_mode changed.
         if (
+          nextPool.pool_role !== existing.pool_role ||
           nextPool.exclusive_members !== existing.exclusive_members ||
           nextPool.system_prompt_mode !== existing.system_prompt_mode ||
           nextPool.provider_scope !== existing.provider_scope ||

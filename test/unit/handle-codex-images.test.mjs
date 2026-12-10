@@ -6,9 +6,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
-import { handleCodexImages } from '../../src/lib/protocol/handle-codex.mjs'
+import { withImagePoolTest } from '../../src/lib/fork/test-reports/image-pool-test.mjs'
+import { handleCodexImages, handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
-import { closeDatabase } from '../../src/lib/db/database.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { closeDatabase, getDb } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -323,9 +325,10 @@ test('a non-JSON upstream answer is a 502, and upstream errors pass through', as
   assert.equal(rejected.logBag.final_state, 'upstream_error')
 })
 
-function protocolHarness(rows, { apiKeyStore = null } = {}) {
+function protocolHarness(rows, { apiKeyStore = null, codexOps } = {}) {
   return createHandleProtocol({
     apiKeyStore,
+    codexOps,
     cfg: { limits: { max_body_bytes: 1 << 20 }, rewrite: { enabled: false }, paths: { project: root } },
     json(res, status, body) {
       res.statusCode = status
@@ -610,4 +613,90 @@ test('images routes generations and edits via ABI 2 shared ops, preserves Free-p
   assert.notEqual(calls[0].ref, calls[1].ref)
   assert.notEqual(calls[1].ref, 'vm-free')
   assert.equal(getVm(root, calls[0].ref).unschedulable?.reason, 'oauth_revoked')
+})
+
+test('Images uses the authorized ordinary slot only for an empty image pool', async () => {
+  writeGptVm('vm-normal')
+  writeGptVm('vm-image')
+  const pools = new SchedulerPoolsRepo(getDb())
+  const normal = pools.insert({ name: 'normal', provider_scope: 'openai' })
+  const image = pools.insert({ name: 'images', provider_scope: 'openai', pool_role: 'image_only' })
+  const member = (node_id) => ({ node_id, node_type: 'codex_vm' })
+  pools.setMembers(normal.id, [member('vm-normal')])
+  const rows = []
+  const key = {
+    id: 'image-key',
+    pool_binding_mode: 'strict_pool',
+    default_pool_id: image.id,
+    allowed_pool_ids: [image.id],
+  }
+  const { handleImages } = protocolHarness(rows, {
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    codexOps: { fetchImpl: async () => upstream(200, { data: [{ b64_json: 'aGk=' }] }) },
+  })
+  const call = async (kind = 'generations', model = 'gpt-image-2') => {
+    await syncProjectVms()
+    const req = Readable.from([Buffer.from(JSON.stringify({ model, prompt: 'draw' }))])
+    req.headers = { 'content-type': 'application/json' }
+    req.apiKeyRecord = key
+    const res = fakeRes()
+    await handleImages(req, res, '/v1/images/' + kind, kind)
+    res.finish()
+    return res
+  }
+  const empty = await call()
+  assert.equal(empty.body.error.code, 'image_pool_empty')
+  assert.equal(empty._kinImagePoolRetry, 'next-channel')
+  pools.update(image.id, { fallback_pool_id: normal.id })
+  assert.equal((await call()).statusCode, 403)
+  key.allowed_pool_ids.push(normal.id)
+  assert.equal((await call()).statusCode, 200)
+  assert.equal(rows.at(-1).vm_id, 'vm-normal')
+  assert.deepEqual(pools.get(image.id).members, [])
+  pools.setMembers(image.id, [member('vm-image')])
+  assert.equal((await call('edits')).statusCode, 200)
+  assert.equal(rows.at(-1).vm_id, 'vm-image')
+  assert.equal((await call('generations', 'gpt-5.4')).statusCode, 403)
+  pools.setMembers(image.id, [{ ...member('vm-image'), enabled: false }])
+  const disabled = await call()
+  assert.equal(disabled.statusCode, 403)
+  assert.equal(disabled._kinImagePoolRetry, undefined)
+})
+
+test('only the registered scheduled Codex test can run text on an image slot', async () => {
+  const vmId = 'vm-image'
+  writeGptVm(vmId)
+  const repo = new SchedulerPoolsRepo(getDb())
+  const pool = repo.insert({ name: 'Images', pool_role: 'image_only', provider_scope: 'openai' })
+  repo.setMembers(pool.id, [{ node_type: 'codex_vm', node_id: vmId }])
+  await syncProjectVms()
+  const calls = []
+  const run = (sessionId) =>
+    handleCodexProtocol({
+      req: { apiKeyKind: 'master', headers: { 'x-kin-vm': vmId, 'session-id': sessionId } },
+      res: fakeRes(),
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: 'test', stream: false } },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_res, status, body) => ({ status, body }),
+      projectRoot: root,
+      schedulerRuntime: sharedSchedulerRuntime,
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ exec }) => {
+          calls.push(exec.vmId)
+          return { ok: true, status: 200, terminalState: 'verified', body: { id: 'ok' } }
+        },
+      },
+    })
+  await run('external-session')
+  assert.deepEqual(calls, [])
+  await withImagePoolTest(vmId, async (sessionId) => {
+    await run(sessionId)
+    assert.deepEqual(calls, [vmId])
+    await run(sessionId)
+    assert.deepEqual(calls, [vmId])
+  })
 })

@@ -1,8 +1,8 @@
 use crate::node_state::NodeRuntimeState;
 use dashmap::DashMap;
 use scheduler_proto::{
-    ApiKeyScope, BackendNodeConfig, ConfigSnapshot, MainPoolKind, MemberRole, NodeKey,
-    PoolBindingMode, PoolConfig, PoolId, PoolRole, PromptPolicySource, ProviderScope,
+    AcquireRequest, ApiKeyScope, BackendNodeConfig, ConfigSnapshot, MainPoolKind, MemberRole,
+    NodeKey, PoolBindingMode, PoolConfig, PoolId, PoolRole, PromptPolicySource, ProviderScope,
     ResolvedPromptPolicy, ScheduleError, SystemPromptMode,
 };
 use smallvec::SmallVec;
@@ -61,6 +61,8 @@ pub struct IndexedSnapshot {
     pool_indices: Vec<PoolCompiledIndex>,
     node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
     trusted_downgrade_pools: HashSet<PoolId>,
+    image_only_nodes: HashSet<NodeKey>,
+    has_image_only_pools: bool,
 }
 
 impl IndexedSnapshot {
@@ -77,7 +79,13 @@ impl IndexedSnapshot {
         let mut trusted_downgrade_pools: HashSet<PoolId> =
             raw.trusted_downgrade_pool_ids.iter().cloned().collect();
 
+        let mut image_only_nodes = HashSet::new();
+        let mut has_image_only_pools = false;
         for (idx, pool) in raw.pools.iter().enumerate() {
+            if pool.pool_role == PoolRole::ImageOnly {
+                has_image_only_pools = true;
+                image_only_nodes.extend(pool.members.iter().map(|m| m.node_key.clone()));
+            }
             pools_by_id.insert(pool.id.clone(), idx);
             if pool.pool_role == PoolRole::Downgrade {
                 trusted_downgrade_pools.insert(pool.id.clone());
@@ -194,6 +202,8 @@ impl IndexedSnapshot {
             node_rts,
             pool_indices,
             node_pools,
+            image_only_nodes,
+            has_image_only_pools,
             trusted_downgrade_pools,
         }
     }
@@ -252,6 +262,87 @@ impl IndexedSnapshot {
         )
     }
 
+    pub fn image_pool_allows_node(
+        &self,
+        pool: &PoolConfig,
+        req: &AcquireRequest,
+        node: &NodeKey,
+    ) -> bool {
+        if !self.has_image_only_pools {
+            return true;
+        }
+        if let Some(origin) = self
+            .get_pool(&req.origin_pool_id)
+            .filter(|p| p.pool_role == PoolRole::ImageOnly)
+        {
+            let expected = if origin.members.is_empty() {
+                origin.fallback_pool_id.as_ref()
+            } else {
+                Some(&origin.id)
+            };
+            if !origin.enabled
+                || !req.is_image_generation()
+                || expected != Some(&pool.id)
+                || !node.starts_with("codex_vm:")
+            {
+                return false;
+            }
+        }
+        !self.image_only_nodes.contains(node)
+            || req.is_image_generation()
+            || (req.is_admin_diagnostic
+                && req.protocol == "vm2api.slot-test"
+                && req.pin_node_key.as_ref() == Some(node))
+    }
+
+    pub fn has_image_only_pools(&self) -> bool {
+        self.has_image_only_pools
+    }
+
+    pub fn request_start_pool(
+        &self,
+        req: &AcquireRequest,
+    ) -> Result<(&PoolConfig, bool), ScheduleError> {
+        let origin = self.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
+        if origin.pool_role == PoolRole::ImageOnly {
+            if !req.is_image_generation() || req.jev_downgrade_pool_id.is_some() {
+                return Err(ScheduleError::PoolForbidden(
+                    "image pool requires an image request within its configured route".into(),
+                ));
+            }
+            if origin.members.is_empty() {
+                let id = origin
+                    .fallback_pool_id
+                    .as_ref()
+                    .ok_or(ScheduleError::ImagePoolEmpty)?;
+                let target = self.resolve_authorized_pool(id, &req.api_key_scope)?;
+                if target.pool_role == PoolRole::ImageOnly
+                    || !self.fallback_prompt_allowed(origin, target)
+                {
+                    return Err(ScheduleError::PoolForbidden(
+                        "image pool fallback is not an authorized ordinary pool".into(),
+                    ));
+                }
+                return Ok((target, false));
+            }
+        }
+        if let Some(id) = req
+            .jev_downgrade_pool_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            let target = self.resolve_trusted_downgrade_pool(id, &req.api_key_scope)?;
+            if target.pool_role == PoolRole::ImageOnly && !req.is_image_generation() {
+                return Err(ScheduleError::PoolForbidden(
+                    "image pool requires an image request".into(),
+                ));
+            }
+            Ok((target, true))
+        } else {
+            Ok((origin, false))
+        }
+    }
+
     /// Fail-Closed pool authorization and liveness validation.
     pub fn resolve_authorized_pool(
         &self,
@@ -293,7 +384,10 @@ impl IndexedSnapshot {
             )));
         }
 
-        if !pool.members.iter().any(|m| m.enabled) && !Self::is_builtin_virtual_pool_id(pool_id) {
+        if !pool.members.iter().any(|m| m.enabled)
+            && !Self::is_builtin_virtual_pool_id(pool_id)
+            && !(pool.pool_role == PoolRole::ImageOnly && pool.members.is_empty())
+        {
             return Err(ScheduleError::PoolUnavailable(format!(
                 "pool '{pool_id}' has no enabled members"
             )));

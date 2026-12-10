@@ -233,6 +233,9 @@ pub fn locate_existing_session_pool<'a>(
     let mut cur = start_pool;
 
     while visited.len() < 3 {
+        if cur.pool_role == scheduler_proto::PoolRole::ImageOnly {
+            break;
+        }
         let Some(next_id) = cur.fallback_pool_id.as_ref() else {
             break;
         };

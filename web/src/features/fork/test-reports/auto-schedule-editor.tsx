@@ -128,6 +128,11 @@ export function AutoScheduleEditor({
       pool.provider_scope === 'mixed' ||
       platforms.every((platform) => platform === pool.provider_scope)
   )
+  const imagePool =
+    move &&
+    pools.some(
+      (p) => p.id === policy.degraded_pool_id && p.pool_role === 'image_only'
+    )
   const error = policyFormError(policy, targets.length, ready, pools)
   const readOnly =
     !data?.can_move_pool &&
@@ -274,9 +279,20 @@ export function AutoScheduleEditor({
                       ? (policy.degraded_pool_id ?? '')
                       : ''
                   }
-                  onChange={(e) =>
-                    patch({ degraded_pool_id: e.target.value || null })
-                  }
+                  onChange={(e) => {
+                    const target = pools.find((p) => p.id === e.target.value)
+                    patch({
+                      degraded_pool_id: target?.id ?? null,
+                      ...(target?.pool_role === 'image_only'
+                        ? {
+                            pause_on: ['fail'],
+                            pause_after: 1,
+                            resume_enabled: true,
+                            resume_after: 1,
+                          }
+                        : {}),
+                    })
+                  }}
                 >
                   <option value=''>请选择分组池</option>
                   {pools.map((p) => (
@@ -287,7 +303,11 @@ export function AutoScheduleEditor({
                         : p.provider_scope === 'openai'
                           ? 'Codex'
                           : 'Claude'}
-                      {p.pool_role === 'downgrade' ? ' · 降级池' : ''}
+                      {p.pool_role === 'image_only'
+                        ? ' · 生图专用'
+                        : p.pool_role === 'downgrade'
+                          ? ' · 降级池'
+                          : ''}
                       {p.enabled ? '' : ' · 已停用'}
                     </option>
                   ))}
@@ -301,13 +321,18 @@ export function AutoScheduleEditor({
                   </p>
                 )}
                 <p className='text-xs text-muted-foreground'>
-                  移组后槽位保持可调度，定时复测继续。未绑定分组的密钥仍可能使用该槽位。
+                  {imagePool
+                    ? '一次内容不通过即移入生图池，定时复测通过一次即恢复原分组。'
+                    : '移组后槽位保持可调度，定时复测继续。未绑定分组的密钥仍可能使用该槽位。'}
                 </p>
               </>
             )}
           </fieldset>
         )}
-        <fieldset className='space-y-3 rounded-xl border p-4' disabled={busy}>
+        <fieldset
+          className='space-y-3 rounded-xl border p-4'
+          disabled={busy || imagePool}
+        >
           <legend className='px-1 text-sm font-medium'>
             {move ? '移入条件' : '停止调度'}
           </legend>
@@ -356,7 +381,7 @@ export function AutoScheduleEditor({
             <Switch
               id='test-auto-resume'
               checked={policy.resume_enabled}
-              disabled={busy}
+              disabled={busy || imagePool}
               onCheckedChange={(resume_enabled) => patch({ resume_enabled })}
             />
           </div>
@@ -368,7 +393,7 @@ export function AutoScheduleEditor({
               type='number'
               min={1}
               step={1}
-              disabled={!policy.resume_enabled || busy}
+              disabled={!policy.resume_enabled || busy || imagePool}
               value={
                 Number.isNaN(policy.resume_after) ? '' : policy.resume_after
               }

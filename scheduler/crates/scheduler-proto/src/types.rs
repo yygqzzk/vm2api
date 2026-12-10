@@ -87,6 +87,7 @@ pub enum PoolRole {
     Overflow,
     Downgrade,
     Dedicated,
+    ImageOnly,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]

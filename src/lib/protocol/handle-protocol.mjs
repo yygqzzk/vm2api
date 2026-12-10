@@ -1216,6 +1216,7 @@ export function createHandleProtocol(deps) {
       jevDowngradePoolId = null,
       isTrustedDowngrade = false,
       trustedDowngradePoolIds = null,
+      imageRequest = false,
       geminiEnvs = null,
     } = {},
   ) {
@@ -1237,6 +1238,7 @@ export function createHandleProtocol(deps) {
       jevDowngradePoolId,
       isTrustedDowngrade,
       trustedDowngradePoolIds,
+      imageRequest,
       model,
       poolsRepo: deps.poolsRepo || null,
       vms: loadVmInventoryForPoolAccess(),
@@ -2073,6 +2075,8 @@ export function createHandleProtocol(deps) {
     // Step [2]: Fail-Closed pool authorization & effectivePool pre-evaluation
     // strictly BEFORE JEV (Step [4]) and slot/endpoint admission.
     let activePoolAccess = resolveRequestPoolAccess(req, {
+      imageRequest:
+        ['openai.chat', 'openai.responses'].includes(protocol) && !!canonicalImageToolModel(ctx.body?.model),
       model: ctx.body?.model || inbound?.model || null,
       ownerScope: reqOwnerScope,
     })
@@ -2093,6 +2097,7 @@ export function createHandleProtocol(deps) {
     }
     let effectivePool = activePoolAccess.effectivePool || null
     req._poolAccess = activePoolAccess
+    if (activePoolAccess.originPool?.pool_role === 'image_only') res._kinImagePoolRetry = 'never'
     if (effectivePool) {
       logBag.resolved_pool_id = effectivePool.id
       if (effectivePool.jev_profile) {
@@ -6286,12 +6291,14 @@ export function createHandleProtocol(deps) {
       }
     }
     const imagesPoolAccess = resolveRequestPoolAccess(req, {
+      imageRequest: !rawImageModel || /^(?:.*\/)?gpt-image-.+$/i.test(rawImageModel),
       model: body?.model || null,
       ownerScope: imagesOwnerScope,
     })
     if (!imagesPoolAccess.ok) {
       return rejectPoolAccess(res, imagesPoolAccess, logBag, protocol)
     }
+    if (imagesPoolAccess.originPool?.pool_role === 'image_only') res._kinImagePoolRetry = 'never'
     req._poolAccess = imagesPoolAccess
     if (imagesPoolAccess.effectivePool?.id) logBag.resolved_pool_id = imagesPoolAccess.effectivePool.id
     const imagesIdentity = refusalAuditIdentity({

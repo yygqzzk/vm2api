@@ -9,6 +9,7 @@ import { getCacheRuntime } from '../cache/index.mjs'
 import { SchedulerPoolsRepo } from '../db/repos/scheduler-pools-repo.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
 import { resolveUpstreamModel, stripAntigravityPrefix } from '../gemini/model-catalog.mjs'
+import { canonicalImageToolModel } from '../protocol/image-tool-models.mjs'
 import { getGeminiPolicyAliasMap } from '../protocol/gemini-model-policy.mjs'
 import { endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
@@ -777,6 +778,8 @@ export function resolvePoolAccessForKey({
   isTrustedDowngrade = false,
   trustedDowngradePoolIds = null,
   model = null,
+  imageRequest = false,
+  catalogOnly = false,
   poolsRepo = null,
   vms = null,
   geminiEnvs = null,
@@ -937,8 +940,34 @@ export function resolvePoolAccessForKey({
     }
   }
 
+  const imagePool = originPool?.pool_role === 'image_only' || effectivePool.pool_role === 'image_only'
+  const imageDenied = (reason, message) => ({
+    ok: false,
+    status: 403,
+    code: 'pool_forbidden',
+    reason,
+    message,
+    originPool,
+    effectivePool: null,
+  })
+  if (imagePool && ((!imageRequest && !catalogOnly) || isDowngraded)) {
+    return imageDenied('image_pool_only', '生图专用池仅接受生图或改图请求')
+  }
+  const emptyImagePool = imagePool && effectivePool.members?.length === 0
+  if (emptyImagePool && effectivePool.fallback_pool_id) {
+    const target = loadPoolById(effectivePool.fallback_pool_id)
+    if (
+      !target?.enabled ||
+      target.pool_role === 'image_only' ||
+      (poolBindingMode === 'strict_pool' && !allowedPoolSet.has(target.id))
+    ) {
+      return imageDenied('image_fallback_unavailable', '普通借用池已停用、不存在或未授权')
+    }
+    effectivePool = target
+  }
+  const externalImageFallback = emptyImagePool && effectivePool === originPool
   const enabledMembers = (effectivePool.members || []).filter((m) => m.enabled !== false)
-  if (enabledMembers.length === 0) {
+  if (enabledMembers.length === 0 && !externalImageFallback) {
     return {
       ok: false,
       status: 403,
@@ -972,6 +1001,7 @@ export function resolvePoolAccessForKey({
   const epById = hasEndpoints ? new Map(apiEndpoints.map((e) => [e.id, e])) : null
 
   const admittedMembers = enabledMembers.filter((m) => {
+    if (imagePool && m.node_type !== 'codex_vm') return false
     // 1. Owner & inventory intersection
     if (m.node_type === 'claude_vm' || m.node_type === 'codex_vm') {
       if (hasVms) {
@@ -1008,7 +1038,7 @@ export function resolvePoolAccessForKey({
     return true
   })
 
-  if (admittedMembers.length === 0) {
+  if (admittedMembers.length === 0 && !externalImageFallback) {
     return {
       ok: false,
       status: 403,
@@ -1036,6 +1066,7 @@ export function resolvePoolAccessForKey({
     originPool,
     effectivePool,
     allowedPoolIds,
+    ...(externalImageFallback ? { emptyImagePool: true } : {}),
     allowedMembers: admittedMembers,
     allowedVmIds,
     allowedClaudeVmIds,
@@ -1129,7 +1160,7 @@ export function filterModelsForPoolAccess(
   }
 
   const members = Array.isArray(poolAccess.allowedMembers) ? poolAccess.allowedMembers : []
-  if (!members.length) return wrap([])
+  if (!members.length && !poolAccess.emptyImagePool) return wrap([])
 
   const vmById = Array.isArray(vms) ? new Map(vms.map((v) => [v.id, v])) : null
   const { byId: geminiById } = buildGeminiLookup(geminiEnvs, null)
@@ -1139,9 +1170,12 @@ export function filterModelsForPoolAccess(
   return wrap(
     source.filter((item) => {
       const id = modelIdOf(item)
-      if (!id) return false
+      if (!id || (poolAccess.originPool?.pool_role === 'image_only' && !canonicalImageToolModel(id))) return false
       if (allowedModels.length > 0 && !keyAllowsCatalogModel(allowedModels, id)) return false
-      return members.some((m) => memberServesModel(m, id, { vmById, geminiById, epById, allowUnprefixedGemini3p }))
+      return (
+        poolAccess.emptyImagePool ||
+        members.some((m) => memberServesModel(m, id, { vmById, geminiById, epById, allowUnprefixedGemini3p }))
+      )
     }),
   )
 }

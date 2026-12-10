@@ -69,6 +69,7 @@ const ROLE_STYLE: Record<PoolRole, string> = {
     'border-amber-300/80 bg-amber-50 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-200',
   downgrade:
     'border-rose-300/80 bg-rose-50 text-rose-900 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-200',
+  image_only: 'border-border bg-muted/60 text-muted-foreground',
   dedicated:
     'border-indigo-300/80 bg-indigo-50 text-indigo-900 dark:border-indigo-500/35 dark:bg-indigo-500/15 dark:text-indigo-200',
 }

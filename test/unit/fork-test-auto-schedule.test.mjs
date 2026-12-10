@@ -641,3 +641,32 @@ test('replacing credentials, rebuilding and editing the plan fence older tests w
     'standby',
   )
 })
+
+test('image-only pool moves and restores a Codex slot on the first conclusive scheduled result', (t) => {
+  const { f, db, rows, pool, member, save } = poolFixture(t)
+  patchVmRecord(f.root, 'vm-01', { platform: 'openai', family: 'codex' })
+  db.exec("UPDATE scheduler_pools SET provider_scope='openai', pool_role='image_only' WHERE id='degraded'")
+  f.reports.saveRule(['vm-01'], rule({ when_unmatched: 'fail' }))
+  pool('normal', 'openai')
+  member('normal', 1, 'codex_vm')
+  const before = rows()
+  assert.throws(() => save(move({ pause_on: ['error'] })), /一次内容不通过/)
+  save(move({ pause_on: ['fail'], resume_after: 1 }))
+  f.add('wrong', {}, 'manual')
+  f.add('wrong', { ok: false })
+  f.add('wrong', { stop_reason: null })
+  assert.deepEqual(rows(), before)
+  assert.equal(f.add('wrong').automation.action_status, 'applied')
+  assert.deepEqual(
+    rows().map((m) => m.pool_id),
+    ['degraded'],
+  )
+  f.add('wrong')
+  f.add('answer', {}, 'manual')
+  assert.deepEqual(
+    rows().map((m) => m.pool_id),
+    ['degraded'],
+  )
+  assert.equal(f.add('answer').automation.action_status, 'applied')
+  assert.deepEqual(rows(), before)
+})

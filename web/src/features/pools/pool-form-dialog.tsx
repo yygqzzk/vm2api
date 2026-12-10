@@ -76,6 +76,7 @@ const ROLES: PoolRole[] = [
   'overflow',
   'downgrade',
   'dedicated',
+  'image_only',
 ]
 const PROMPT_MODES: SystemPromptMode[] = [
   'official',
@@ -273,7 +274,13 @@ export function PoolFormDialog({
                   </SelectTrigger>
                   <SelectContent>
                     {PROVIDERS.map((scope) => (
-                      <SelectItem key={scope} value={scope}>
+                      <SelectItem
+                        key={scope}
+                        value={scope}
+                        disabled={
+                          draft.pool_role === 'image_only' && scope !== 'openai'
+                        }
+                      >
                         {PROVIDER_SCOPE_LABELS[scope]}
                       </SelectItem>
                     ))}
@@ -290,17 +297,39 @@ export function PoolFormDialog({
                     setDraft((prev) => ({ ...prev, pool_role: v as PoolRole }))
                   }
                 >
-                  <SelectTrigger id='pool-form-role'>
+                  <SelectTrigger
+                    id='pool-form-role'
+                    aria-describedby={
+                      draft.pool_role === 'image_only'
+                        ? 'pool-form-image-help'
+                        : undefined
+                    }
+                  >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     {ROLES.map((role) => (
-                      <SelectItem key={role} value={role}>
+                      <SelectItem
+                        key={role}
+                        value={role}
+                        disabled={
+                          role === 'image_only' &&
+                          draft.provider_scope !== 'openai'
+                        }
+                      >
                         {POOL_ROLE_LABELS[role]}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
+                {draft.pool_role === 'image_only' && (
+                  <p
+                    id='pool-form-image-help'
+                    className='text-xs text-muted-foreground'
+                  >
+                    成员仅承接生图和改图。可在「粘性与溢出策略」设置零成员时借用的普通池。
+                  </p>
+                )}
               </div>
 
               <div className='space-y-1.5'>

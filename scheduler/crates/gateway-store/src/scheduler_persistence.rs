@@ -1260,6 +1260,7 @@ fn parse_pool_role(raw: &str) -> PoolRole {
         "overflow" => PoolRole::Overflow,
         "downgrade" => PoolRole::Downgrade,
         "dedicated" => PoolRole::Dedicated,
+        "image_only" => PoolRole::ImageOnly,
         _ => PoolRole::Standard,
     }
 }

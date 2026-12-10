@@ -2970,7 +2970,9 @@ export class SchedulerRuntime {
     if (!Array.isArray(explicitDbPools) && db) {
       try {
         dbPools = new SchedulerPoolsRepo(db).list()
-      } catch {
+      } catch (error) {
+        // A failed topology read must not release image-only slots into the virtual pools.
+        if (db.engine === 'postgres') throw error
         dbPools = []
       }
     }
