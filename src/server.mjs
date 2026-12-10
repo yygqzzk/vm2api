@@ -120,7 +120,7 @@ import {
   createSchedulerPoolSnapshot,
   dispatchNotify,
 } from './lib/admin/notify.mjs'
-import { collectOperationalSnapshot } from './lib/admin/notify/snapshot.mjs'
+import { collectOperationalSnapshot, createCragLicenseScan } from './lib/admin/notify/snapshot.mjs'
 import { NotifyAuditRepo } from './lib/db/repos/notify-audit-repo.mjs'
 import { localDisk, localDisks } from './lib/cluster/local-status.mjs'
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
@@ -176,6 +176,7 @@ import {
   syncCodexQuotaSchedule,
   waitForSlotDrain,
 } from './lib/vm/vm-registry.mjs'
+import { getCragLicense } from './lib/vm/crag-license.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { createCragRuntimeInventory } from './lib/vm/crag-runtime-inventory.mjs'
 import { configureCragRuntimeAdmission } from './lib/vm/slot-runtime-admission.mjs'
@@ -1336,6 +1337,13 @@ catalogMonitor = createCatalogMonitor({
   log: (event) => console.log(JSON.stringify(event)),
 })
 const notifyAuditRepo = new NotifyAuditRepo()
+const cragLicenseScan = createCragLicenseScan({
+  projectRoot: cfg.paths.project,
+  listVms,
+  getVm,
+  getCragLicense,
+  isCodexVm,
+})
 notifyMonitor = createNotifyMonitor({
   vmSnapshot: () => snapshotVmConnectivity(listVms(cfg.paths.project)),
   poolSnapshot: createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo()),
@@ -1347,6 +1355,9 @@ notifyMonitor = createNotifyMonitor({
     collectOperationalSnapshot({
       baseSnapshot,
       geminiScheduler: typeof geminiScheduler !== 'undefined' ? geminiScheduler : null,
+      geminiSlotPrefs: typeof geminiSlotPrefs !== 'undefined' ? geminiSlotPrefs : null,
+      apiKeyStore,
+      cragLicensesFn: cragLicenseScan,
       concurrency: getCacheRuntime()?.concurrency || null,
       hostStatsFn: panel.hostStats,
       localDiskFn: () => localDisk(dataDir),
