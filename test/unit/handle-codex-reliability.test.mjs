@@ -167,6 +167,33 @@ test('Codex Responses removes incompatible IDs from inline message history', asy
   assert.deepEqual(input[4], { ...assistant, id: legacyId })
 })
 
+test('Codex omits nonempty reasoning content on the first hop when replaying Responses history', async (t) => {
+  const summary = [{ type: 'summary_text', text: 'Earlier step' }]
+  const encrypted = { type: 'reasoning', encrypted_content: 'opaque', summary }
+  const plain = { type: 'reasoning', summary }
+  const content = [{ type: 'reasoning_text', text: 'Earlier reasoning' }]
+  const user = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Continue' }] }
+  const call = { type: 'function_call', call_id: 'call_keep', name: 'lookup', arguments: '{}' }
+  const result = { type: 'function_call_output', call_id: call.call_id, output: 'Found' }
+  const empty = { ...encrypted, content: [] }
+  const input = [user, { ...encrypted, content }, call, result, { ...plain, content }, empty]
+  const original = structuredClone(input)
+  const sent = []
+  const fx = fixture(t, {
+    body: { input },
+    hop: async ({ envelope }) => {
+      sent.push(envelope.body.input)
+      return { ok: true, status: 200, body: response }
+    },
+  })
+
+  await handleCodexProtocol(fx.args)
+
+  assert.equal(fx.res.statusCode, 200)
+  assert.deepEqual(sent, [[user, encrypted, call, result, plain, empty]])
+  assert.deepEqual(input, original)
+})
+
 for (const boundary of ['explicit strict', 'event', 'committed', 'attempt budget']) {
   test(`Codex schema recovery skips retry with ${boundary}`, async (t) => {
     let hops = 0

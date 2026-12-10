@@ -245,7 +245,12 @@ for (const [protocol, model, upstreamProtocol, modelOverride, review = {}] of [
         store: true,
         input: [
           { role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
-          { type: 'reasoning', encrypted_content: 'caller-replayed-reasoning', summary: [] },
+          {
+            type: 'reasoning',
+            encrypted_content: 'caller-replayed-reasoning',
+            summary: [],
+            content: [{ type: 'reasoning_text', text: 'Custom provider reasoning' }],
+          },
         ],
         include: ['reasoning.encrypted_content'],
         tools: [

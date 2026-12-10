@@ -330,7 +330,10 @@ export function ensureReasoningEncryptedInclude(body) {
   return true
 }
 
-export function sanitizeStatelessReasoningInput(input, { dropUnencrypted = false } = {}) {
+export function sanitizeStatelessReasoningInput(
+  input,
+  { dropUnencrypted = false, stripReasoningContent = false } = {},
+) {
   if (!Array.isArray(input)) return input
   let nextInput = null
   const ensureList = (upToIndex) => {
@@ -349,28 +352,21 @@ export function sanitizeStatelessReasoningInput(input, { dropUnencrypted = false
     }
     if (item.type === 'reasoning') {
       const hasEncrypted = typeof item.encrypted_content === 'string' && item.encrypted_content.trim().length > 0
-      if (!hasEncrypted) {
-        if (dropUnencrypted) {
-          ensureList(i)
-          continue
-        }
-        const nextItem = {}
-        for (const [k, v] of Object.entries(item)) {
-          if (k === 'id' || k === 'call_id' || k === 'encrypted_content') continue
-          nextItem[k] = v
-        }
-        if (!Object.hasOwn(nextItem, 'summary') || nextItem.summary == null) {
-          nextItem.summary = []
-        }
-        ensureList(i).push(nextItem)
+      if (!hasEncrypted && dropUnencrypted) {
+        ensureList(i)
         continue
       }
-      const needsCallIdStrip = 'call_id' in item
-      const needsSummary = !Object.hasOwn(item, 'summary') || item.summary == null
-      if (needsCallIdStrip || needsSummary) {
+      // Codex rejects nonempty reasoning.content arrays when replaying history.
+      const stripContent = stripReasoningContent && Array.isArray(item.content) && item.content.length > 0
+      if (!hasEncrypted || stripContent || 'call_id' in item || item.summary == null) {
         const nextItem = { ...item }
-        if (needsCallIdStrip) delete nextItem.call_id
-        if (needsSummary) nextItem.summary = []
+        if (!hasEncrypted) {
+          delete nextItem.id
+          delete nextItem.encrypted_content
+        }
+        if (stripContent) delete nextItem.content
+        delete nextItem.call_id
+        nextItem.summary ??= []
         ensureList(i).push(nextItem)
         continue
       }
@@ -418,7 +414,7 @@ function stripUnsupportedCodexFields(body = {}) {
         mappedInput.push(item)
       }
     }
-    next.input = sanitizeStatelessReasoningInput(mappedInput ?? next.input, { dropUnencrypted: false })
+    next.input = sanitizeStatelessReasoningInput(mappedInput ?? next.input, { stripReasoningContent: true })
   }
   return next
 }
