@@ -30,7 +30,9 @@ import { claudeCodeInboundBody, claudeCodeInboundHeaders } from '../protocol/cla
 import { credentialModeFromOauth, credentialModeOfVm } from '../oauth/credential-mode.mjs'
 import { isModelEnabled, getModelParams, getCapabilities, listPolicyModels } from '../protocol/model-policy.mjs'
 import {
+  getGptModelPolicy,
   listGptPolicyModels,
+  mergeGptCatalogMetadata,
   isGptModelEnabled,
   resolveGptFastAlias,
   syncGptIdsIntoPolicy,
@@ -141,8 +143,13 @@ export function testModelsView(platform) {
   }
 }
 
-function listCodexVmsForCatalog(projectRoot, vm) {
-  if (vm && isCodexVm(vm)) return [vm]
+const HARD_DOWN = new Set(['stopped', 'dead', 'error', 'disabled'])
+
+function listCodexVmsForCatalog(projectRoot, vmId) {
+  if (vmId) {
+    const vm = getVm(projectRoot, vmId)
+    return vm && isCodexVm(vm) ? [vm] : []
+  }
   const dir = path.join(projectRoot, 'vms')
   if (!fs.existsSync(dir)) return []
   const out = []
@@ -150,7 +157,7 @@ function listCodexVmsForCatalog(projectRoot, vm) {
     if (!name.endsWith('.json') || name === 'active.json') continue
     try {
       const raw = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))
-      if (raw?.id && isCodexVm(raw)) out.push(raw)
+      if (raw?.id && isCodexVm(raw) && !HARD_DOWN.has(String(raw.status || '').toLowerCase())) out.push(raw)
     } catch {}
   }
   return out
@@ -180,8 +187,7 @@ export async function syncCodexCatalog({
   if (!projectRoot) {
     return { ok: false, error: 'invalid_request', message: 'projectRoot required', ids: [], synced: 0 }
   }
-  const vm = vmId ? getVm(projectRoot, vmId) : null
-  const targets = listCodexVmsForCatalog(projectRoot, vm && isCodexVm(vm) ? vm : null)
+  const targets = listCodexVmsForCatalog(projectRoot, vmId)
   if (!targets.length) {
     return { ok: false, error: 'no_codex_slot', message: '没有可用的 GPT OAuth 实例', ids: [], synced: 0 }
   }
@@ -204,6 +210,7 @@ export async function syncCodexCatalog({
     }
   }
   const merged = new Map()
+  const successfulTargets = new Set()
   let usedVm = null
   let lastError = null
   for (const target of targets) {
@@ -325,12 +332,18 @@ export async function syncCodexCatalog({
         }
         continue
       }
+      successfulTargets.add(target.id)
       usedVm = target.id
       const rowsLive = live.models?.length ? live.models : live.ids.map((id) => ({ id }))
       for (const row of rowsLive) {
         const id = String(row?.id || row || '').trim()
         if (!id) continue
-        merged.set(id.toLowerCase(), typeof row === 'object' ? row : { id })
+        const key = id.toLowerCase()
+        const prev = merged.get(key)
+        merged.set(
+          key,
+          prev ? { ...row, id: prev.id, catalog: mergeGptCatalogMetadata(prev.catalog, row.catalog) } : row,
+        )
       }
     }
   }
@@ -346,7 +359,10 @@ export async function syncCodexCatalog({
     }
   }
   const models = [...merged.values()]
-  const { added } = syncGptIdsIntoPolicy(models, { displayNameOf: (id) => modelsDevMeta('openai', id)?.name })
+  const { added } = syncGptIdsIntoPolicy(models, {
+    displayNameOf: (id) => modelsDevMeta('openai', id)?.name,
+    replace: !vmId && successfulTargets.size === targets.length,
+  })
   return {
     ok: true,
     vm_id: usedVm,
@@ -1219,13 +1235,24 @@ export async function runVmTestChat(opts = {}) {
       model = fast.base
       serviceTier = fast.service_tier
     }
-    if (!isGptSeriesId(model) || !isGptModelEnabled(model)) {
+    if (!isGptSeriesId(model)) {
       push('error', `模型不可用: ${model}`)
       return done({
         ok: false,
         vm_id: vmId,
         model,
         error: { code: 'model_not_allowed', message: 'GPT slot only accepts GPT models' },
+        log,
+        duration_ms: Date.now() - started,
+      })
+    }
+    if (!Object.hasOwn(getGptModelPolicy().models, model) || !isGptModelEnabled(model)) {
+      push('error', `模型在策略中已禁用或不在目录中: ${model}`)
+      return done({
+        ok: false,
+        vm_id: vmId,
+        model,
+        error: { code: 'model_disabled', message: 'model disabled by policy' },
         log,
         duration_ms: Date.now() - started,
       })

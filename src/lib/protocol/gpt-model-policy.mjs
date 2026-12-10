@@ -340,12 +340,37 @@ export function resetGptModelPolicy() {
   return policy
 }
 
+/** Combine sanitized catalog facts observed on different Codex accounts. */
+export function mergeGptCatalogMetadata(prev, incoming) {
+  const merged = { ...prev, ...incoming }
+  for (const key of ['supported_reasoning_levels', 'input_modalities']) {
+    if (merged[key]) merged[key] = [...new Set([...(prev?.[key] || []), ...(incoming?.[key] || [])])]
+  }
+  if (merged.service_tiers) {
+    const tiers = new Map()
+    for (const tier of [...(prev?.service_tiers || []), ...(incoming?.service_tiers || [])]) {
+      tiers.set(tier.id, { ...tiers.get(tier.id), ...tier })
+    }
+    merged.service_tiers = [...tiers.values()]
+  }
+  for (const key of ['context_window', 'max_context_window']) {
+    const values = [prev?.[key], incoming?.[key]].filter((n) => Number.isSafeInteger(n) && n > 0)
+    if (values.length) merged[key] = Math.max(...values)
+    else delete merged[key]
+  }
+  if (merged.context_window > merged.max_context_window) merged.max_context_window = merged.context_window
+  for (const key of ['supports_search_tool', 'supports_parallel_tool_calls', 'supported_in_api']) {
+    if (prev?.[key] === true) merged[key] = true
+  }
+  return merged
+}
+
 /**
- * Replace the GPT catalog with the live Codex list. Existing rows keep their edits;
+ * Sync the GPT catalog with the live Codex list. Existing rows keep their edits;
  * a GPT id the policy has never seen starts disabled until the admin enables it
  * (GPT has no worker_only mode).
  */
-export function syncGptIdsIntoPolicy(ids = [], { displayNameOf = null } = {}) {
+export function syncGptIdsIntoPolicy(ids = [], { displayNameOf = null, replace = true } = {}) {
   if (!loaded) loadGptModelPolicy()
   const live = []
   const seen = new Set()
@@ -362,13 +387,14 @@ export function syncGptIdsIntoPolicy(ids = [], { displayNameOf = null } = {}) {
   if (!live.length) {
     return { ok: true, synced: 0, added: [], ids: listGptPolicyModels().map((m) => m.id) }
   }
-  const next = {}
+  const next = replace ? {} : { ...policy.models }
   const added = []
   const seedEnabled = seedDefaultEnabledIds()
   for (const row of live) {
-    const prev = policy.models[row.id]
+    const id = replace ? row.id : exactPolicyModelId(row.id) || row.id
+    const prev = policy.models[id]
     if (!prev) added.push(row.id)
-    next[row.id] = entry(row.id, {
+    next[id] = entry(id, {
       ...prev,
       // A new catalog ID has no local capability or token-limit evidence yet.
       capabilities: prev?.capabilities || {},
@@ -379,16 +405,19 @@ export function syncGptIdsIntoPolicy(ids = [], { displayNameOf = null } = {}) {
       enabled: prev ? prev.enabled !== false : seedEnabled.has(row.id.toLowerCase()),
       source: 'codex',
     })
-    // Upstream catalog facts replace the previous snapshot; a sync without them keeps it.
-    const catalog = row.catalog ? { ...row.catalog, synced_at: new Date().toISOString() } : prev?.catalog
-    if (catalog) next[row.id].catalog = catalog
+    if (row.catalog || (!replace && prev?.catalog)) {
+      const catalog = replace ? row.catalog : mergeGptCatalogMetadata(prev?.catalog, row.catalog)
+      next[id].catalog = { ...catalog, synced_at: new Date().toISOString() }
+    } else if (prev?.catalog) {
+      next[id].catalog = prev.catalog
+    }
   }
   policy = {
     ...policy,
     models: next,
     platform: 'openai',
     updated_at: new Date().toISOString(),
-    source: 'codex',
+    source: replace ? 'codex' : policy.source || 'codex',
   }
   persist()
   return {

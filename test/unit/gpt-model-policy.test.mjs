@@ -123,6 +123,74 @@ test('sync stores catalog metadata and replaces it on the next sync', async (t) 
   assert.equal(listGptPolicyModels().find((m) => m.id === 'gpt-6-luna').catalog.max_context_window, 1000000)
 })
 
+test('incremental catalog sync preserves paid models, Fast aliases and capabilities across reload', async (t) => {
+  await withDb(t)
+  const priority = { id: 'priority', name: 'Fast' }
+  syncGptIdsIntoPolicy([
+    { id: 'gpt-paid', catalog: { service_tiers: [priority] } },
+    {
+      id: 'gpt-shared',
+      catalog: {
+        service_tiers: [priority],
+        supported_reasoning_levels: ['low', 'high'],
+        input_modalities: ['text', 'image'],
+        context_window: 100000,
+        supports_search_tool: true,
+        supports_parallel_tool_calls: true,
+        supported_in_api: true,
+        visibility: 'list',
+        description: 'old',
+      },
+    },
+  ])
+  saveGptModelPolicy({
+    models: {
+      'gpt-paid': { enabled: true, expose_fast: true },
+      'gpt-shared': { enabled: true, expose_fast: true },
+    },
+  })
+  const paid = structuredClone(getGptModelPolicy().models['gpt-paid'])
+  syncGptIdsIntoPolicy(
+    [
+      {
+        id: 'gpt-shared',
+        catalog: {
+          service_tiers: [],
+          supported_reasoning_levels: ['low', 'medium'],
+          input_modalities: ['text'],
+          max_context_window: 80000,
+          supports_search_tool: false,
+          supports_parallel_tool_calls: false,
+          supported_in_api: false,
+          description: 'new',
+          priority: 0,
+        },
+      },
+    ],
+    { replace: false },
+  )
+  const { models, source } = loadGptModelPolicy({ force: true })
+  assert.equal(source, 'panel')
+  assert.deepEqual(models['gpt-paid'], paid)
+  assert.ok(isGptFastAliasAvailable('gpt-shared-fast'))
+  assert.ok(isGptFastAliasAvailable('gpt-paid-fast'))
+  const { synced_at, ...facts } = models['gpt-shared'].catalog
+  assert.ok(Number.isFinite(Date.parse(synced_at)))
+  assert.deepEqual(facts, {
+    service_tiers: [priority],
+    supported_reasoning_levels: ['low', 'high', 'medium'],
+    input_modalities: ['text', 'image'],
+    context_window: 100000,
+    max_context_window: 100000,
+    supports_search_tool: true,
+    supports_parallel_tool_calls: true,
+    supported_in_api: true,
+    visibility: 'list',
+    description: 'new',
+    priority: 0,
+  })
+})
+
 test('Fast exposure defaults off, survives sync, and is persisted by panel save', async (t) => {
   await withDb(t)
   assert.equal(getGptModelPolicy().models['gpt-6-luna'].expose_fast, false)

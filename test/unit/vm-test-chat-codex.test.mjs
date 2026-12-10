@@ -24,7 +24,7 @@ async function withDb(t) {
   })
 }
 
-function seedCodexVm(root, id = 'vm-codex-01') {
+function seedCodexVm(root, id = 'vm-codex-01', status = 'running') {
   const vms = path.join(root, 'vms')
   fs.mkdirSync(path.join(vms, id), { recursive: true })
   fs.writeFileSync(
@@ -32,7 +32,7 @@ function seedCodexVm(root, id = 'vm-codex-01') {
     JSON.stringify({
       id,
       name: id,
-      status: 'running',
+      status,
       schedulable: true,
       platform: 'openai',
       family: 'codex',
@@ -44,7 +44,7 @@ function seedCodexVm(root, id = 'vm-codex-01') {
   fs.writeFileSync(
     path.join(vms, id, 'codex-credentials.json'),
     JSON.stringify({
-      accounts: [{ access_token: 'codex-access', refresh_token: 'codex-refresh' }],
+      accounts: [{ access_token: 'codex-access', refresh_token: 'codex-refresh', chatgpt_account_id: id }],
     }),
   )
 }
@@ -217,21 +217,28 @@ test('runVmTestChat Codex slot refreshes OAuth after wrapped 401', async (t) => 
   assert.equal(saved.accounts[0].access_token, 'at-new')
 })
 
-test('runVmTestChat Codex slot rejects Claude models', async (t) => {
+test('runVmTestChat distinguishes disabled or missing GPT models from non-GPT models', async (t) => {
+  await withDb(t)
+  saveGptModelPolicy({ models: { 'gpt-disabled': { enabled: false } } })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-codex-reject-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedCodexVm(root)
   seedRouting(root)
-  const result = await runVmTestChat({
-    projectRoot: root,
-    vmId: 'vm-codex-01',
-    model: 'claude-haiku-4-5',
-    prompt: 'hello',
-    baseUrl: 'http://127.0.0.1:9',
-    apiKey: 'test-master-key',
-  })
-  assert.equal(result.ok, false)
-  assert.equal(result.error?.code, 'model_not_allowed')
+  for (const [model, code] of [
+    ['gpt-disabled', 'model_disabled'],
+    ['gpt-missing', 'model_disabled'],
+    ['claude-haiku-4-5', 'model_not_allowed'],
+  ]) {
+    const result = await runVmTestChat({
+      projectRoot: root,
+      vmId: 'vm-codex-01',
+      model,
+      baseUrl: 'http://127.0.0.1:9',
+      apiKey: 'test-master-key',
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.error?.code, code, model)
+  }
 })
 
 test('resolveTestModels(vm_id) returns only GPT ids and responses protocol', async (t) => {
@@ -267,10 +274,10 @@ test('catalog refresh preserves enabled models, keeps discoveries disabled, and 
     }),
   })
   assert.equal(merged.source, 'chatgpt')
-  assert.deepEqual(
-    merged.items.map((m) => m.id),
-    ['gpt-enabled-fixture'],
-  )
+  const ids = merged.items.map((m) => m.id)
+  assert.ok(ids.includes('gpt-enabled-fixture'))
+  assert.ok(ids.includes('gpt-5.4'))
+  assert.ok(!ids.includes('gpt-new-fixture'))
   assert.equal(getGptModelPolicy().models['gpt-new-fixture'].enabled, false)
   assert.equal(merged.protocol, 'openai.responses')
 
@@ -283,6 +290,93 @@ test('catalog refresh preserves enabled models, keeps discoveries disabled, and 
   })
   assert.equal(denied.source, 'policy')
   assert.deepEqual(denied.items, merged.items)
+})
+
+test('targeted Free slot sync preserves a paid model and its Fast switch', async (t) => {
+  await withDb(t)
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-catalog-target-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  seedCodexVm(root, 'vm-free')
+  seedCodexVm(root, 'vm-team')
+  saveGptModelPolicy({ models: { 'gpt-paid': { enabled: true, expose_fast: true } } })
+  const visits = []
+  const opts = {
+    projectRoot: root,
+    catalogClientVersion: '0.158.0',
+    fetchImpl: async (_url, { headers }) => {
+      visits.push(headers['chatgpt-account-id'])
+      return { status: 200, body: { models: [{ slug: 'gpt-free' }] } }
+    },
+  }
+  assert.equal((await syncCodexCatalog({ ...opts, vmId: 'vm-free' })).ok, true)
+  assert.equal(getGptModelPolicy().models['gpt-paid'].enabled, true)
+  assert.equal(getGptModelPolicy().models['gpt-paid'].expose_fast, true)
+  assert.equal((await syncCodexCatalog({ ...opts, vmId: 'vm-missing' })).error, 'no_codex_slot')
+  assert.deepEqual(visits, ['vm-free'])
+})
+
+test('full catalog sync unions Team and Free capabilities before pruning retired models', async (t) => {
+  await withDb(t)
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-catalog-pool-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  seedCodexVm(root, 'vm-01-team')
+  seedCodexVm(root, 'vm-02-free')
+  seedCodexVm(root, 'vm-03-retired', 'stopped')
+  saveGptModelPolicy({ models: { 'gpt-retired': { enabled: true } } })
+  const visits = []
+  const priority = { id: 'priority', name: 'Fast' }
+  const result = await syncCodexCatalog({
+    projectRoot: root,
+    catalogClientVersion: '0.158.0',
+    fetchImpl: async (_url, { headers }) => {
+      const vm = headers['chatgpt-account-id']
+      visits.push(vm)
+      const team = vm === 'vm-01-team'
+      return {
+        status: 200,
+        body: {
+          models: [
+            {
+              slug: 'gpt-shared',
+              service_tiers: team ? [priority] : [],
+              supported_reasoning_levels: (team ? ['low', 'high'] : ['low']).map((effort) => ({ effort })),
+            },
+          ],
+        },
+      }
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.deepEqual(visits, ['vm-01-team', 'vm-02-free'])
+  const { models } = getGptModelPolicy()
+  assert.deepEqual(models['gpt-shared'].catalog.service_tiers, [priority])
+  assert.deepEqual(models['gpt-shared'].catalog.supported_reasoning_levels, ['low', 'high'])
+  assert.equal(models['gpt-retired'], undefined)
+})
+
+test('partial pool sync retains paid models until every active slot succeeds', async (t) => {
+  await withDb(t)
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-catalog-partial-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  seedCodexVm(root, 'vm-01-team')
+  seedCodexVm(root, 'vm-02-free')
+  saveGptModelPolicy({ models: { 'gpt-paid': { enabled: true, expose_fast: true } } })
+  let teamOffline = true
+  const opts = {
+    projectRoot: root,
+    rotate: false,
+    catalogClientVersion: '0.158.0',
+    fetchImpl: async (_url, { headers }) => {
+      if (teamOffline && headers['chatgpt-account-id'] === 'vm-01-team') return { status: 401 }
+      return { status: 200, body: { models: [{ slug: 'gpt-free' }] } }
+    },
+  }
+  assert.equal((await syncCodexCatalog(opts)).ok, true)
+  assert.equal(getGptModelPolicy().models['gpt-paid'].expose_fast, true)
+  assert.equal(getGptModelPolicy().models['gpt-free'].enabled, false)
+  teamOffline = false
+  assert.equal((await syncCodexCatalog(opts)).ok, true)
+  assert.equal(getGptModelPolicy().models['gpt-paid'], undefined)
 })
 
 test('syncCodexCatalog refreshes OAuth on 401 then merges GPT ids', async (t) => {
