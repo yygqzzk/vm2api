@@ -128,6 +128,45 @@ const unixTest = process.platform === 'win32' ? test.skip : test
 const options = { timeout: 8000 }
 const envelope = { body: { model: 'gpt-test', stream: true, input: 'ping' }, stream: true }
 
+unixTest('Codex retries rejected encrypted tool output before SSE commitment only', options, async (t) => {
+  const error = {
+    type: 'invalid_request_error',
+    code: 'invalid_encrypted_content',
+    message: 'Encrypted function output content could not be decrypted or decoded.',
+  }
+  const failed = { type: 'response.failed', response: { status: 'failed', error } }
+  for (const [events, expectedCalls] of [
+    [[{ type: 'error', error }], 2],
+    [[created, failed], 2],
+    [[created, delta, failed], 1],
+  ]) {
+    const fx = await fixture(t, (_req, res, call) => {
+      res.setHeader('content-type', 'text/event-stream')
+      res.end((call === 1 ? events : [created, delta, completed]).map(frame).join(''))
+    })
+    const tool = { type: 'function_call_output', call_id: 'c1', output: 'done', encrypted_content: 'opaque' }
+    const body = {
+      ...envelope.body,
+      input: [{ type: 'function_call', name: 'read', call_id: 'c1', arguments: '{}' }, tool],
+    }
+    const sent = []
+    const lines = []
+    const result = await runCodexKernelHop({
+      args: { exec: fx.exec, envelope: { ...envelope, body }, body },
+      hop: (args) => {
+        sent.push(args.envelope.body.input[1])
+        return streamCodexKernel(args)
+      },
+      onEvent: (line) => lines.push(line),
+    })
+    assert.equal(fx.calls, expectedCalls)
+    assert.equal(result.ok, expectedCalls === 2)
+    assert.equal(sent[0], tool)
+    if (expectedCalls === 2) assert.deepEqual(sent[1], { type: tool.type, call_id: 'c1', output: 'done' })
+    assert.equal(lines.filter((line) => line.includes('"delta":"pong"')).length, 1)
+  }
+})
+
 for (const kind of ['Codex default', 'shared Claude']) {
   unixTest(`${kind} buffers lifecycle until output`, options, async (t) => {
     const output = gate()
