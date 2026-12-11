@@ -934,6 +934,48 @@ export function reasoningHistoryFallback(args, result) {
   }
 }
 
+function encryptedToolOutputError(result) {
+  if (result?.ok || Number(result?.status) !== 400) return null
+  const error = result.body?.error || result.body?.response?.error
+  const provider = !error || error.code === 'upstream_status' ? result.upstreamError || error : error
+  if (provider?.code && provider.code !== 'invalid_encrypted_content') return null
+  return typeof provider?.message === 'string' &&
+    /^Encrypted function output content could not be decrypted or decoded\.?$/i.test(provider.message.trim())
+    ? provider
+    : null
+}
+
+function recoverPlaintextToolOutputs(input) {
+  if (!Array.isArray(input)) return input
+  let recovered = input
+  for (const [i, item] of input.entries()) {
+    const agent = item?.type === 'agent_message'
+    if (!agent && item?.type !== 'function_call_output' && item?.type !== 'custom_tool_call_output') continue
+    const field = agent ? 'content' : 'output'
+    const parts = item[field]
+    const encrypted = Array.isArray(parts) ? parts.filter((part) => part?.type === 'encrypted_content') : []
+    // output is the tool result even when the client also sends item-level ciphertext.
+    const hasItemCiphertext = !agent && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0
+    if (!encrypted.length && !hasItemCiphertext) continue
+    const text = new Set(
+      Array.isArray(parts)
+        ? parts
+            .filter((part) => part?.type === 'input_text' && typeof part.text === 'string' && part.text.trim())
+            .map((part) => part.text)
+        : [],
+    )
+    // A sibling input_text may be only the task header. Remove only exact duplicates.
+    if (encrypted.some((part) => !text.has(part.encrypted_content))) return null
+    if (hasItemCiphertext && !text.size && !(typeof parts === 'string' && parts.trim())) return null
+    const next = { ...item }
+    if (hasItemCiphertext) delete next.encrypted_content
+    if (encrypted.length) next[field] = parts.filter((part) => part?.type !== 'encrypted_content')
+    if (recovered === input) recovered = input.slice()
+    recovered[i] = next
+  }
+  return recovered
+}
+
 /**
  * Reactive single-hop recovery when a replayed reasoning item or rs_* reference
  * from another upstream fails statelessly (404 missing rs_* or 400/404 invalid_encrypted_content).
@@ -1008,8 +1050,14 @@ const REPLAY_BODY_ERROR_CATEGORIES = new Set([
   'unknown',
 ])
 
-function isReplayBodyFallbackEligible(result) {
-  if (Number(result?.status) !== 400 || result.committed || result.transportError || isClientCancelledResult(result))
+function isReplayBodyFallbackEligible(result, body) {
+  if (
+    Number(result?.status) !== 400 ||
+    (encryptedToolOutputError(result) && recoverPlaintextToolOutputs(body.input) !== body.input) ||
+    result.committed ||
+    result.transportError ||
+    isClientCancelledResult(result)
+  )
     return false
   if (result.wsConnectionLimitReached || result.accountQuotaRejected || upstreamSentOf(result) === 'unknown')
     return false
@@ -1043,6 +1091,7 @@ export async function runCodexKernelHop({
   httpReplay = false,
   originalBody = null,
   reserveRetry = () => true,
+  reserveToolOutputRetry = reserveRetry,
 } = {}) {
   let emitted = false
   const wrapped = async (line) => {
@@ -1070,6 +1119,33 @@ export async function runCodexKernelHop({
         }
       : args
   let result = await invoke(args)
+  const toolError = encryptedToolOutputError(result)
+  if (toolError) {
+    const { body, envelope } = cleanArgs
+    if (
+      emitted ||
+      result.committed ||
+      args.signal?.aborted ||
+      isClientCancelledResult(result) ||
+      gatewayRetryDecision(result) === 'outcome-unknown' ||
+      upstreamSentOf(result) === 'unknown' ||
+      body?.previous_response_id ||
+      body?.conversation ||
+      body?.conversation_id ||
+      envelope?.session?.previous_response_id ||
+      (!httpReplay && envelope?.options?.ws_replay?.previous_response_id)
+    )
+      return result
+    const input = recoverPlaintextToolOutputs(body?.input)
+    if (input !== body?.input) {
+      if (!input || !reserveToolOutputRetry()) return result
+      const retryBody = { ...body, input }
+      return invoke(
+        { ...cleanArgs, body: retryBody, ...(envelope && { envelope: { ...envelope, body: retryBody } }) },
+        true,
+      )
+    }
+  }
   if (!result?.ok && !emitted && !args.signal?.aborted && isRetryableCodexTransport(result) && reserveRetry()) {
     result = { ...(await invoke(cleanArgs, true)), transport_retried: true }
   }
@@ -1087,7 +1163,8 @@ export async function runCodexKernelHop({
   if (!result?.ok && !emitted && !result?.transport_retried && !result?.reasoning_history_retried) {
     const foreignFallback = foreignReasoningItemFallback(cleanArgs, result)
     if (foreignFallback) {
-      if (args.signal?.aborted || !reserveRetry()) return result
+      const reserveHistoryRetry = toolError ? reserveToolOutputRetry : reserveRetry
+      if (args.signal?.aborted || !reserveHistoryRetry()) return result
       result = {
         ...(await invoke(foreignFallback.args, true)),
         foreign_reasoning_retried: true,
@@ -1896,6 +1973,18 @@ export async function handleCodexProtocol({
           httpReplay,
           originalBody: hopBody !== outboundBody ? outboundBody : null,
           reserveRetry: reserveSameAccountRetry,
+          reserveToolOutputRetry: () => {
+            if (
+              logBag.encrypted_tool_output_retried ||
+              res.headersSent ||
+              gatewayOutcomeUnknown ||
+              hasPreviousResponseId ||
+              !reserveSameAccountRetry()
+            )
+              return false
+            logBag.encrypted_tool_output_retried = true
+            return true
+          },
           args: {
             exec: hopExec,
             ...(isSharedMode ? { mode: 'shared', codexIdentity: effectiveSlotIdentity, onGenerationMismatch } : {}),
@@ -2004,7 +2093,7 @@ export async function handleCodexProtocol({
           !hopEmitted &&
           !res.headersSent &&
           !gone.signal.aborted &&
-          isReplayBodyFallbackEligible(result)
+          isReplayBodyFallbackEligible(result, outboundBody)
         ) {
           receipt.invalidate()
           if (reserveSameAccountRetry()) {
@@ -2375,13 +2464,20 @@ export async function handleCodexProtocol({
     { ...last, status: outboundStatus, gatewayOutcomeUnknown },
     { stateBound },
   )
-  return sendCodexError(
-    res,
-    json,
-    outboundStatus,
-    last?.body || { error: { type: 'api_error', code: 'codex_upstream' } },
-    { panelDiagnostics },
-  )
+  let errorBody = last?.body || { error: { type: 'api_error', code: 'codex_upstream' } }
+  const toolError = encryptedToolOutputError(last)
+  if (toolError) {
+    const message = `${toolError.message} Resume with the original upstream account, or start a new conversation with the plaintext task and tool results.`
+    if (errorBody.response?.error === toolError) {
+      errorBody = { ...errorBody, response: { ...errorBody.response, error: { ...toolError, message } } }
+    } else {
+      errorBody = {
+        ...errorBody,
+        error: { ...errorBody.error, ...(toolError.code && { code: toolError.code }), message },
+      }
+    }
+  }
+  return sendCodexError(res, json, outboundStatus, errorBody, { panelDiagnostics })
 }
 
 const CODEX_SEARCH_TIMEOUT_MS = 120000

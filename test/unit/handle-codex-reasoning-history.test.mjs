@@ -540,3 +540,203 @@ test('foreignReasoningItemFallback retries once on 404 rs_* not found and 400 in
     null,
   )
 })
+
+const rejectedToolOutput = {
+  ok: false,
+  status: 400,
+  body: {
+    error: {
+      code: 'invalid_encrypted_content',
+      message: 'Encrypted function output content could not be decrypted or decoded.',
+    },
+  },
+}
+const textPart = (text) => ({ type: 'input_text', text })
+const encryptedPart = (value) => ({ type: 'encrypted_content', encrypted_content: value })
+
+test('a rejected tool replay recovers complete plaintext on the same hop and preserves the original history', async () => {
+  const image = { type: 'input_image', image_url: 'data:image/png;base64,AA==' }
+  const input = [
+    { type: 'reasoning', encrypted_content: 'keep-reasoning', summary: [] },
+    { type: 'function_call', call_id: 'c1', name: 'read', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'c1', output: 'read succeeded', encrypted_content: 'opaque-copy' },
+    { type: 'custom_tool_call', call_id: 'c2', name: 'render', input: 'sample' },
+    {
+      type: 'custom_tool_call_output',
+      call_id: 'c2',
+      output: [textPart('rendered'), image, encryptedPart('rendered')],
+    },
+    {
+      type: 'agent_message',
+      author: '/root',
+      recipient: '/root/a',
+      content: [textPart('task'), encryptedPart('task')],
+    },
+  ]
+  const original = structuredClone(input)
+  const body = { store: false, input }
+  const seen = []
+  const result = await runCodexKernelHop({
+    args: { body, envelope: { body, session: {}, options: { ws_replay: { previous_response_id: 'cached' } } } },
+    httpReplay: true,
+    hop: async (args) => {
+      seen.push(args)
+      return seen.length === 1 ? rejectedToolOutput : { ok: true, status: 200 }
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(seen.length, 2)
+  assert.deepEqual(input, original)
+  assert.equal(seen[0].body, body)
+  assert.equal(seen[1].envelope.body, seen[1].body)
+  assert.deepEqual(seen[1].envelope.options.ws_replay, {})
+  assert.deepEqual(seen[1].body.input, [
+    input[0],
+    input[1],
+    { type: 'function_call_output', call_id: 'c1', output: 'read succeeded' },
+    input[3],
+    { ...input[4], output: [textPart('rendered'), image] },
+    { ...input[5], content: [textPart('task')] },
+  ])
+})
+
+test('one opaque task or tool result prevents partial replay of the history', async () => {
+  for (const item of [
+    { type: 'agent_message', content: [textPart('Message Type: NEW_TASK\nPayload:\n'), encryptedPart('opaque')] },
+    { type: 'function_call_output', call_id: 'c1', output: [encryptedPart('looks like a real sentence')] },
+    { type: 'custom_tool_call_output', call_id: 'c2', output: [textPart('partial output'), encryptedPart('other')] },
+    { type: 'function_call_output', call_id: 'c1', output: '', encrypted_content: 'opaque' },
+  ]) {
+    const input = [
+      { type: 'reasoning', encrypted_content: 'unrelated' },
+      { type: 'function_call_output', call_id: 'other', output: 'ok', encrypted_content: 'copy' },
+      item,
+    ]
+    let attempts = 0
+    const result = await runCodexKernelHop({
+      args: { body: { input } },
+      hop: async () => {
+        attempts++
+        return rejectedToolOutput
+      },
+    })
+    assert.equal(attempts, 1)
+    assert.equal(result, rejectedToolOutput)
+  }
+})
+
+test('a tool decryption rejection with reasoning as the only encrypted item retains legacy recovery', async () => {
+  const tool = { type: 'function_call_output', call_id: 'c1', output: 'plain tool result' }
+  const body = { input: [{ type: 'reasoning', encrypted_content: 'foreign reasoning' }, tool] }
+  const seen = []
+  const result = await runCodexKernelHop({
+    args: { body },
+    hop: async ({ body }) => {
+      seen.push(body.input)
+      return seen.length === 1 ? rejectedToolOutput : { ok: true }
+    },
+  })
+  assert.deepEqual(seen, [body.input, [tool]])
+  assert.equal(result.foreign_reasoning_retried, true)
+})
+
+test('tool history recovery respects commitment, cancellation, continuation state and the retry budget', async () => {
+  const input = [{ type: 'function_call_output', call_id: 'c', output: 'ok', encrypted_content: 'opaque' }]
+  const nested = { status: 400, body: { response: { error: { message: rejectedToolOutput.body.error.message } } } }
+  for (const [label, failure, options = {}] of [
+    ['already committed', { ...rejectedToolOutput, committed: true }],
+    ['already emitted', rejectedToolOutput, { emit: true }],
+    ['cancelled during hop', rejectedToolOutput, { abort: true }],
+    ['held execution', { ...rejectedToolOutput, jobHeld: true }],
+    ['unknown outcome', { ...rejectedToolOutput, upstreamSent: 'unknown' }],
+    ['bound conversation', rejectedToolOutput, { body: { conversation: 'conv' } }],
+    ['previous response', rejectedToolOutput, { body: { previous_response_id: 'resp' } }],
+    ['envelope continuation', rejectedToolOutput, { envelope: { session: { previous_response_id: 'resp' } } }],
+    [
+      'client WS continuation',
+      rejectedToolOutput,
+      { envelope: { options: { ws_replay: { previous_response_id: 'resp' } } } },
+    ],
+    ['no retry budget', nested, { budget: false }],
+    [
+      'other 400',
+      { status: 400, body: { error: { code: 'invalid_json_schema', message: rejectedToolOutput.body.error.message } } },
+    ],
+    [
+      'other encrypted content rejection',
+      { status: 400, body: { error: { code: 'invalid_encrypted_content', message: 'Invalid reasoning signature.' } } },
+    ],
+    ['nested rejection without code', nested, { expected: 2 }],
+  ]) {
+    const ac = new AbortController()
+    let attempts = 0
+    const result = await runCodexKernelHop({
+      args: { body: { input, ...options.body }, envelope: options.envelope, signal: ac.signal },
+      reserveRetry: () => options.budget !== false,
+      hop: async (args) => {
+        attempts++
+        if (options.emit) await args.onEvent('data: {"type":"response.created"}')
+        if (options.abort) ac.abort()
+        return failure
+      },
+    })
+    assert.equal(attempts, options.expected ?? 1, label)
+    assert.equal(result, failure, label)
+  }
+})
+
+test('Responses serves repaired tool history on the selected slot or returns the actionable upstream 400', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-tool-output-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  writeGptVm(root, 'vm-gpt-a')
+  writeGptVm(root, 'vm-gpt-b')
+  for (const recoverable of [true, false]) {
+    const output = recoverable ? [textPart('done'), encryptedPart('done')] : [encryptedPart('opaque')]
+    const calls = []
+    const logBag = {}
+    const out = await handleCodexProtocol({
+      req: { headers: {}, apiKeyKind: 'user' },
+      res: { headersSent: false, write() {}, end() {} },
+      protocol: 'openai.responses',
+      ctx: {
+        path: '/v1/responses',
+        body: {
+          model: 'gpt-6.2-sol',
+          stream: false,
+          input: [
+            { type: 'function_call', call_id: 'c', name: 'read', arguments: '{}' },
+            { type: 'function_call_output', call_id: 'c', output },
+          ],
+        },
+      },
+      inbound: { stream: false },
+      logBag,
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_res, status, body) => ({ status, body }),
+      writeSSEHeaders() {},
+      routing: { pool: { fallback_wait_timeout_ms: 5000 } },
+      projectRoot: root,
+      schedulerRuntime: createMockSchedulerRuntime({ projectRoot: root }),
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ exec, body }) => {
+          calls.push(exec.vm.id)
+          if (body.input.at(-1).output.some((part) => part.type === 'encrypted_content')) return rejectedToolOutput
+          assert.deepEqual(body.input.at(-1).output, [textPart('done')])
+          return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_ok' } }
+        },
+      },
+    })
+    assert.equal(out.status, recoverable ? 200 : 400)
+    assert.deepEqual(calls, recoverable ? ['vm-gpt-a', 'vm-gpt-a'] : ['vm-gpt-a'])
+    assert.equal(logBag.attempt_count, calls.length)
+    if (!recoverable) {
+      assert.equal(out.body.error.code, rejectedToolOutput.body.error.code)
+      assert.ok(out.body.error.message.startsWith(rejectedToolOutput.body.error.message))
+      assert.match(out.body.error.message, /original upstream account/i)
+      assert.match(out.body.error.message, /new conversation/i)
+      assert.equal(logBag.error_message, rejectedToolOutput.body.error.message)
+    }
+  }
+})
