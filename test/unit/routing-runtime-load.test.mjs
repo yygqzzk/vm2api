@@ -1793,7 +1793,8 @@ test('credential_health: defaults enforce, loadRoutingConfig normalizes, persist
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-cred-health-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const routingFile = path.join(root, 'routing.json')
-  const shipped = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
+  fs.copyFileSync(new URL('../../src/config/routing.json', import.meta.url), routingFile)
+  const shipped = runtimeFor(routingFile).loadRoutingConfig()
   assert.deepEqual(shipped.credential_health, { claude: 'enforce', codex: 'enforce', gemini: 'enforce' })
 
   fs.writeFileSync(

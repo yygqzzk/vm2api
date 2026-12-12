@@ -8,6 +8,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { runFetchPayload } from '../../scripts/fetch-payload.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const execFileAsync = promisify(execFile)
@@ -100,6 +101,28 @@ test('installation payload verifies and stages without cc-node', (t) => {
     assert.equal(fs.existsSync(path.join(stageCoreOnly, 'cli-node')), true)
     assert.equal(fs.existsSync(path.join(stageCoreOnly, 'kin-kvm-debian-13.erofs')), false)
   }
+})
+
+test('Codex kernel can be pinned independently of the worker release', async (t) => {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-payload-'))
+  t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json'), 'utf8'))
+  manifest.files = manifest.files.filter((file) => ['kin-codex-kernel', 'kin-worker'].includes(file.asset))
+  const kernel = manifest.files.find((file) => file.asset === 'kin-codex-kernel')
+  kernel.release = 'codex-only'
+  for (const file of manifest.files) {
+    file.size = Buffer.byteLength(file.asset)
+    file.sha256 = crypto.createHash('sha256').update(file.asset).digest('hex')
+  }
+  const fixture = path.join(dest, 'payload.json')
+  fs.writeFileSync(fixture, JSON.stringify(manifest))
+  const requests = []
+  const fetchImpl = async (url) => {
+    requests.push(new URL(url).pathname.split('/').slice(-2).join('/'))
+    return new Response(path.basename(url))
+  }
+  await runFetchPayload(['--dest', dest, '--manifest', fixture, '--skip-os'], { fetchImpl })
+  assert.deepEqual(requests.sort(), ['codex-only/kin-codex-kernel', `${manifest.release}/kin-worker`].sort())
 })
 
 test('installation and release scripts do not require cc-node', () => {

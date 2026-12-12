@@ -472,6 +472,7 @@ test('anthropic-brand-sanitizer: catalog, config defaults/validation, competitor
     getAnthropicBrandCatalog,
     mergeAnthropicRouting,
     normalizeAnthropicBrandSanitizerConfig,
+    normalizeAnthropicRouting,
     previewAnthropicBrandSanitizer,
     sanitizeAnthropicBrandPayload,
     validateAnthropicRoutingPatch,
@@ -499,7 +500,10 @@ test('anthropic-brand-sanitizer: catalog, config defaults/validation, competitor
   assert.doesNotMatch(JSON.stringify(cat), /\b(?:crag|antigravity|agy)\b/i, 'catalog must not leak internal jargon')
 
   const shippedRouting = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
-  assert.deepEqual(shippedRouting.anthropic.brand_sanitizer, DEFAULT_ANTHROPIC_BRAND_SANITIZER_CONFIG)
+  assert.deepEqual(
+    normalizeAnthropicRouting(shippedRouting.anthropic).brand_sanitizer,
+    DEFAULT_ANTHROPIC_BRAND_SANITIZER_CONFIG,
+  )
 
   // 2. Competitor vendor brands + open-source models in `claude` and `blank` replacement modes
   const brandPrompt = [
