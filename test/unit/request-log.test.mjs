@@ -2302,7 +2302,7 @@ test('debug log summarizes inline Responses images and computer screenshots befo
       { role: 'user', content: [{ type: 'input_image', image_url: 'https://example.test/image' }] },
     ],
   }
-  const store = tmpStore('debug')
+  const store = await tmpStore('debug')
   const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'openai.responses' })
   store.finish(ctx, { status: 200, inbound_body: body, outbound_body: body })
   const [row] = store.listDebug({ limit: 1 })

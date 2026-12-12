@@ -413,10 +413,18 @@ export async function clearVmCooldown({
   }
   const codex = isCodexVm(vm)
   const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
-  if (codex) {
+  // Codex is unrested here only: one strict call whose result decides the 503.
+  // The caller sets skipRuntimeUnrest when it has already unrested the node itself.
+  if (codex && !skipRuntimeUnrest) {
     let cleared = false
     if (typeof rt?.unrestNode === 'function') {
-      cleared = Boolean((await rt.unrestNode(formatNodeKey('codex_vm', vm.id)).catch(() => null))?.unrested)
+      cleared = Boolean(
+        (
+          await rt.unrestNode(formatNodeKey('codex_vm', vm.id), clearBan ? { clearBan: true } : undefined).catch(
+            () => null,
+          )
+        )?.unrested,
+      )
     } else if (typeof poolScheduler?.unrestCodexNode === 'function') {
       cleared = Boolean(poolScheduler.unrestCodexNode(vm.id))
     }
@@ -476,14 +484,12 @@ export async function clearVmCooldown({
   try {
     poolScheduler?.syncQuotaSchedule?.(live, acc)
   } catch {}
-  if (!skipRuntimeUnrest) {
+  if (!skipRuntimeUnrest && !codex) {
     try {
       const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
       if (typeof rt?.unrestNode === 'function') {
-        const nodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', vm.id)
+        const nodeKey = formatNodeKey('claude_vm', vm.id)
         void rt.unrestNode(nodeKey, clearBan ? { clearBan: true } : {}).catch(() => {})
-      } else if (isCodexVm(vm)) {
-        poolScheduler?.unrestCodexNode?.(vm.id)
       } else {
         poolScheduler?.unrestVmNode?.(vm.id)
       }

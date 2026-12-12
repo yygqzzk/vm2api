@@ -4,6 +4,7 @@
  * agent-identity recovery.
  */
 import crypto from 'node:crypto'
+import path from 'node:path'
 import { getVm, syncCodexQuotaSchedule, patchVmRecord } from '../vm/vm-registry.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
@@ -417,7 +418,9 @@ export async function refreshCodexSlotAccessToken({
         initialMatch.row?.id ||
         initialMatch.idx,
     ).trim() || String(initialMatch.idx)
-  const lockKey = isSecondary ? `codex:${vmId}:acct:${acctIdentity}` : `codex:${vmId}`
+  // Project root is part of the key: the negative cache is module-level, and two
+  // projects can hold a slot with the same id but different refresh tokens.
+  const lockKey = `${path.resolve(projectRoot)}:codex:${vmId}${isSecondary ? `:acct:${acctIdentity}` : ''}`
   const currentRefreshStamp = () => {
     const matched = readMatchedCodexAccount(projectRoot, vmId, selector).row
     return String(matched.refresh_token || fallbackRefreshToken || '').trim()
