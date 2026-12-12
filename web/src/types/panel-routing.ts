@@ -42,6 +42,20 @@ export type ToolResultPruneCacheMib =
 export const TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT: ToolResultPruneCacheMib = 32
 
 /**
+ * `routing.compatibility.count_tokens_mode`。
+ * - `calibrated`（默认）：转发上游计数并自动校算扣减网关注入的 system / 工具改写开销；不支持时回退本地估算。
+ * - `local`：纯本地 CJK 感知与结构化估算，不发起上游请求。
+ * - `passthrough`：上游原值透传（遵循预设遮罩规则），不支持时回退本地估算。
+ */
+export const COUNT_TOKENS_MODES = [
+  'calibrated',
+  'local',
+  'passthrough',
+] as const
+export type CountTokensMode = (typeof COUNT_TOKENS_MODES)[number]
+export const DEFAULT_COUNT_TOKENS_MODE: CountTokensMode = 'calibrated'
+
+/**
  * persona / overlay 模板的一个 system 块。
  * `id` / `note` / `drop_if_empty` / `hide` 是 meta，渲染时被剥离；
  * 只有 `type` / `text` / `cache_control` 会到达 Anthropic。
@@ -206,6 +220,8 @@ export type RefusalGuardConfig = {
   risk_audit: RiskAuditPolicy
   /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
   session_block_enabled: boolean
+  /** Google/Gemini 上游 429 止损与 10 分钟会话封禁，默认 false（不拦截）。 */
+  gemini_429_block_enabled?: boolean
   session_block_copy_presets?: SessionBlockCopyPreset[]
   session_block_copy_scenarios?: SessionBlockCopyScenario[]
   count: number
@@ -290,6 +306,8 @@ export type JevInterceptConfig = {
   hard_regex_enabled: boolean
   /** GPT / Codex 请求是否过拦截关卡，默认 false。 */
   openai_platform_enabled: boolean
+  /** Google / Gemini 请求是否过拦截关卡，默认 false。 */
+  google_platform_enabled?: boolean
   /** 账号范围。空 = 所有账号都进关卡。平台+套餐与指定账号取并集。 */
   account_platform_plans: string[]
   account_types: string[]
@@ -314,6 +332,7 @@ export type JevInterceptConfig = {
     expand_base64: boolean
     strip_reminders: boolean
     openai_platform_enabled: boolean
+    google_platform_enabled?: boolean
     timeout_ms: number
     prescreen?: {
       enabled: boolean

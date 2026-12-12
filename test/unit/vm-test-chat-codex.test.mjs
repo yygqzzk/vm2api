@@ -129,7 +129,7 @@ test('runVmTestChat Codex slot loopbacks /v1/responses and never /v1/messages', 
   assert.equal(calls.length, 1)
   assert.equal(calls[0].headers['x-kin-vm'], 'vm-codex-01')
   assert.equal(calls[0].headers.authorization, 'Bearer test-master-key')
-  assert.equal(calls[0].headers['user-agent'], 'codex_cli_rs/0.170.0 (linux x86_64)')
+  assert.equal(calls[0].headers['user-agent'], 'codex_cli_rs/0.177.3 (linux x86_64)')
   assert.ok(calls[0].headers['x-codex-installation-id'])
   assert.match(calls[0].headers['session-id'], /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
   assert.equal(calls[0].headers['session-id'].startsWith('kin-test-'), false)

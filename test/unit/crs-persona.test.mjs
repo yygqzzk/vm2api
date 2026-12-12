@@ -611,13 +611,8 @@ test('routing entrypoint switches rendered billing between cli and sdk-cli', () 
     const cli = render('cli')
     assert.match(cli.system[0].text, /cc_entrypoint=cli;/)
     assert.equal(cli.system[1].text, "You are Claude Code, Anthropic's official CLI for Claude.")
-    assert.equal(
-      cli.system
-        .map((block) => block.text)
-        .join('\n')
-        .includes('! <command>'),
-      false,
-    )
+    // cli keeps the interactive `! <command>` bullet; sdk-cli drops it.
+    assert.match(cli.system.map((block) => block.text).join('\n'), /! <command>/)
     const sdk = render('sdk-cli')
     assert.match(sdk.system[0].text, /cc_entrypoint=sdk-cli;/)
     assert.equal(sdk.system[1].text, cli.system[1].text)

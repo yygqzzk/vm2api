@@ -424,9 +424,10 @@ print('sandboxed')
       "import urllib.request;\ntry:\n print(urllib.request.urlopen('http://198.51.100.99/',timeout=3).status)\nexcept Exception:\n print('blocked')",
     )
     assert.equal(failed, 'blocked')
+    // browser.test is cached from navigation. A fresh name exercises the upstream DNS path.
     const dnsFailed = fixture.exec(
       a,
-      "import socket\ntry:\n socket.getaddrinfo('browser.test',80)\n print('resolved')\nexcept socket.gaierror:\n print('blocked')",
+      "import socket\ntry:\n socket.getaddrinfo('example.org.',80)\n print('resolved')\nexcept socket.gaierror:\n print('blocked')",
     )
     assert.equal(dnsFailed, 'blocked')
     console.log(

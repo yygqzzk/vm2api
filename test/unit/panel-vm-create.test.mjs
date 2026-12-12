@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { deriveCodexSurfaceStableId } from '../../src/lib/oauth/codex-oauth.mjs'
 import {
   getSharedCodexAccountHealth,
@@ -14,14 +15,6 @@ import { stopSharedCodexKernel, upsertSharedCodexAccount } from '../../src/lib/t
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
-
-function makeStubDb() {
-  return {
-    prepare: () => ({ all: () => [], get: () => null, run: () => ({ changes: 0 }) }),
-    exec() {},
-  }
-}
 
 function makeCreateHandler(project, body, proxyPool, accountQuota, extra = {}) {
   if (extra.missing !== 'crag') seedEncryptedPackage(project)
@@ -318,12 +311,9 @@ test('auto-numbering skips ids a deleted VM left behind in account history', asy
 })
 
 test('create binds an explicitly chosen exit instead of auto-allocating', async () => {
+  const testDb = await openTestDatabase({ global: true, prefix: 'create_exit' })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-exit-'))
-  const pool = new ProxyPool({
-    db: makeStubDb(),
-    dataDir: root,
-    geoLookup: async () => ({ ok: false, error: 'offline' }),
-  })
+  const pool = new ProxyPool({ dataDir: root, geoLookup: async () => ({ ok: false, error: 'offline' }) })
   pool.stopScheduler()
   try {
     const socks = pool.importLines('1.2.3.4:1080').items[0].id
@@ -343,6 +333,7 @@ test('create binds an explicitly chosen exit instead of auto-allocating', async 
     )
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
+    await testDb.close()
   }
 })
 
@@ -369,12 +360,9 @@ test('create stamps docker machine from routing defaults', async () => {
 })
 
 test('create refuses an unknown or full exit before writing the slot', async () => {
+  const testDb = await openTestDatabase({ global: true, prefix: 'create_exit_bad' })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-exit-bad-'))
-  const pool = new ProxyPool({
-    db: makeStubDb(),
-    dataDir: root,
-    geoLookup: async () => ({ ok: false, error: 'offline' }),
-  })
+  const pool = new ProxyPool({ dataDir: root, geoLookup: async () => ({ ok: false, error: 'offline' }) })
   pool.stopScheduler()
   try {
     const missing = makeCreateHandler(root, { id: 'vm-x', start: false, proxy_id: 'px-nope' }, pool)
@@ -391,6 +379,7 @@ test('create refuses an unknown or full exit before writing the slot', async () 
     assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-x.json')), false)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
+    await testDb.close()
   }
 })
 
@@ -625,9 +614,9 @@ test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_cod
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-slotcode-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
-  const pgDb = await openTestDatabase({ prefix: 'kin_create_slotcode' })
-  t.after(() => pgDb.close())
-  const slotRegistry = createSlotIdentityRegistry({ db: pgDb.db })
+  const testDb = await openTestDatabase({ global: true, prefix: 'create_slotcode' })
+  t.after(() => testDb.close())
+  const slotRegistry = createSlotIdentityRegistry({ db: testDb.db })
 
   // 1. Anthropic without explicit name -> name defaults to vm-a-01
   const claude1 = makeCreateHandler(root, { start: false, auto_allocate_proxy: false }, null, null, { slotRegistry })
@@ -679,15 +668,16 @@ test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_cod
 
 test('Codex host create defaults to runtime.type=host, creates unified computer profile, exposes detail & health, and supports fingerprint/reset + migrate-host + Strategy 2A proxy rebind', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-host-panel-'))
-  const pgDb = await openTestDatabase({ prefix: 'kin_codex_host_panel' })
+  const testDb = await openTestDatabase({ global: true, prefix: 'codex_host' })
+  const db = testDb.db
   const proxyPool = new ProxyPool({
-    db: pgDb.db,
+    db,
     geoLookup: async () => ({ ok: false, error: 'offline_test' }),
     geoV6Lookup: async () => ({ ok: false, error: 'offline_test' }),
   })
   t.after(async () => {
     proxyPool.stopScheduler()
-    await pgDb.close()
+    await testDb.close()
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })

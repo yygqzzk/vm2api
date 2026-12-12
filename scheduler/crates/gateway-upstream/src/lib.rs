@@ -7,9 +7,11 @@ pub mod craggemini_client;
 pub mod debug_log;
 pub mod error;
 pub mod failover;
+pub mod google_ai_plan;
 pub mod lease_guard;
 pub mod log_fields;
 pub mod media_materialize;
+pub mod output_limiter;
 pub mod pricing;
 pub mod quota_headers;
 pub mod routing_gates;
@@ -24,9 +26,11 @@ pub use craggemini_client::*;
 pub use debug_log::*;
 pub use error::*;
 pub use failover::*;
+pub use google_ai_plan::*;
 pub use lease_guard::*;
 pub use log_fields::*;
 pub use media_materialize::*;
+pub use output_limiter::*;
 pub use pricing::*;
 pub use quota_headers::*;
 pub use routing_gates::*;
@@ -117,6 +121,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -178,6 +183,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: Some(10u16.saturating_sub(idx as u16).max(1)),
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: (idx as i32) + 1,
             });
         }
@@ -784,6 +790,7 @@ mod tests {
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
             daily_session_creations: vec![],
+            ..Default::default()
         });
         engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
 
@@ -2657,7 +2664,7 @@ mod tests {
         );
 
         let raw = Bytes::from_static(
-            br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"tools":[{"name":"my_custom_tool","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"call tool"}]}"#,
+            br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"tools":[{"name":"my_custom_tool","input_schema":{"type":"object"}},{"name":"bad tool!","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"call tool"}]}"#,
         );
         let inbound = parse_anthropic_inbound(raw).unwrap();
         let ctx = sample_ctx("req-nh-1")
@@ -2671,23 +2678,24 @@ mod tests {
         let downstream = String::from_utf8(collect_rx_bytes(resp.body_rx).await).unwrap();
         wait_until_zero_leases(&engine, 1000).await;
 
-        // 1. Upstream received prepared body (tool rewritten to mcp__* and eager_input_streaming injected).
+        // 1. Upstream received prepared body (valid tool passed flat 1:1, invalid sanitized, eager_input_streaming injected).
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_upstream_body.lock().unwrap()).unwrap();
         let sent_tool_name = sent_json["tools"][0]["name"].as_str().unwrap();
-        assert!(
-            sent_tool_name.starts_with("mcp__"),
-            "expected mcp__ tool rewrite in prepared body, got {sent_tool_name}"
+        assert_eq!(
+            sent_tool_name, "my_custom_tool",
+            "expected flat 1:1 passthrough for valid custom tool, got {sent_tool_name}"
         );
+        assert_eq!(sent_json["tools"][1]["name"], "bad_tool_");
         assert_eq!(sent_json["tools"][0]["eager_input_streaming"], true);
 
         // 2. Downstream NEVER sees internal frames (`kin_outbound_headers` / `kin_provider_result`).
         assert!(!downstream.contains("kin_outbound_headers"));
         assert!(!downstream.contains("kin_provider_result"));
-        // 3. Downstream tool name is restored back to `my_custom_tool` via StatefulTransform!
+        // 3. Downstream tool name matches `my_custom_tool`!
         assert!(
             downstream.contains("\"name\":\"my_custom_tool\""),
-            "expected restored tool name in downstream SSE, got: {downstream}"
+            "expected tool name in downstream SSE, got: {downstream}"
         );
 
         // 4. Authoritative billing from `kin_provider_result` (2000 in / 1000 out -> $0.006 + $0.015 = $0.021).
@@ -2953,9 +2961,13 @@ mod tests {
                             *body_store.lock().unwrap() = bytes.to_vec();
                             let parsed: serde_json::Value =
                                 serde_json::from_slice(&bytes).unwrap_or_default();
-                            let wire_tool_name = parsed["tools"][0]["name"]
+                            let wire_tool_0 = parsed["tools"][0]["name"]
                                 .as_str()
-                                .unwrap_or("mcp__custom_calc")
+                                .unwrap_or("custom_calc")
+                                .to_owned();
+                            let wire_tool_1 = parsed["tools"][1]["name"]
+                                .as_str()
+                                .unwrap_or("bad_tool_")
                                 .to_owned();
                             let mapped_tool_id = parsed["messages"][1]["content"][0]["id"]
                                 .as_str()
@@ -2972,14 +2984,14 @@ mod tests {
                                     {
                                         "type": "tool_use",
                                         "id": mapped_tool_id,
-                                        "name": wire_tool_name,
+                                        "name": wire_tool_0,
                                         "input": {"x": 1}
                                     },
                                     {
                                         "type": "tool_addition",
                                         "tool": {
                                             "type": "tool_definition",
-                                            "definition": {"name": wire_tool_name}
+                                            "definition": {"name": wire_tool_1}
                                         }
                                     }
                                 ],
@@ -3032,7 +3044,7 @@ mod tests {
 
         let orig_tool_id = "toolu_01ABCDEFGHIJKLMNOPQRSTUV";
         let raw = Bytes::from(format!(
-            r#"{{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"tools":[{{"name":"custom_calc","input_schema":{{"type":"object","properties":{{"x":{{"type":"number"}}}}}}}}],"messages":[{{"role":"user","content":"run"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"{orig_tool_id}","name":"custom_calc","input":{{"x":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{orig_tool_id}","content":"ok"}}]}}]}}"#
+            r#"{{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"tools":[{{"name":"custom_calc","input_schema":{{"type":"object","properties":{{"x":{{"type":"number"}}}}}}}},{{"name":"bad tool!","input_schema":{{"type":"object"}}}}],"messages":[{{"role":"user","content":"run"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"{orig_tool_id}","name":"custom_calc","input":{{"x":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{orig_tool_id}","content":"ok"}}]}}]}}"#
         ));
         let inbound = parse_anthropic_inbound(raw).unwrap();
         let opts = gateway_proto::AnthropicBodyPrepOptions {
@@ -3047,17 +3059,18 @@ mod tests {
             .expect("non-streaming request should succeed");
         assert_eq!(resp.status, StatusCode::OK);
 
-        // Upstream received rewritten 3-segment tool name (`mcp__ext__custom_calc`) & anonymized Feistel ID.
+        // Upstream received flat passthrough `custom_calc`, sanitized `bad_tool_`, & anonymized Feistel ID.
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_body.lock().unwrap()).unwrap();
-        assert_eq!(sent_json["tools"][0]["name"], "mcp__ext__custom_calc");
+        assert_eq!(sent_json["tools"][0]["name"], "custom_calc");
+        assert_eq!(sent_json["tools"][1]["name"], "bad_tool_");
         assert_eq!(
             sent_json["tools"][0]["input_schema"]["properties"]["x"]["type"],
             "number"
         );
         assert_ne!(sent_json["messages"][1]["content"][0]["id"], orig_tool_id);
 
-        // Downstream non-streaming 2xx JSON has BOTH tool name and Feistel tool ID restored!
+        // Downstream non-streaming 2xx JSON restores BOTH sanitized tool name (`bad tool!`) and Feistel tool ID!
         let downstream_bytes = collect_rx_bytes(resp.body_rx).await;
         let downstream_json: serde_json::Value =
             serde_json::from_slice(&downstream_bytes).expect("valid non-stream json");
@@ -3065,7 +3078,7 @@ mod tests {
         assert_eq!(downstream_json["content"][0]["id"], orig_tool_id);
         assert_eq!(
             downstream_json["content"][1]["tool"]["definition"]["name"],
-            "custom_calc"
+            "bad tool!"
         );
         assert_eq!(engine.health().active_leases, 0);
         server_task.abort();
@@ -3941,7 +3954,7 @@ mod tests {
             ),
             Some((ModelFamily::Claude, "__virtual_claude__"))
         );
-        // Conversely, a `group_type == "gemini"` key routes `claude-sonnet-4-6` into `GeminiEnv`!
+        // Even on a `group_type == "gemini"` key, bare `claude-*` MUST stay on `ModelFamily::Claude`!
         assert_eq!(
             classify_model_family_for_request(
                 &InboundEndpointKind::AnthropicMessages,
@@ -3950,10 +3963,26 @@ mod tests {
                 None,
                 &empty_routing,
             ),
-            Some((ModelFamily::Gemini, "__virtual_gemini__"))
+            Some((ModelFamily::Claude, "__virtual_claude__"))
         );
-        // Explicit `ag-` prefix and `nano-banana-2` always route into `GeminiEnv` across protocols.
-        for model in ["ag-claude-sonnet-4-6", "nano-banana-2", "gemini-2.5-pro"] {
+        // Legacy `ag-claude-*` must be strictly rejected (`None`).
+        assert_eq!(
+            classify_model_family_for_request(
+                &InboundEndpointKind::AnthropicMessages,
+                "ag-claude-sonnet-4-6",
+                &gemini_scoped_key,
+                None,
+                &empty_routing,
+            ),
+            None
+        );
+        // Explicit `anti-claude-*`, `ag-gpt-*`, `nano-banana-2`, and `gemini-*` route into `GeminiEnv`.
+        for model in [
+            "anti-claude-sonnet-4-6",
+            "ag-gpt-oss-120b-medium",
+            "nano-banana-2",
+            "gemini-2.5-pro",
+        ] {
             assert_eq!(
                 classify_model_family_for_request(
                     &InboundEndpointKind::OpenAiChatCompletions,
@@ -4256,6 +4285,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(10),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         },
                         PoolMemberConfig {
@@ -4266,6 +4296,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(5),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 2,
                         },
                     ],
@@ -4281,6 +4312,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: Some(10),
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -4290,6 +4322,18 @@ mod tests {
         };
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-w3"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap.clone(),
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+        let default_engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        default_engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-w3-default-off"),
             role: Role::Leader,
             config_version: Some(1),
             config_snapshot: snap,
@@ -4340,8 +4384,82 @@ mod tests {
         fleet.routing_raw = serde_json::json!({ "logging": { "mode": "debug" } });
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
 
-        let risk_store = Arc::new(MemRiskStore {
+        // 0) Default snapshot (`refusal_gemini_429_block_enabled` absent -> false):
+        //    Google 429 must NOT trigger 400 stop-loss or persist any 10m session ban!
+        let default_risk_store = Arc::new(MemRiskStore {
             snap: Arc::new(RefusalPolicySnapshot::default()),
+            persisted_session_bans: Mutex::new(Vec::new()),
+        });
+        let default_pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(
+            Arc::clone(&default_risk_store) as Arc<dyn RiskDataStore>,
+        ));
+        let default_runner = FailoverRunner::new(
+            Arc::clone(&default_engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+            default_pre_gate,
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let default_out = default_runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_gem_429_default_off"),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                },
+                method: "POST".to_owned(),
+                path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from_static(
+                    br#"{"contents":[{"role":"user","parts":[{"text":"default off probe"}]}]}"#,
+                ),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("key_w3_default_off"),
+                    rate_multiplier: 1.0,
+                    owner_id: Some(CompactString::const_new("owner-w3")),
+                    tier_policy: Some(serde_json::json!({ "group_id": 9 })),
+                    ..ApiKeyAuthRecord::default()
+                },
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(default_resp) = default_out else {
+            panic!(
+                "expected Immediate 429 passthrough when gemini_429_block_enabled is default off"
+            );
+        };
+        assert_eq!(default_resp.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            !String::from_utf8_lossy(&default_resp.body).contains(GEMINI_429_BLOCK_MESSAGE),
+            "default-off must NOT emit 10m refusal_guard copy"
+        );
+        assert!(
+            default_risk_store
+                .persisted_session_bans
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "default-off must NOT persist any 10m Gemini 429 session ban"
+        );
+        // Reset hit counters for the opt-in test below.
+        genv_a_hits.store(0, Ordering::SeqCst);
+        genv_b_hits.store(0, Ordering::SeqCst);
+
+        let mut opt_in_snap = RefusalPolicySnapshot::default();
+        opt_in_snap.settings.insert(
+            "refusal_gemini_429_block_enabled".to_owned(),
+            serde_json::json!(true),
+        );
+        let risk_store = Arc::new(MemRiskStore {
+            snap: Arc::new(opt_in_snap),
             persisted_session_bans: Mutex::new(Vec::new()),
         });
         let pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(Arc::clone(
@@ -4468,11 +4586,13 @@ mod tests {
             node_key: CompactString::const_new("gemini_env:genv-a"),
             model_scope: None,
             permanent_only: false,
+            ..Default::default()
         });
         engine.unrest(scheduler_proto::UnrestRequest {
             node_key: CompactString::const_new("gemini_env:genv-b"),
             model_scope: None,
             permanent_only: false,
+            ..Default::default()
         });
         let mut shared_hdrs = HeaderMap::new();
         shared_hdrs.insert(
@@ -4620,6 +4740,204 @@ mod tests {
         cvm_srv.abort();
     }
 
+    async fn run_inbound_gate(
+        request_id: &'static str,
+        headers: HeaderMap,
+        raw_body: &'static [u8],
+        status: StatusCode,
+        log_mode: &'static str,
+    ) -> (serde_json::Value, Arc<MockLogSink>) {
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": true,
+                    "blocked_clients": { "openclaw": true }
+                },
+                "logging": { "mode": log_mode }
+            }),
+            ..MockFleetStore::default()
+        });
+        let log_sink = Arc::new(MockLogSink::default());
+        let runner = FailoverRunner::new(
+            sample_engine_with_claude_vm(),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet),
+            log_sink.clone(),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let outcome = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new(request_id),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers,
+                raw_body: Bytes::from_static(raw_body),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("k_managed"),
+                    role: CompactString::const_new("user"),
+                    rate_multiplier: 1.0,
+                    ..ApiKeyAuthRecord::default()
+                },
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(rendered) = outcome else {
+            panic!("expected immediate response from inbound gate");
+        };
+        assert_eq!(rendered.status, status);
+        let body = serde_json::from_slice(&rendered.body).unwrap();
+        (body, log_sink)
+    }
+
+    async fn assert_inbound_gate_log(
+        request_id: &'static str,
+        headers: HeaderMap,
+        raw_body: &'static [u8],
+        status: StatusCode,
+    ) -> (UsageLogRow, serde_json::Value) {
+        let (body, log_sink) =
+            run_inbound_gate(request_id, headers, raw_body, status, "debug").await;
+        let usage_rows = log_sink.usage.lock().unwrap();
+        assert_eq!(usage_rows.len(), 1, "missing usage row for {request_id}");
+        let usage = &usage_rows[0];
+        assert_eq!(usage.request_id, request_id);
+        assert_eq!(usage.status, Some(i32::from(status.as_u16())));
+        assert!(log_sink.attempts.lock().unwrap().is_empty());
+        let debug_rows = log_sink.debug.lock().unwrap();
+        assert_eq!(debug_rows.len(), 1);
+        assert_eq!(debug_rows[0].request_id, request_id);
+        let debug: serde_json::Value = serde_json::from_str(&debug_rows[0].record_json).unwrap();
+        assert_eq!(debug["inbound_body"]["model"], "claude-haiku-4-5");
+        assert_eq!(debug["response"]["status"], status.as_u16());
+        (usage.clone(), body)
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_claude_code_only_rejection() {
+        let (usage, body) = assert_inbound_gate_log(
+            "req_cco",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "claude_code_only");
+        assert_eq!(usage.final_state.as_deref(), Some("claude_code_only"));
+        assert_eq!(usage.error_code.as_deref(), Some("claude_code_only"));
+        assert_eq!(
+            usage.error_message.as_deref(),
+            Some("当前仅允许官方 Claude Code 客户端调用 Claude 模型。请使用 Claude 官方客户端。")
+        );
+        let details: serde_json::Value =
+            serde_json::from_str(usage.error_details.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            details["fail_reasons"],
+            serde_json::json!(["invalid_user_id"])
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_blocked_client_rejection() {
+        let (usage, body) = assert_inbound_gate_log(
+            "req_client_blocked",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"mcp__openclaw__search","input_schema":{"type":"object"}}]}"#,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "blocked_client");
+        assert_eq!(usage.final_state.as_deref(), Some("client_blocked"));
+        assert_eq!(usage.error_code.as_deref(), Some("client_blocked"));
+        assert_eq!(
+            usage.error_message.as_deref(),
+            Some("当前不支持 OpenClaw 客户端调用 Claude 模型。")
+        );
+        assert_eq!(usage.has_tools, Some(1));
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_desktop_connection_probe() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0"),
+        );
+        headers.insert(
+            "anthropic-version",
+            http::HeaderValue::from_static("2023-06-01"),
+        );
+        let (usage, body) = assert_inbound_gate_log(
+            "req_desktop_probe",
+            headers,
+            br#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(body["content"][0]["text"], "OK");
+        assert_eq!(
+            usage.final_state.as_deref(),
+            Some("desktop-connection-probe")
+        );
+        assert_eq!(usage.via.as_deref(), Some("desktop-connection-probe"));
+        assert_eq!(usage.error_code, None);
+        assert_eq!(usage.error_message, None);
+        assert_eq!(usage.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(usage.attempt_count, Some(0));
+        assert_eq!(usage.upstream_status, None);
+        assert_eq!((usage.input_tokens, usage.output_tokens), (0, 0));
+        assert_eq!(
+            usage.user_agent.as_deref(),
+            Some("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_off_mode_writes_nothing() {
+        // `logging.mode = off` only silences the log: the reject / local probe answer is unchanged.
+        let (body, log_sink) = run_inbound_gate(
+            "req_cco_off",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+            StatusCode::FORBIDDEN,
+            "off",
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "claude_code_only");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0"),
+        );
+        headers.insert(
+            "anthropic-version",
+            http::HeaderValue::from_static("2023-06-01"),
+        );
+        let (probe, probe_sink) = run_inbound_gate(
+            "req_probe_off",
+            headers,
+            br#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#,
+            StatusCode::OK,
+            "off",
+        )
+        .await;
+        assert_eq!(probe["content"][0]["text"], "OK");
+        for sink in [&log_sink, &probe_sink] {
+            assert!(sink.usage.lock().unwrap().is_empty());
+            assert!(sink.debug.lock().unwrap().is_empty());
+            assert!(sink.attempts.lock().unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates() {
         // Slot server: 1st request returns 400 rejecting `cache-diagnosis-2026-04-07`;
@@ -4709,6 +5027,7 @@ mod tests {
                 "compatibility": {
                     "claude_code_only": true,
                     "count_tokens": true,
+                    "count_tokens_mode": "passthrough",
                     "blocked_clients": { "openclaw": true }
                 },
                 "anthropic": {
@@ -4887,6 +5206,191 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn count_tokens_modes_calibrated_local_and_passthrough() {
+        use http::{HeaderMap, StatusCode};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1 as hyper_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let ct_hits = Arc::new(AtomicUsize::new(0));
+        let ct_hits_srv = Arc::clone(&ct_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&ct_hits_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(StreamBody::new(futures_util::stream::once(
+                                                async {
+                                                    Ok::<_, Infallible>(Frame::data(
+                                                        Bytes::from_static(
+                                                            br#"{"input_tokens":4500}"#,
+                                                        ),
+                                                    ))
+                                                },
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = sample_engine_with_claude_vm();
+        let mut fleet = MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": false
+                }
+            }),
+            ..MockFleetStore::default()
+        };
+        fleet.vms.insert(
+            "vm1".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm1"),
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-vm1")),
+                proxy_url: Some(format!("http://{addr}")),
+                virtual_cwd: Some("/workspace/slot-vm1".to_owned()),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+
+        let managed_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("k_ct_modes"),
+            role: CompactString::const_new("user"),
+            rate_multiplier: 1.0,
+            ..ApiKeyAuthRecord::default()
+        };
+        let mk_req = |id: &str, body: &'static [u8]| UnifiedRequestContext {
+            request_id: CompactString::from(id),
+            endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+            method: "POST".to_owned(),
+            path: "/v1/messages/count_tokens".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(body),
+            api_key: managed_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+
+        // 1) Default open + calibrated mode: hits upstream (4500), deducts injected 4-block overhead -> << 4500
+        let res_cal = runner
+            .execute_unified(mk_req(
+                "req_cal",
+                r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"你好世界"}]}"#
+                    .as_bytes(),
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(cal_resp) = res_cal else {
+            panic!("expected immediate response");
+        };
+        assert_eq!(cal_resp.status, StatusCode::OK);
+        let cal_json: serde_json::Value = serde_json::from_slice(&cal_resp.body).unwrap();
+        let cal_tokens = cal_json["input_tokens"].as_u64().unwrap();
+        assert!(
+            cal_tokens > 0 && cal_tokens < 3000,
+            "calibrated count_tokens must deduct injected official prompt overhead from 4500, got {cal_tokens}"
+        );
+        assert_eq!(ct_hits.load(Ordering::SeqCst), 1);
+
+        // 2) `local` mode: zero upstream hits, CJK estimate == 13
+        let mut fleet_local = MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": false,
+                    "count_tokens": true,
+                    "count_tokens_mode": "local"
+                }
+            }),
+            ..MockFleetStore::default()
+        };
+        fleet_local.vms.insert(
+            "vm1".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm1"),
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-vm1")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_local_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet_local);
+        let runner_local = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_local_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_local_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let res_local = runner_local
+            .execute_unified(mk_req(
+                "req_local",
+                r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"你好世界"}]}"#
+                    .as_bytes(),
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(local_resp) = res_local else {
+            panic!("expected immediate local response");
+        };
+        assert_eq!(local_resp.status, StatusCode::OK);
+        let local_json: serde_json::Value = serde_json::from_slice(&local_resp.body).unwrap();
+        assert_eq!(local_json["input_tokens"].as_u64(), Some(13));
+        assert_eq!(
+            ct_hits.load(Ordering::SeqCst),
+            1,
+            "local mode must not dial upstream"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
     async fn unified_responses_compact_is_gemini_only_routes_to_craggemini_and_falls_back_on_404() {
         use gateway_proto::wire::openai_responses::decode_compaction_summary;
         use http::{HeaderMap, StatusCode};
@@ -5012,6 +5516,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -5525,6 +6030,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(10),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         },
                         PoolMemberConfig {
@@ -5535,6 +6041,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(5),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 2,
                         },
                     ],
@@ -5569,8 +6076,13 @@ mod tests {
                 );
             }
             let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+            let mut opt_in_snap = RefusalPolicySnapshot::default();
+            opt_in_snap.settings.insert(
+                "refusal_gemini_429_block_enabled".to_owned(),
+                serde_json::json!(true),
+            );
             let risk_store = Arc::new(MemRiskStore {
-                snap: Arc::new(RefusalPolicySnapshot::default()),
+                snap: Arc::new(opt_in_snap),
                 bans: Mutex::new(Vec::new()),
             });
             let pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(
@@ -5794,6 +6306,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -5999,6 +6512,7 @@ mod tests {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 1,
         };
         engine.bootstrap(BootstrapRequest {
@@ -6526,6 +7040,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: Some(weight),
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: order,
             };
             let snap = ConfigSnapshot {
@@ -6556,6 +7071,7 @@ mod tests {
                 initial_telemetry: vec![],
                 sticky_reset_watermarks: vec![],
                 daily_session_creations: vec![],
+                ..Default::default()
             });
 
             // Warm up Provider::Google so `poison_tracker` treats the provider as healthy.
@@ -6612,6 +7128,7 @@ mod tests {
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
 
             let mut fleet = MockFleetStore {
@@ -6922,6 +7439,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -7238,6 +7756,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -7764,6 +8283,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -8125,6 +8645,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: Some(10),
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -8801,6 +9322,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: Some(10),
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()

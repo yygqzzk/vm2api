@@ -143,13 +143,13 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.25.x'
+          go-version: '1.26.x'
           cache-dependency-path: |
             worker/go.sum
             api-kernel/go.sum
@@ -255,7 +255,7 @@ jobs:
           git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
@@ -296,11 +296,11 @@ jobs:
       - uses: docker/setup-buildx-action@v3
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
       - uses: actions/setup-go@v7
         if: needs.changes.outputs.slot_browser == 'true'
         with:
-          go-version: '1.25.x'
+          go-version: '1.26.x'
           cache-dependency-path: worker/go.sum
       - run: npm ci
         if: needs.changes.outputs.slot_browser == 'true'

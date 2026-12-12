@@ -41,6 +41,7 @@ import { modelsDevMeta } from './price-catalog.mjs'
 import { listOfficialModels, validateOfficialModel } from '../protocol/models.mjs'
 import { refreshCodexSlotAccessToken } from '../oauth/openai-quota.mjs'
 import { fetchChatgptModelCatalog, resolveCodexCatalogVersion, CODEX_USER_AGENT } from '../protocol/codex-models.mjs'
+import { codexUserAgentOverride } from '../protocol/codex-route.mjs'
 import { isGptSeriesId } from '../protocol/gpt-ids.mjs'
 import {
   resolveInferenceEngine,
@@ -183,6 +184,7 @@ export async function syncCodexCatalog({
   rotate = true,
   catalogClientVersion = 'auto',
   codexKernelOps = null,
+  userAgent = undefined,
 } = {}) {
   if (!projectRoot) {
     return { ok: false, error: 'invalid_request', message: 'projectRoot required', ids: [], synced: 0 }
@@ -308,6 +310,7 @@ export async function syncCodexCatalog({
             fallbackIdToken: account.id_token,
             fallbackExpiresAt: account.expires_at,
             fetchImpl,
+            userAgent,
           })
           if (!tok.ok) {
             lastError = {
@@ -1398,6 +1401,7 @@ export async function runVmTestChat(opts = {}) {
             fallbackIdToken: first.id_token,
             fallbackExpiresAt: first.expires_at,
             fetchImpl: opts.fetchImpl,
+            userAgent: codexUserAgentOverride(routing) || undefined,
           })
           if (tok.ok) {
             result = await postV1Responses({

@@ -29,6 +29,16 @@ test('default map rewrites codex-auto-review before platform detect', () => {
   assert.equal(platform.model, 'gpt-6-luna')
 })
 
+test('Astra 6.3 alias forwards the canonical model and respects its policy', () => {
+  resetGptModelPolicy()
+  const input = { model: 'gpt-astra-6.3', input: 'hello', stream: true }
+  const rewrite = applyCodexInboundModelRewrite(input, {})
+  assert.equal(rewrite.requestedModel, input.model)
+  assert.deepEqual(rewrite.body, { ...input, model: 'gpt-6.3-astra' })
+  saveGptModelPolicy({ models: { 'gpt-6.3-astra': { enabled: false } } })
+  assert.equal(applyCodexInboundModelRewrite(input, {}).code, 'model_disabled')
+})
+
 test('literal detectInboundPlatform still fail-closes codex-auto-review', () => {
   assert.equal(detectInboundPlatform('codex-auto-review').ok, false)
 })

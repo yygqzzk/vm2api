@@ -253,11 +253,12 @@ test('panel save keeps the synced catalog; only a sync writes it', async (t) => 
   assert.equal(getGptModelPolicy().models['gpt-7'].catalog, undefined)
 })
 
-test('the static fallback catalog ships the 6.2 series enabled', async (t) => {
+test('the static fallback catalog ships the 6.2 and 6.3 models enabled', async (t) => {
   await withDb(t)
   assert.equal(isGptModelEnabled('gpt-6.2-astra'), true)
   assert.equal(isGptModelEnabled('gpt-6.2-sol'), true)
   const ids = listGptPolicyModels().map((m) => m.id)
+  assert.equal(ids[0], 'gpt-6.3-astra')
   assert.ok(ids.includes('gpt-6.2-astra'))
   assert.ok(ids.includes('gpt-6.2-sol'))
   // 6.2 sorts ahead of the 6.1 and 6 entries on the models page.
@@ -320,6 +321,24 @@ test('the backfill corrects a 6.2 row the old sync default had disabled, keeping
   const row = getGptModelPolicy().models['gpt-6.2-astra']
   assert.equal(row.enabled, true)
   assert.equal(row.catalog.context_window, 9)
+})
+
+test('generation 3 installs Astra on older catalogs and respects an existing disabled row', async (t) => {
+  await withDb(t)
+  const settings = new SettingsRepo()
+  const model = 'gpt-6.3-astra'
+  for (const source of ['codex', 'panel']) {
+    for (const existing of [false, true]) {
+      const models = { 'gpt-6.2-astra': { enabled: false } }
+      if (existing) models[model] = { enabled: false, catalog: { context_window: 272000 } }
+      settings.set('gpt_model_policy', { source, version: 1, seed_version: 2, models })
+      const policy = loadGptModelPolicy({ force: true })
+      assert.equal(policy.models[model].enabled, !existing)
+      assert.equal(policy.models['gpt-6.2-astra'].enabled, false)
+      if (existing) assert.equal(policy.models[model].catalog.context_window, 272000)
+      assert.equal(settings.get('gpt_model_policy').seed_version, GPT_SEED_VERSION)
+    }
+  }
 })
 
 test('the backfill runs once; a policy already on this generation is left alone', async (t) => {

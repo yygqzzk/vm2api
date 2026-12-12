@@ -267,7 +267,7 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
     release:
       file.path.startsWith('share/crag/') || file.path === 'dist/crag-v2-licensed-amd64.tar.gz'
         ? manifest.crag_release || manifest.release
-        : manifest.release,
+        : file.release || manifest.release,
     mode: 0o755,
   }))
   const targetFiles = onlyCragDebian13 ? osFiles : [...coreFiles, ...osFiles]
