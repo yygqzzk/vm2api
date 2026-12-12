@@ -50,6 +50,7 @@ fn member_cfg(key: &str, nt: NodeType, id: &str, order: i32) -> PoolMemberConfig
         member_role: MemberRole::Active,
         weight_tier_override: None,
         sub_weight_override: None,
+        prompt_mask_override: None,
         member_order: order,
     }
 }
@@ -117,6 +118,7 @@ fn release_ok(engine: &SchedulerEngine, lease_id: &str) {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 }
 
@@ -173,6 +175,7 @@ async fn min_config_version_barrier_waits_for_sync_then_succeeds() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let eng_sync = Arc::clone(&eng);
@@ -231,6 +234,7 @@ async fn min_config_version_barrier_times_out_when_stale() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let mut req = base_req(
         "r1",
@@ -289,6 +293,7 @@ async fn fail_closed_pool_auth_missing_disabled_empty_and_unauthorized() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Missing pool
@@ -421,6 +426,7 @@ async fn jev_downgrade_pool_exempts_strict_pool_whitelist_and_never_pollutes_ori
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Strict key only authorized for `pool_main`, NOT `pool_jev_down`!
@@ -535,6 +541,7 @@ async fn jev_downgrade_still_enforces_tenant_and_model_boundaries() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut req = base_req(
@@ -600,6 +607,7 @@ async fn pin_node_key_requires_admin_diagnostic_and_routes_directly() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Normal key rejected
@@ -631,6 +639,117 @@ async fn pin_node_key_requires_admin_diagnostic_and_routes_directly() {
     );
 
     release_ok(&eng, &resp.lease_id);
+}
+
+#[tokio::test]
+async fn admin_diagnostic_pin_switch_never_fails_over_to_other_node() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_1"),
+                members: vec![
+                    member_cfg("claude_vm:vm_bad", NodeType::ClaudeVm, "vm_bad", 1),
+                    member_cfg("claude_vm:vm_good", NodeType::ClaudeVm, "vm_good", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm_bad",
+                    NodeType::ClaudeVm,
+                    "vm_bad",
+                    Provider::Anthropic,
+                    1,
+                    1,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:vm_good",
+                    NodeType::ClaudeVm,
+                    "vm_good",
+                    Provider::Anthropic,
+                    1,
+                    1,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        credential_health_states: vec![],
+    });
+
+    // Acquire pinned diagnostic lease on vm_bad while vm_good is healthy in the same pool.
+    let mut admin = base_req("r_pin_1", "pool_1", "m", ModelFamily::Claude, "s_pin", None);
+    admin.is_admin_diagnostic = true;
+    admin.pin_node_key = Some(CompactString::const_new("claude_vm:vm_bad"));
+    let acquired = eng.acquire(admin.clone()).await.unwrap();
+    assert_eq!(acquired.selected_node.node_key, "claude_vm:vm_bad");
+    assert_eq!(
+        acquired.explain.affinity.why,
+        Some(AffinityWhy::PinnedDiagnostic)
+    );
+
+    // Switching after failure on a pinned diagnostic request MUST fail closed rather than
+    // silently routing attempt 2 to healthy vm_good.
+    let mut next_attempt = admin;
+    next_attempt.attempt_no = 2;
+    let err = eng
+        .switch(SwitchRequest {
+            release_lease_id: acquired.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 400,
+                error_class: ErrorClass::PermanentBan,
+                error_message: Some("This organization has been disabled".to_owned()),
+                ..Default::default()
+            },
+            next_attempt,
+        })
+        .await
+        .expect_err("pinned diagnostic switch must never fail over to another node");
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+    let ScheduleError::PoolExhausted { explain, .. } = err else {
+        panic!("expected PoolExhausted");
+    };
+    assert!(
+        explain
+            .excluded
+            .iter()
+            .any(|e| e.node == "claude_vm:vm_bad" && e.detail == "pinned_diagnostic_no_failover"),
+        "expected pinned_diagnostic_no_failover exclusion detail, got: {:?}",
+        explain.excluded
+    );
+
+    // Non-admin switch with pin_node_key must also be rejected as Forbidden.
+    let normal = base_req("r_norm", "pool_1", "m", ModelFamily::Claude, "s_norm", None);
+    let acq2 = eng.acquire(normal.clone()).await.unwrap();
+    assert_eq!(acq2.selected_node.node_key, "claude_vm:vm_good");
+    let mut forged_next = normal;
+    forged_next.attempt_no = 2;
+    forged_next.is_admin_diagnostic = false;
+    forged_next.pin_node_key = Some(CompactString::const_new("claude_vm:vm_bad"));
+    let forged_err = eng
+        .switch(SwitchRequest {
+            release_lease_id: acq2.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 500,
+                error_class: ErrorClass::Server5xx,
+                ..Default::default()
+            },
+            next_attempt: forged_next,
+        })
+        .await
+        .expect_err("non-admin pin_node_key on switch must be forbidden");
+    assert_eq!(forged_err.code(), ErrorCode::Forbidden);
 }
 
 #[tokio::test]
@@ -703,6 +822,7 @@ async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_without_aff
         ],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Normal traffic must still exclude unschedulable nodes.
@@ -758,6 +878,7 @@ async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_without_aff
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let mut pin_gem_cooled = base_req(
@@ -940,6 +1061,7 @@ async fn admission_records_all_exclusion_reasons() {
         ],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let resp = eng
@@ -1018,6 +1140,7 @@ async fn scenario_b_machine_home_full_spills_immediately_and_preserves_home_bind
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // S1 binds machine m1 -> vm1 (highest tier)
@@ -1154,6 +1277,7 @@ async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_and_preserv
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Establish S1 pinned to vm1 and machine m1 homed on vm1
@@ -1324,6 +1448,7 @@ async fn scenario_c_wait_then_spill_and_strict_policies() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. WaitThenSpill: release vm1 after 30ms -> S1 gets SessionHitAfterWait on vm1!
@@ -1484,6 +1609,7 @@ async fn subagent_follows_parent_vm_and_respects_max_subagents_limit() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Subagent 1 follows parent on vm1 (even though vm2 has higher tier 9!)
@@ -1572,6 +1698,7 @@ async fn fallback_chain_depth_3_cycle_safe_and_turn2_continues_on_fallback_pool(
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let scope = ApiKeyScope {
@@ -1675,6 +1802,7 @@ async fn anthropic_cross_prompt_fallback_blocked_unless_explicitly_allowed() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let scope = ApiKeyScope {
@@ -1773,6 +1901,7 @@ async fn mixed_pool_isolates_stickiness_by_model_family_and_locks_prompt_policy_
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Same session_id + machine_id across Claude, Gemini, OpenAI in SAME mixed pool!
@@ -1899,6 +2028,7 @@ async fn anthropic_inherit_global_override_append_and_official_prompt_policies()
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let r_inh = eng
@@ -2011,6 +2141,7 @@ async fn default_pool_inherit_global_never_coerces_to_passthrough() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let r_anth = eng
@@ -2082,6 +2213,7 @@ async fn ephemeral_probe_never_writes_sticky_or_active_sessions() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut req = base_req("rp", "p1", "m", ModelFamily::Claude, "sp", Some("mp"));
@@ -2142,6 +2274,7 @@ async fn legacy_scope_key_and_allowed_node_keys_filtering() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut r = base_req(
@@ -2223,6 +2356,7 @@ async fn openai_and_google_provider_scope_pools_always_lock_passthrough_prompt()
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let ro = eng
@@ -2329,6 +2463,7 @@ async fn fallback_chain_stops_at_max_depth_three() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let scope = ApiKeyScope {
@@ -2427,6 +2562,7 @@ async fn cross_pool_sticky_isolation_for_same_session_and_machine() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let ra = eng
@@ -2512,6 +2648,7 @@ async fn strict_tenant_isolation_blocks_shared_unowned_nodes() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut r = base_req("r1", "p1", "m", ModelFamily::Claude, "s1", None);
@@ -2629,6 +2766,7 @@ async fn required_runtime_capabilities_filters_and_recovers_via_telemetry() {
         ],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Strict KVM pool admits only the node with all required capabilities=true.
@@ -2770,6 +2908,7 @@ fn two_node_engine() -> SchedulerEngine {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     eng
 }
@@ -3187,6 +3326,7 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Repeated live_snapshot calls while both nodes are free must never mutate SWRR state.
@@ -3245,6 +3385,7 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Put sess-3 into the pool wait queue while vm1 is full and vm2 is cooled.
@@ -3371,6 +3512,7 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Session "s-home" commits on vm1.
@@ -3438,6 +3580,68 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
     assert_eq!(r3.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &r3.lease_id);
 
+    // 1b. session_affinity_first = true (default): a transient busy spill is still only a stand-in,
+    //     so the home pin stays on vm1 and the next turn goes back there. A fresh session is used so
+    //     no stand-in node is remembered from step 1.
+    let r1b = eng
+        .acquire(base_req(
+            "r1b",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1b.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: r1b.lease_id.clone(),
+    });
+    release_ok(&eng, &r1b.lease_id);
+    let mut hold2_req = base_req(
+        "r-hold-2",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s-other",
+        None,
+    );
+    hold2_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let holder2 = eng.acquire(hold2_req).await.unwrap();
+    assert_eq!(holder2.selected_node.node_key, "claude_vm:vm1");
+    let r3b = eng
+        .acquire(base_req(
+            "r3b",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3b.selected_node.node_key, "claude_vm:vm2");
+    assert!(r3b.stood_in);
+    eng.commit(CommitRequest {
+        lease_id: r3b.lease_id.clone(),
+    });
+    release_ok(&eng, &r3b.lease_id);
+    release_ok(&eng, &holder2.lease_id);
+    let r3c = eng
+        .acquire(base_req(
+            "r3c",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3c.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &r3c.lease_id);
+
     // 2. session_affinity_first = true (default) -> commit on spillover node vm2 moves pin to vm2
     //    when home node vm1 is temporarily unavailable (e.g. rate-limit cooldown), whereas transient
     //    busy spill always preserves the home pin as a temporary stand-in.
@@ -3465,6 +3669,7 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let r4 = eng
@@ -3487,6 +3692,7 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
         node_key: CompactString::const_new("claude_vm:vm1"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
 
     let r5 = eng
@@ -3623,6 +3829,7 @@ async fn global_custom_prompt_mode_resolves_for_anthropic_and_blocks_cross_promp
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let r_anth = eng
@@ -3789,6 +3996,7 @@ async fn sticky_ssot_generations_reset_spill_and_subagent_parent_node() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Turn 1: fresh session -> vm1, gen 1
@@ -4079,6 +4287,7 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Seed a committed session pin on vm1
@@ -4288,6 +4497,7 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Seed s_home onto claude_vm:vm1
@@ -4495,6 +4705,7 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let mut hold_vm3_t6_req = base_req(
         "hold_vm3_t6",
@@ -4529,6 +4740,7 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
         node_key: CompactString::const_new("claude_vm:vm1"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     release_ok(&eng, &hold_vm3_t6.lease_id);
 
@@ -4629,6 +4841,7 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Seed conversation s_occ on vm1 with machine_id = mach_1, then release so in_flight == 0
@@ -4870,6 +5083,7 @@ async fn stand_in_node_counts_as_occupied_for_unbound_idle_first_while_exempting
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. Seed conversation s_cached on sonnet-only home vm1, then borrow tier-8 vm2 on gated opus
@@ -5110,6 +5324,7 @@ async fn sticky_session_disconnects_when_node_becomes_unschedulable_disabled_or_
         }],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 0. Bootstrap immediately evicts hydrated sticky pointing to an already-unschedulable node.
@@ -5452,6 +5667,7 @@ async fn legacy_session_id_dual_read_migrates_sticky_to_v2_and_derived_skip_gate
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. Seed a v1 sticky binding on g2 (order 2, whereas g1 is order 1).
@@ -5609,6 +5825,7 @@ async fn builtin_virtual_pool_empty_members_returns_retryable_503_and_recovers_a
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. Authorized request to empty built-in __virtual_gemini__ returns retryable 503 PoolExhausted
@@ -6035,6 +6252,7 @@ async fn image_pool_borrows_only_while_empty_and_isolates_global_pins() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let mut image = base_req(
         "borrow",
@@ -6132,4 +6350,195 @@ async fn image_pool_borrows_only_while_empty_and_isolates_global_pins() {
         eng.acquire(text).await.unwrap().selected_node.node_id,
         "reduced"
     );
+}
+
+#[tokio::test]
+async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement() {
+    use scheduler_core::admission::{
+        classify_anthropic_model_tier, model_matches_allowlist, model_matches_pool_allowlist,
+    };
+
+    let golden = include_str!("../../../../test/fixtures/pool-model-allowlist-golden.json");
+    let extract_str = |segment: &str, key: &str| -> Option<String> {
+        let needle = format!("\"{key}\": \"");
+        let start = segment.find(&needle)? + needle.len();
+        let rest = &segment[start..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    };
+
+    let mut tier_checked = 0usize;
+    let mut match_checked = 0usize;
+    for line in golden.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("\"tier\":") {
+            let model = extract_str(trimmed, "model").unwrap();
+            let expected = if trimmed.contains("\"tier\": \"new\"") {
+                Some("new")
+            } else if trimmed.contains("\"tier\": \"legacy\"") {
+                Some("legacy")
+            } else {
+                None
+            };
+            assert_eq!(
+                classify_anthropic_model_tier(&model),
+                expected,
+                "golden tier mismatch for {model}"
+            );
+            tier_checked += 1;
+        } else if trimmed.contains("\"allowlist\":") && trimmed.contains("\"allowed\":") {
+            let a_start = trimmed.find('[').unwrap() + 1;
+            let a_end = trimmed.find(']').unwrap();
+            let allowlist: Vec<CompactString> = trimmed[a_start..a_end]
+                .split(',')
+                .map(|s| s.trim().trim_matches('"'))
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from)
+                .collect();
+            let model = extract_str(trimmed, "model").unwrap();
+            let allowed = trimmed.contains("\"allowed\": true");
+            assert_eq!(
+                model_matches_pool_allowlist(&allowlist, &model),
+                allowed,
+                "golden match mismatch for allowlist={allowlist:?} model={model}"
+            );
+            match_checked += 1;
+        }
+    }
+    assert!(tier_checked >= 25 && match_checked >= 30);
+
+    // Anti-prefix regression on node model_allowlist
+    assert!(model_matches_allowlist(
+        &[CompactString::const_new("claude-sonnet-5")],
+        "claude-sonnet-5"
+    ));
+    assert!(!model_matches_allowlist(
+        &[CompactString::const_new("claude-sonnet-5")],
+        "claude-sonnet-5-5"
+    ));
+    assert!(!model_matches_allowlist(
+        &[CompactString::const_new("claude-fable-5")],
+        "claude-fable-5-2"
+    ));
+    assert!(model_matches_allowlist(
+        &[CompactString::const_new("claude-opus-5-5")],
+        "claude-opus-5.5"
+    ));
+
+    // End-to-end admission + static pin enforcement for pool.allowed_models
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: PoolId::from("pool_legacy_zero"),
+                slug: CompactString::const_new("legacy-zero"),
+                name: CompactString::const_new("Legacy Zero"),
+                provider_scope: ProviderScope::Anthropic,
+                system_prompt_mode: SystemPromptMode::ZeroInject,
+                allowed_models: vec![CompactString::const_new("@anthropic:legacy")],
+                members: vec![member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0)],
+                ..Default::default()
+            }],
+            nodes: vec![node_cfg(
+                "claude_vm:vm1",
+                NodeType::ClaudeVm,
+                "vm1",
+                Provider::Anthropic,
+                8,
+                8,
+                8,
+            )],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    // Legacy model succeeds
+    let ok_lease = eng
+        .acquire(base_req(
+            "req_leg_ok",
+            "pool_legacy_zero",
+            "claude-haiku-4-5-20251001",
+            ModelFamily::Claude,
+            "s_leg",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok_lease.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &ok_lease.lease_id);
+
+    // New >=5-5 model denied
+    let denied = eng
+        .acquire(base_req(
+            "req_new_denied",
+            "pool_legacy_zero",
+            "claude-opus-5-5",
+            ModelFamily::Claude,
+            "s_new",
+            None,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(denied.code(), ErrorCode::PoolExhausted);
+
+    // Static handoff filter (`request_matches_static_node`) must also enforce pool.allowed_models
+    let static_member = member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0);
+    let static_node = node_cfg(
+        "claude_vm:vm1",
+        NodeType::ClaudeVm,
+        "vm1",
+        Provider::Anthropic,
+        8,
+        8,
+        8,
+    );
+    let static_pool = PoolConfig {
+        id: PoolId::from("pool_legacy_zero"),
+        slug: CompactString::const_new("legacy-zero"),
+        name: CompactString::const_new("Legacy Zero"),
+        provider_scope: ProviderScope::Anthropic,
+        system_prompt_mode: SystemPromptMode::ZeroInject,
+        allowed_models: vec![CompactString::const_new("@anthropic:legacy")],
+        members: vec![static_member.clone()],
+        ..Default::default()
+    };
+    let req_ok_static = base_req(
+        "req_static_ok",
+        "pool_legacy_zero",
+        "claude-sonnet-4-6",
+        ModelFamily::Claude,
+        "s_stat_ok",
+        None,
+    );
+    assert!(scheduler_core::admission::request_matches_static_node(
+        &static_pool,
+        &static_member,
+        &static_node,
+        &req_ok_static,
+    ));
+    let req_denied_static = base_req(
+        "req_static_denied",
+        "pool_legacy_zero",
+        "claude-sonnet-5-5",
+        ModelFamily::Claude,
+        "s_stat_no",
+        None,
+    );
+    assert!(!scheduler_core::admission::request_matches_static_node(
+        &static_pool,
+        &static_member,
+        &static_node,
+        &req_denied_static,
+    ));
 }

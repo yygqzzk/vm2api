@@ -186,10 +186,24 @@
     }
   },
 
+  "anthropic": {
+    "brand_sanitizer": {
+      "enabled": true,
+      "replacement_mode": "claude",
+      "clean_competitor_brands": true,
+      "clean_open_source_models": true,
+      "sanitize_tools_description": true,
+      "custom_rules": []
+    }
+  },
+
   "compatibility": {
+    "count_tokens": true,
+    "count_tokens_mode": "calibrated",
     "persona_preset": "official_full",
     "craggemini_persona_preset": "official_full",
     "craggemini_inbound_system_mode": "default",
+    "craggemini_system_placement": "contents",
     "craggemini_system_prompt_rules": [],
     "overlay_preset": "off",
     "persona_park": false,
@@ -197,6 +211,7 @@
     "crag_strict_passthrough": false,
     "preserve_pruned_tool_results": false,
     "tool_result_prune_cache_mib": 32,
+    "materialize_remote_images": true,
     "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
   },
   "official_cc": {
@@ -222,6 +237,7 @@
   },
   "health_probe": {
     "enabled": false,
+    "realtime_probe": true,
     "interval_sec": 600,
     "cache_ttl_sec": 900,
     "max_stale_sec": 900,
@@ -231,6 +247,21 @@
     "intercept_warmup": true,
     "fail_closed": true,
     "run_on_start": true,
+    "cache_default": {
+      "enabled": false,
+      "text": "ok",
+      "pong_text": "pong",
+      "prefer_live_snapshot": true,
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 2
+      },
+      "model_fallback": {
+        "anthropic": "claude-haiku-4-5-20251001",
+        "openai": "gpt-5.4",
+        "google": "gemini-2.5-flash"
+      }
+    },
     "anthropic": {
       "enabled": false,
       "interval_sec": 600,
@@ -288,6 +319,7 @@
       "max_tokens": 32,
       "max_prompt_chars": 16,
       "prompts": ["hi", "hello", "ping", "test", "健康"],
+      "instructional_probes": true,
       "require_no_system": true,
       "require_no_tools": true,
       "require_single_user": true,
@@ -338,6 +370,11 @@
     "enabled": true,
     "delay_sec": 3600,
     "scan_interval_sec": 30
+  },
+  "credential_health": {
+    "claude": "enforce",
+    "codex": "enforce",
+    "gemini": "enforce"
   },
   "vm": {
     "default_runtime": "docker",

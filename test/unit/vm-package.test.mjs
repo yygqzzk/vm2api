@@ -309,7 +309,7 @@ test('user cannot download a package and cannot import past the create quota', a
 test('tenant package import is forbidden even with quota and an owned SOCKS', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-tenant-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = makePool(t)
+  const pool = await makePool(t)
   const panelUsers = { getById: () => ({ vm_create_quota: 5 }) }
   const local = claudePackage('vm-t-local')
   local.proxy = { kind: 'local' }

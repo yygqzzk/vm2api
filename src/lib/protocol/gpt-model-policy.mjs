@@ -9,7 +9,7 @@ import { IMAGE_TOOL_MODELS, canonicalImageToolModel } from './image-tool-models.
 const SETTINGS_KEY = 'gpt_model_policy'
 
 /** Generation of the static fallback catalog below. Stored policies without the field are gen 1. */
-export const GPT_SEED_VERSION = 2
+export const GPT_SEED_VERSION = 3
 
 /**
  * Ids each seed generation added over the previous one. The load-time migration touches only
@@ -18,6 +18,7 @@ export const GPT_SEED_VERSION = 2
  */
 const SEED_ADDITIONS = Object.freeze({
   2: Object.freeze(['gpt-6.2-astra', 'gpt-6.2-sol']),
+  3: Object.freeze(['gpt-6.3-astra']),
 })
 
 const CAP_GPT = {
@@ -137,6 +138,7 @@ function normalizeImageTools(raw, base = null) {
 export function seedGptPolicy() {
   const models = {}
   for (const [id, extra] of [
+    ['gpt-6.3-astra', { display_name: 'GPT-6.3 Astra', sort: 61 }],
     ['gpt-6.2-astra', { display_name: 'GPT-6.2 Astra', sort: 62 }],
     ['gpt-6.2-sol', { display_name: 'GPT-6.2 Sol', sort: 63 }],
     ['gpt-6-astra', { display_name: 'GPT-6 Astra', sort: 66 }],
@@ -192,9 +194,8 @@ function persist() {
  * One-shot backfill of the ids a newer seed generation introduced, guarded by `seed_version`.
  * A policy already synced from the account catalog (`source: 'codex'`) never merges the seed,
  * so without this a shipped seed addition would stay invisible on every live instance.
- * An id the stored policy already carries keeps its upstream `catalog` facts and only has its
- * `enabled` corrected: before this generation that `false` was the system default for a freshly
- * synced id, not an admin decision, and the two are indistinguishable in the stored data.
+ * Generation 2 historically corrected the default-disabled 6.2 rows. Later generations
+ * add missing rows while preserving explicit admin choices and live catalog metadata.
  * @returns {boolean} true when the policy changed and must be persisted
  */
 function applySeedAdditions(stored) {
@@ -207,8 +208,8 @@ function applySeedAdditions(stored) {
     for (const id of SEED_ADDITIONS[version] || []) {
       const seedRow = seed.models[id]
       if (!seedRow) continue
-      if (policy.models[id]) policy.models[id].enabled = seedRow.enabled !== false
-      else policy.models[id] = { ...seedRow }
+      if (!policy.models[id]) policy.models[id] = { ...seedRow }
+      else if (version === 2) policy.models[id].enabled = seedRow.enabled !== false
     }
   }
   policy.seed_version = GPT_SEED_VERSION
