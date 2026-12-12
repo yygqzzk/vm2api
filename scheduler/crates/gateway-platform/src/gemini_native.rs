@@ -166,6 +166,10 @@ pub struct GeminiNativeBuilderConfig {
     pub max_acp_prompt_text_bytes: usize,
     pub max_oom_text_bytes: usize,
     pub prompt_overflow_policy: AcpPromptOverflowPolicy,
+    /// When `true` on `TargetChannel::GeminiCrag`, automatically appends `{"googleSearch": {}}`
+    /// (deduplicated) to every non-compact request unless the caller disables tools or forces
+    /// a specific function call.
+    pub default_google_search: bool,
 }
 
 impl Default for GeminiNativeBuilderConfig {
@@ -174,8 +178,26 @@ impl Default for GeminiNativeBuilderConfig {
             max_acp_prompt_text_bytes: DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
             max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES,
             prompt_overflow_policy: AcpPromptOverflowPolicy::Truncate,
+            default_google_search: false,
         }
     }
+}
+
+/// SSOT reader for `routing.gemini.default_google_search` (matches Node `routing-config.mjs`).
+/// Defaults to `true`.
+pub fn resolve_gemini_default_google_search(routing: &Value) -> bool {
+    let root = routing
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing);
+    root.get("gemini")
+        .and_then(Value::as_object)
+        .and_then(|gem| {
+            gem.get("default_google_search")
+                .or_else(|| gem.get("defaultGoogleSearch"))
+        })
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -188,6 +210,11 @@ impl GeminiNativeBuilder {
         Self { config }
     }
 
+    pub fn with_default_google_search(mut self, enabled: bool) -> Self {
+        self.config.default_google_search = enabled;
+        self
+    }
+
     /// Creates a builder with an explicit byte ceiling enforced under [`AcpPromptOverflowPolicy::Reject`].
     pub fn with_max_acp_prompt_text_bytes(max_bytes: usize) -> Self {
         Self {
@@ -195,6 +222,7 @@ impl GeminiNativeBuilder {
                 max_acp_prompt_text_bytes: max_bytes,
                 max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
                 prompt_overflow_policy: AcpPromptOverflowPolicy::Reject,
+                default_google_search: false,
             },
         }
     }
@@ -205,6 +233,7 @@ impl GeminiNativeBuilder {
                 max_acp_prompt_text_bytes: max_bytes,
                 max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
                 prompt_overflow_policy: policy,
+                default_google_search: false,
             },
         }
     }
@@ -642,9 +671,11 @@ impl PlatformBuilder for GeminiNativeBuilder {
             };
             (None, tc)
         } else {
-            let built_tools = build_gemini_tools(draft, wire_tool_name_limit);
-            let built_tc =
-                build_gemini_tool_config(draft, built_tools.is_some(), wire_tool_name_limit);
+            let inject_default_google_search =
+                is_crag && self.config.default_google_search && !forces_specific_tool(draft);
+            let (built_tools, has_func_decls) =
+                build_gemini_tools(draft, wire_tool_name_limit, inject_default_google_search);
+            let built_tc = build_gemini_tool_config(draft, has_func_decls, wire_tool_name_limit);
             (built_tools, built_tc)
         };
 
@@ -984,7 +1015,47 @@ fn resolve_system_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> &'stat
     "official_full"
 }
 
-fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GeminiEffortSignal {
+    Disabled,
+    Auto,
+    Level(&'static str),
+    Budget(u32),
+}
+
+pub(crate) fn classify_gemini_effort(raw: &str) -> GeminiEffortSignal {
+    let lower = raw.trim().to_ascii_lowercase();
+    let norm = lower.strip_prefix("thinking_level_").unwrap_or(&lower);
+    match norm {
+        "none" | "off" | "disabled" | "0" => GeminiEffortSignal::Disabled,
+        "auto" | "adaptive" => GeminiEffortSignal::Auto,
+        "minimal" | "min" => GeminiEffortSignal::Level("minimal"),
+        "low" => GeminiEffortSignal::Level("low"),
+        "medium" | "med" => GeminiEffortSignal::Level("medium"),
+        "high" => GeminiEffortSignal::Level("high"),
+        "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" => {
+            GeminiEffortSignal::Level("xhigh")
+        }
+        other => match other.parse::<i64>() {
+            Ok(0) => GeminiEffortSignal::Disabled,
+            Ok(b) if b > 0 => GeminiEffortSignal::Budget(b.min(u32::MAX as i64) as u32),
+            // Negative budgets (including `-1` dynamic auto) and any unrecognized string fall back to `auto`.
+            _ => GeminiEffortSignal::Auto,
+        },
+    }
+}
+
+pub(crate) fn is_non_thinking_gemini_model(model: &str) -> bool {
+    let lower_model = model.trim().to_ascii_lowercase();
+    lower_model.contains("-image")
+        || lower_model.contains("imagen")
+        || lower_model == "nano-banana-2"
+        || lower_model.starts_with("nano-banana-")
+        || lower_model.starts_with("gemini-1")
+        || (lower_model.starts_with("gemini-2.0") && !lower_model.contains("thinking"))
+}
+
+pub(crate) fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
     let mut s = raw.trim();
     if let Some(stripped) = s.strip_prefix("models/") {
         s = stripped.trim();
@@ -995,14 +1066,38 @@ fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
     let mut implied_effort = None;
     if let Some(open_paren) = s.rfind('(') {
         if s.ends_with(')') && open_paren > 0 {
-            let inner = s[open_paren + 1..s.len() - 1].trim().to_ascii_lowercase();
-            if matches!(
-                inner.as_str(),
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto"
-            ) {
-                implied_effort = Some(inner);
-                s = s[..open_paren].trim();
+            let stem = s[..open_paren].trim();
+            let inner = s[open_paren + 1..s.len() - 1].trim();
+            let is_google = stem.to_ascii_lowercase().starts_with("gemini-");
+            let recognized = match classify_gemini_effort(inner) {
+                GeminiEffortSignal::Disabled => Some("none".to_owned()),
+                GeminiEffortSignal::Level(lvl) => Some(lvl.to_owned()),
+                GeminiEffortSignal::Budget(b) => Some(b.to_string()),
+                GeminiEffortSignal::Auto => {
+                    let lower = inner.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "auto" | "adaptive" | "-1") || is_google {
+                        Some("auto".to_owned())
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(eff) = recognized {
+                implied_effort = Some(eff);
+                s = stem;
             }
+        }
+    }
+    if let Some(rest) = s
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("anti-"))
+        .and_then(|_| s.get(5..))
+    {
+        if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("claude-"))
+        {
+            s = rest.trim();
         }
     }
     (s.to_owned(), implied_effort)
@@ -1373,14 +1468,69 @@ fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) -> Value {
     Value::Object(out)
 }
 
-fn build_gemini_tools(draft: &AttemptDraft, wire_tool_name_limit: usize) -> Option<Vec<Value>> {
+fn forces_specific_tool(draft: &AttemptDraft) -> bool {
+    match draft.tool_choice() {
+        ToolChoice::Tool { .. } => return true,
+        ToolChoice::Allowed { submode, tools } => {
+            let mode = submode.trim().to_ascii_uppercase();
+            let allows_search = tools.iter().any(|name| {
+                let lower = name.trim().to_ascii_lowercase();
+                lower == "google_search"
+                    || lower == "googlesearch"
+                    || lower == "search_web"
+                    || lower.starts_with("web_search")
+            });
+            if mode == "NONE" || (!tools.is_empty() && !allows_search) {
+                return true;
+            }
+        }
+        ToolChoice::Auto | ToolChoice::Any | ToolChoice::None => {}
+    }
+
+    draft
+        .passthrough()
+        .extra_fields
+        .get("toolConfig")
+        .and_then(|tc| tc.get("functionCallingConfig"))
+        .and_then(Value::as_object)
+        .is_some_and(|fcc| {
+            let mode = fcc
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(|m| m.trim().to_ascii_uppercase());
+            let has_allowed_names = fcc
+                .get("allowedFunctionNames")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            matches!(mode.as_deref(), Some("ANY" | "REQUIRED")) && has_allowed_names
+        })
+}
+
+fn has_google_search_tool(tools: &[Value]) -> bool {
+    tools.iter().any(|tool| {
+        tool.as_object().is_some_and(|obj| {
+            obj.contains_key("googleSearch")
+                || obj.contains_key("google_search")
+                || obj.contains_key("googleSearchRetrieval")
+                || obj.contains_key("google_search_retrieval")
+        })
+    })
+}
+
+fn build_gemini_tools(
+    draft: &AttemptDraft,
+    wire_tool_name_limit: usize,
+    inject_default_google_search: bool,
+) -> (Option<Vec<Value>>, bool) {
     let mut func_decls: Vec<Value> = Vec::new();
     let mut extra_google_tools: Vec<Value> = Vec::new();
 
     for tool in draft.tools() {
         if let Some(srv_type) = tool.server_tool_type.as_deref() {
             if srv_type.contains("web_search") || srv_type.contains("google_search") {
-                extra_google_tools.push(json!({ "googleSearch": {} }));
+                if !has_google_search_tool(&extra_google_tools) {
+                    extra_google_tools.push(json!({ "googleSearch": {} }));
+                }
             } else if let Some(raw) = &tool.raw_server_spec {
                 let filtered = filter_allowed_keys(raw.clone(), ALLOWED_TOOL_KEYS);
                 if filtered.as_object().is_some_and(|o| !o.is_empty()) {
@@ -1411,12 +1561,17 @@ fn build_gemini_tools(draft: &AttemptDraft, wire_tool_name_limit: usize) -> Opti
         }
     }
 
+    if inject_default_google_search && !has_google_search_tool(&extra_google_tools) {
+        extra_google_tools.push(json!({ "googleSearch": {} }));
+    }
+
+    let has_func_decls = !func_decls.is_empty();
     let mut tools_out: Vec<Value> = Vec::new();
-    if !func_decls.is_empty() {
+    if has_func_decls {
         tools_out.push(json!({ "functionDeclarations": func_decls }));
     }
     tools_out.extend(extra_google_tools);
-    (!tools_out.is_empty()).then_some(tools_out)
+    ((!tools_out.is_empty()).then_some(tools_out), has_func_decls)
 }
 
 fn build_gemini_tool_config(
@@ -1531,16 +1686,13 @@ fn build_gemini_generation_config(
     }
 
     // Model-generation thinking config (`thinkingBudget` on 2.5 vs `thinkingLevel` on 3.x/4.x)
+    cfg.remove("thinkingConfig");
+    cfg.remove("thinking_config");
     let lower_model = base_model.to_ascii_lowercase();
-    let is_non_thinking_model = lower_model.contains("-image")
-        || lower_model.contains("imagen")
-        || lower_model == "nano-banana-2"
-        || lower_model.starts_with("gemini-1")
-        || (lower_model.starts_with("gemini-2.0") && !lower_model.contains("thinking"));
+    let is_non_thinking_model = is_non_thinking_gemini_model(&lower_model);
 
-    if is_non_thinking_model {
-        cfg.remove("thinkingConfig");
-    } else {
+    if !is_non_thinking_model {
+        let is_google_gemini = lower_model.starts_with("gemini-");
         let is_gen3_or_newer =
             lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4");
         let is_flash = lower_model.contains("flash");
@@ -1550,9 +1702,13 @@ fn build_gemini_generation_config(
             .filter(|s| !s.is_empty())
             .or(implied_effort);
 
-        if let Some(thinking_cfg) =
-            resolve_thinking_config(&params.thinking, effort_hint, is_gen3_or_newer, is_flash)
-        {
+        if let Some(thinking_cfg) = resolve_thinking_config(
+            &params.thinking,
+            effort_hint,
+            is_google_gemini,
+            is_gen3_or_newer,
+            is_flash,
+        ) {
             cfg.insert("thinkingConfig".to_owned(), thinking_cfg);
         }
     }
@@ -1563,25 +1719,20 @@ fn build_gemini_generation_config(
 fn resolve_thinking_config(
     mode: &ThinkingMode,
     effort_hint: Option<&str>,
+    is_google_gemini: bool,
     is_gen3_or_newer: bool,
     is_flash: bool,
 ) -> Option<Value> {
     if is_gen3_or_newer {
-        // Gemini 3.x / 4.x uses `thinkingLevel` (never `thinkingBudget`)
+        // Gemini 3.x / 4.x uses `thinkingLevel` (never `thinkingBudget`).
+        // Semantic `auto` (missing or invalid thinking param) defaults to `"medium"` (`DEFAULT_GEMINI_EFFORT`).
         match mode {
             ThinkingMode::Disabled => Some(json!({
                 "thinkingLevel": "low",
                 "includeThoughts": false
             })),
             ThinkingMode::Level { level } => {
-                if level.eq_ignore_ascii_case("none") {
-                    Some(json!({ "thinkingLevel": "low", "includeThoughts": false }))
-                } else {
-                    Some(json!({
-                        "thinkingLevel": normalize_gemini3_level(level, is_flash),
-                        "includeThoughts": true
-                    }))
-                }
+                Some(gemini3_thinking_config_for_effort(level, is_flash, true))
             }
             ThinkingMode::Enabled {
                 budget_tokens,
@@ -1590,50 +1741,43 @@ fn resolve_thinking_config(
                 if budget_tokens == &Some(0) {
                     return Some(json!({ "thinkingLevel": "low", "includeThoughts": false }));
                 }
-                let lvl = match budget_tokens {
-                    Some(b) if *b <= 1_024 => {
-                        if is_flash {
-                            "minimal"
-                        } else {
-                            "low"
-                        }
-                    }
-                    Some(b) if *b <= 4_096 => "low",
-                    Some(b) if *b <= 8_192 => "medium",
-                    Some(_) => "high",
-                    None => effort_hint
-                        .map(|e| normalize_gemini3_level(e, is_flash))
-                        .unwrap_or("high"),
-                };
                 let inc = display.as_deref() != Some("omitted");
-                Some(json!({
-                    "thinkingLevel": lvl,
-                    "includeThoughts": inc
-                }))
+                match budget_tokens {
+                    Some(b) => Some(json!({
+                        "thinkingLevel": gemini3_level_from_budget(*b, is_flash),
+                        "includeThoughts": inc
+                    })),
+                    None => match effort_hint {
+                        Some(eff) => Some(gemini3_thinking_config_for_effort(eff, is_flash, inc)),
+                        None => Some(json!({
+                            "thinkingLevel": "medium",
+                            "includeThoughts": inc
+                        })),
+                    },
+                }
             }
             ThinkingMode::Adaptive { display } => {
-                let lvl = effort_hint
-                    .map(|e| normalize_gemini3_level(e, is_flash))
-                    .unwrap_or("high");
                 let inc = display.as_deref() != Some("omitted");
-                Some(json!({
-                    "thinkingLevel": lvl,
-                    "includeThoughts": inc
-                }))
-            }
-            ThinkingMode::Unspecified => effort_hint.map(|eff| {
-                if eff.eq_ignore_ascii_case("none") {
-                    json!({ "thinkingLevel": "low", "includeThoughts": false })
-                } else {
-                    json!({
-                        "thinkingLevel": normalize_gemini3_level(eff, is_flash),
-                        "includeThoughts": true
-                    })
+                match effort_hint {
+                    Some(eff) => Some(gemini3_thinking_config_for_effort(eff, is_flash, inc)),
+                    None => Some(json!({
+                        "thinkingLevel": "medium",
+                        "includeThoughts": inc
+                    })),
                 }
-            }),
+            }
+            ThinkingMode::Unspecified => match effort_hint {
+                Some(eff) => Some(gemini3_thinking_config_for_effort(eff, is_flash, true)),
+                None if is_google_gemini => Some(json!({
+                    "thinkingLevel": "medium",
+                    "includeThoughts": true
+                })),
+                None => None,
+            },
         }
     } else {
-        // Gemini 2.5 uses `thinkingBudget` (never `thinkingLevel`)
+        // Gemini 2.5 uses `thinkingBudget` (never `thinkingLevel`).
+        // Semantic `auto` (missing or invalid thinking param) defaults to `8_192` (`medium` policy default).
         match mode {
             ThinkingMode::Disabled => Some(json!({
                 "thinkingBudget": 0,
@@ -1646,45 +1790,104 @@ fn resolve_thinking_config(
                 if budget_tokens == &Some(0) {
                     return Some(json!({ "thinkingBudget": 0, "includeThoughts": false }));
                 }
-                let budget = budget_tokens
-                    .map(|b| b.clamp(128, 24_576))
-                    .or_else(|| effort_hint.map(effort_to_gemini25_budget))
-                    .unwrap_or(8_192);
                 let inc = display.as_deref() != Some("omitted");
-                Some(json!({
-                    "thinkingBudget": budget,
-                    "includeThoughts": inc
-                }))
+                match budget_tokens {
+                    Some(b) => Some(json!({
+                        "thinkingBudget": (*b).clamp(128, 24_576),
+                        "includeThoughts": inc
+                    })),
+                    None => match effort_hint {
+                        Some(eff) => Some(gemini25_thinking_config_for_effort(eff, inc)),
+                        None => Some(json!({
+                            "thinkingBudget": 8_192,
+                            "includeThoughts": inc
+                        })),
+                    },
+                }
             }
             ThinkingMode::Adaptive { display } => {
-                let budget = effort_hint.map(effort_to_gemini25_budget).unwrap_or(16_384);
                 let inc = display.as_deref() != Some("omitted");
-                Some(json!({
-                    "thinkingBudget": budget,
-                    "includeThoughts": inc
-                }))
+                match effort_hint {
+                    Some(eff) => Some(gemini25_thinking_config_for_effort(eff, inc)),
+                    None => Some(json!({
+                        "thinkingBudget": 8_192,
+                        "includeThoughts": inc
+                    })),
+                }
             }
-            ThinkingMode::Level { level } => {
-                let budget = effort_to_gemini25_budget(level);
-                Some(json!({
-                    "thinkingBudget": budget,
-                    "includeThoughts": budget > 0
-                }))
-            }
-            ThinkingMode::Unspecified => effort_hint.map(|eff| {
-                let budget = effort_to_gemini25_budget(eff);
-                json!({
-                    "thinkingBudget": budget,
-                    "includeThoughts": budget > 0
-                })
-            }),
+            ThinkingMode::Level { level } => Some(gemini25_thinking_config_for_effort(level, true)),
+            ThinkingMode::Unspecified => match effort_hint {
+                Some(eff) => Some(gemini25_thinking_config_for_effort(eff, true)),
+                None if is_google_gemini => Some(json!({
+                    "thinkingBudget": 8_192,
+                    "includeThoughts": true
+                })),
+                None => None,
+            },
         }
+    }
+}
+
+fn gemini3_level_from_budget(budget: u32, is_flash: bool) -> &'static str {
+    if budget <= 1_024 {
+        if is_flash { "minimal" } else { "low" }
+    } else if budget <= 4_096 {
+        "low"
+    } else if budget <= 8_192 {
+        "medium"
+    } else {
+        "high"
+    }
+}
+
+fn gemini3_thinking_config_for_effort(raw: &str, is_flash: bool, include_thoughts: bool) -> Value {
+    match classify_gemini_effort(raw) {
+        GeminiEffortSignal::Disabled => json!({
+            "thinkingLevel": "low",
+            "includeThoughts": false
+        }),
+        GeminiEffortSignal::Auto => json!({
+            "thinkingLevel": "medium",
+            "includeThoughts": include_thoughts
+        }),
+        GeminiEffortSignal::Level(lvl) => json!({
+            "thinkingLevel": normalize_gemini3_level(lvl, is_flash),
+            "includeThoughts": include_thoughts
+        }),
+        GeminiEffortSignal::Budget(b) => json!({
+            "thinkingLevel": gemini3_level_from_budget(b, is_flash),
+            "includeThoughts": include_thoughts
+        }),
+    }
+}
+
+fn gemini25_thinking_config_for_effort(raw: &str, include_thoughts: bool) -> Value {
+    match classify_gemini_effort(raw) {
+        GeminiEffortSignal::Disabled => json!({
+            "thinkingBudget": 0,
+            "includeThoughts": false
+        }),
+        GeminiEffortSignal::Auto => json!({
+            "thinkingBudget": 8_192,
+            "includeThoughts": include_thoughts
+        }),
+        GeminiEffortSignal::Level(lvl) => {
+            let budget = effort_to_gemini25_budget(lvl);
+            json!({
+                "thinkingBudget": budget,
+                "includeThoughts": include_thoughts && budget > 0
+            })
+        }
+        GeminiEffortSignal::Budget(b) => json!({
+            "thinkingBudget": b.clamp(128, 24_576),
+            "includeThoughts": include_thoughts
+        }),
     }
 }
 
 fn normalize_gemini3_level(raw: &str, is_flash: bool) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "minimal" => {
+        "minimal" | "min" => {
             if is_flash {
                 "minimal"
             } else {
@@ -1692,20 +1895,20 @@ fn normalize_gemini3_level(raw: &str, is_flash: bool) -> &'static str {
             }
         }
         "low" => "low",
-        "medium" => "medium",
-        "xhigh" | "max" | "high" | "auto" => "high",
-        _ => "high",
+        "medium" | "med" | "auto" | "adaptive" => "medium",
+        "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" | "high" => "high",
+        _ => "medium",
     }
 }
 
 fn effort_to_gemini25_budget(raw: &str) -> u32 {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "none" | "0" => 0,
-        "minimal" => 1_024,
+        "none" | "off" | "disabled" | "0" => 0,
+        "minimal" | "min" => 1_024,
         "low" => 4_096,
-        "medium" => 8_192,
-        "high" | "auto" => 16_384,
-        "xhigh" | "max" => 24_576,
+        "medium" | "med" | "auto" | "adaptive" => 8_192,
+        "high" => 16_384,
+        "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" => 24_576,
         _ => 8_192,
     }
 }
@@ -2345,45 +2548,62 @@ impl GeminiUpstreamEventDecoder {
 
         // 3. Candidate parts & grounding
         let mut frame_finish_reason: Option<String> = None;
-        if let Some(cand) = chunk
-            .get("candidates")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-        {
-            self.ensure_message_start(&chunk, out);
+        if let Some(cands) = chunk.get("candidates").and_then(Value::as_array) {
+            if let Some(cand) = cands.first() {
+                self.ensure_message_start(&chunk, out);
 
-            if let Some(parts) = cand
-                .get("content")
-                .and_then(|c| c.get("parts"))
-                .and_then(Value::as_array)
-            {
-                for part in parts {
-                    self.decode_candidate_part(part, out);
+                if let Some(parts) = cand
+                    .get("content")
+                    .and_then(|c| c.get("parts"))
+                    .and_then(Value::as_array)
+                {
+                    for part in parts {
+                        self.decode_candidate_part(part, out);
+                    }
+                }
+
+                if let Some(gm) = cand.get("groundingMetadata").filter(|v| v.is_object()) {
+                    let idx = self.alloc_block_index();
+                    let query = gm
+                        .get("webSearchQueries")
+                        .and_then(Value::as_array)
+                        .and_then(|q| q.first())
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    out.push(FlatStreamEvent::SearchResult {
+                        index: idx,
+                        query,
+                        payload: gm.clone(),
+                    });
+                }
+
+                if let Some(fr) = cand
+                    .get("finishReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty() && !s.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED")
+                    })
+                {
+                    frame_finish_reason = Some(fr.to_owned());
                 }
             }
 
-            if let Some(gm) = cand.get("groundingMetadata").filter(|v| v.is_object()) {
-                let idx = self.alloc_block_index();
-                let query = gm
-                    .get("webSearchQueries")
+            // Preserve generated `inlineData` images returned across additional candidates (`candidateCount > 1`).
+            for extra_cand in cands.iter().skip(1) {
+                if let Some(parts) = extra_cand
+                    .get("content")
+                    .and_then(|c| c.get("parts"))
                     .and_then(Value::as_array)
-                    .and_then(|q| q.first())
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                out.push(FlatStreamEvent::SearchResult {
-                    index: idx,
-                    query,
-                    payload: gm.clone(),
-                });
-            }
-
-            if let Some(fr) = cand
-                .get("finishReason")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED"))
-            {
-                frame_finish_reason = Some(fr.to_owned());
+                {
+                    for part in parts {
+                        if part.as_object().is_some_and(|o| {
+                            o.contains_key("inlineData") || o.contains_key("inline_data")
+                        }) {
+                            self.decode_candidate_part(part, out);
+                        }
+                    }
+                }
             }
         }
 
@@ -2531,8 +2751,12 @@ impl GeminiUpstreamEventDecoder {
             return;
         }
 
-        // Case 3: `inlineData` media output
-        if let Some(inline) = obj.get("inlineData").and_then(Value::as_object) {
+        // Case 3: `inlineData` / `inline_data` media output
+        if let Some(inline) = obj
+            .get("inlineData")
+            .or_else(|| obj.get("inline_data"))
+            .and_then(Value::as_object)
+        {
             self.active_thinking_idx = None;
             self.active_text_idx = None;
             let mime = inline
@@ -2696,6 +2920,7 @@ impl GeminiUpstreamEventDecoder {
             cache_creation_5m_tokens: None,
             cache_creation_1h_tokens: None,
             reasoning_tokens: (self.cum_thoughts_tokens > 0).then_some(self.cum_thoughts_tokens),
+            ..FlatUsage::default()
         }));
     }
 
@@ -4458,5 +4683,551 @@ mod tests {
         let tc = gc["thinkingConfig"].as_object().unwrap();
         assert!(!tc.contains_key("include_thoughts"));
         assert!(!tc.contains_key("thinking_level"));
+    }
+
+    #[test]
+    fn gemini_image_response_modalities_and_multi_candidate_inline_data_roundtrip() {
+        // 1. Outbound builder forwards `responseModalities: ["IMAGE"]` & `imageConfig`,
+        //    and strips `thinkingConfig` for `nano-banana-pro-preview` / `gemini-3.1-flash-image`.
+        for model in ["gemini-3.1-flash-image", "nano-banana-pro-preview"] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Gemini, model, true));
+            req.params.thinking = ThinkingMode::Level {
+                level: CompactString::const_new("high"),
+            };
+            req.passthrough.gemini_generation_config = Some(json!({
+                "response_modalities": ["IMAGE"],
+                "image_config": { "aspect_ratio": "4:3" },
+                "candidate_count": 2
+            }));
+            req.items.push(FlatItem::user_text(0, "draw a pine tree"));
+            req.after_parse();
+
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-img");
+            let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+            let gc = out
+                .payload
+                .generation_config
+                .expect("expected generationConfig");
+            assert_eq!(gc["responseModalities"], json!(["IMAGE"]));
+            assert_eq!(gc["imageConfig"], json!({ "aspectRatio": "4:3" }));
+            assert_eq!(gc["candidateCount"], json!(2));
+            assert!(
+                gc.get("thinkingConfig").is_none(),
+                "image model `{model}` must not emit thinkingConfig: {gc}"
+            );
+        }
+
+        // 2. Upstream decoder preserves both `inlineData` and `inline_data` across candidates
+        //    for BOTH streaming (`GeminiStreamEncoder`) and non-streaming (`GeminiResponseRenderer`).
+        let mut dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-img")),
+            "gemini-3.1-flash-image",
+        );
+        let mut events = Vec::new();
+        let sse_frame = json!({
+            "responseId": "resp_img_1527",
+            "modelVersion": "gemini-3.1-flash-image",
+            "candidates": [
+                {
+                    "index": 0,
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } }
+                        ]
+                    },
+                    "finishReason": "STOP"
+                },
+                {
+                    "index": 1,
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "inline_data": { "mime_type": "image/webp", "data": "UklGRg==" } }
+                        ]
+                    }
+                }
+            ]
+        })
+        .to_string();
+        dec.decode_chunk(None, &sse_frame, &mut events).unwrap();
+        dec.finish(&mut events).unwrap();
+
+        // Streaming check
+        let mut stream_enc = gateway_proto::wire::gemini::GeminiStreamEncoder::sse();
+        let mut sse_out = bytes::BytesMut::new();
+        for ev in &events {
+            gateway_proto::wire::ClientStreamEncoder::encode(
+                &mut stream_enc,
+                ev.clone(),
+                &mut sse_out,
+            )
+            .unwrap();
+        }
+        gateway_proto::wire::ClientStreamEncoder::finish(&mut stream_enc, &mut sse_out).unwrap();
+        let sse_text = std::str::from_utf8(&sse_out).unwrap();
+        assert!(sse_text.contains(r#""mimeType":"image/png""#), "{sse_text}");
+        assert!(sse_text.contains(r#""data":"iVBORw0KGgo=""#), "{sse_text}");
+        assert!(
+            sse_text.contains(r#""mimeType":"image/webp""#),
+            "{sse_text}"
+        );
+        assert!(sse_text.contains(r#""data":"UklGRg==""#), "{sse_text}");
+        assert!(sse_text.contains(r#""finishReason":"STOP""#), "{sse_text}");
+
+        // Non-streaming check
+        let mut collector = FlatResultCollector::new();
+        collector.extend_events(events);
+        let collected = collector.finish().unwrap();
+        let rendered = gateway_proto::wire::ClientResponseRenderer::render(
+            &gateway_proto::wire::gemini::GeminiResponseRenderer,
+            &collected,
+        )
+        .unwrap();
+        let json_resp: Value = serde_json::from_slice(&rendered.body).unwrap();
+        let parts = json_resp["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts.len(), 2, "{json_resp}");
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[0]["inlineData"]["data"], "iVBORw0KGgo=");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/webp");
+        assert_eq!(parts[1]["inlineData"]["data"], "UklGRg==");
+    }
+
+    #[test]
+    fn default_google_search_config_reader_and_craggemini_injection_boundaries() {
+        assert!(resolve_gemini_default_google_search(&json!({})));
+        assert!(!resolve_gemini_default_google_search(&json!({
+            "gemini": { "default_google_search": false }
+        })));
+        assert!(resolve_gemini_default_google_search(&json!({
+            "gemini": { "default_google_search": true }
+        })));
+        assert!(!resolve_gemini_default_google_search(&json!({
+            "routing": { "gemini": { "default_google_search": false } }
+        })));
+
+        let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-search");
+        let direct_ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Gemini),
+            "slot-direct",
+        );
+
+        // 1. Plain chat across all 4 inbound protocols injects `{"googleSearch": {}}` on CRAGGemini
+        //    when enabled, and does NOT inject when disabled or on non-CRAG channels.
+        for proto in [
+            WireProtocol::Gemini,
+            WireProtocol::Anthropic,
+            WireProtocol::OpenAiChat,
+            WireProtocol::OpenAiResponses,
+        ] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(proto, "gemini-4-neon", true));
+            req.items
+                .push(FlatItem::user_text(0, "What happened today?"));
+            req.after_parse();
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+
+            let off = GeminiNativeBuilder::default()
+                .fill(&draft, &crag_ctx)
+                .unwrap();
+            assert!(
+                off.payload.tools.is_none(),
+                "disabled must not inject for {proto:?}"
+            );
+
+            let on = GeminiNativeBuilder::default()
+                .with_default_google_search(true)
+                .fill(&draft, &crag_ctx)
+                .unwrap();
+            assert_eq!(on.payload.tools, Some(vec![json!({ "googleSearch": {} })]));
+            assert!(on.payload.tool_config.is_none());
+
+            let direct = GeminiNativeBuilder::default()
+                .with_default_google_search(true)
+                .fill(&draft, &direct_ctx)
+                .unwrap();
+            assert!(
+                direct.payload.tools.is_none(),
+                "non-CRAG channel must not auto-inject googleSearch"
+            );
+        }
+
+        // 2. Coexists with client functionDeclarations when tool_choice is Auto, and deduplicates
+        //    when caller already passed googleSearch.
+        let mut with_tools = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiChat,
+            "gemini-4-neon",
+            true,
+        ));
+        with_tools.tools.push(FlatToolDef::function(
+            "read_file",
+            Some("Read a file".to_owned()),
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ));
+        with_tools
+            .items
+            .push(FlatItem::user_text(0, "Read Cargo.toml"));
+        with_tools.after_parse();
+        let draft_tools = AttemptDraft::from_shared(Arc::new(with_tools.clone()));
+        let out_tools = GeminiNativeBuilder::default()
+            .with_default_google_search(true)
+            .fill(&draft_tools, &crag_ctx)
+            .unwrap();
+        let tools_arr = out_tools.payload.tools.expect("expected tools");
+        assert_eq!(tools_arr.len(), 2);
+        assert!(tools_arr[0].get("functionDeclarations").is_some());
+        assert_eq!(tools_arr[1], json!({ "googleSearch": {} }));
+
+        let mut dup_req = with_tools.clone();
+        dup_req
+            .passthrough
+            .gemini_google_tools
+            .push(json!({ "googleSearch": {} }));
+        dup_req.after_parse();
+        let draft_dup = AttemptDraft::from_shared(Arc::new(dup_req));
+        let out_dup = GeminiNativeBuilder::default()
+            .with_default_google_search(true)
+            .fill(&draft_dup, &crag_ctx)
+            .unwrap();
+        let dup_arr = out_dup.payload.tools.expect("expected tools");
+        assert_eq!(
+            dup_arr
+                .iter()
+                .filter(|t| t.get("googleSearch").is_some())
+                .count(),
+            1,
+            "must not duplicate googleSearch when already present"
+        );
+
+        // 3. Skips on ToolChoice::None, ToolChoice::Tool (specific forced tool), and compact turns.
+        let mut none_req = with_tools.clone();
+        none_req.tool_choice = ToolChoice::None;
+        none_req.after_parse();
+        let out_none = GeminiNativeBuilder::default()
+            .with_default_google_search(true)
+            .fill(&AttemptDraft::from_shared(Arc::new(none_req)), &crag_ctx)
+            .unwrap();
+        assert!(out_none.payload.tools.is_none());
+
+        let mut forced_req = with_tools.clone();
+        forced_req.tool_choice = ToolChoice::Tool {
+            name: "read_file".to_owned(),
+        };
+        forced_req.after_parse();
+        let out_forced = GeminiNativeBuilder::default()
+            .with_default_google_search(true)
+            .fill(&AttemptDraft::from_shared(Arc::new(forced_req)), &crag_ctx)
+            .unwrap();
+        let forced_arr = out_forced
+            .payload
+            .tools
+            .expect("expected functionDeclarations");
+        assert_eq!(forced_arr.len(), 1);
+        assert!(forced_arr[0].get("functionDeclarations").is_some());
+
+        let mut compact_req = with_tools;
+        compact_req
+            .passthrough
+            .extra_fields
+            .insert("is_compact".to_owned(), json!(true));
+        compact_req.after_parse();
+        let out_compact = GeminiNativeBuilder::default()
+            .with_default_google_search(true)
+            .fill(&AttemptDraft::from_shared(Arc::new(compact_req)), &crag_ctx)
+            .unwrap();
+        assert!(out_compact.payload.tools.is_none());
+    }
+
+    #[test]
+    fn normalize_gemini_model_strips_anti_claude_prefix_and_keeps_ag_gpt() {
+        assert_eq!(
+            normalize_gemini_model_and_effort("models/anti-claude-sonnet-4-6(high)"),
+            ("claude-sonnet-4-6".to_owned(), Some("high".to_owned()))
+        );
+        assert_eq!(
+            normalize_gemini_model_and_effort("anti-claude-opus-4-6[1m]"),
+            ("claude-opus-4-6".to_owned(), None)
+        );
+        assert_eq!(
+            normalize_gemini_model_and_effort("ag-gpt-oss-120b-medium"),
+            ("ag-gpt-oss-120b-medium".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn builder_falls_back_to_semantic_auto_on_missing_or_invalid_thinking_across_4_inbound_protocols()
+     {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+        use gateway_proto::wire::gemini::GeminiWireParser;
+        use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let headers = HeaderMap::new();
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        ctx.account_id = CompactString::const_new("acct-1");
+
+        // 1) Missing thinking config across all 4 real inbound wire parsers on Gen 3/4 and Gen 2.5
+        let bare_cases: Vec<(&str, NormalizedFlatRequest)> = vec![
+            (
+                "gemini-gen4",
+                GeminiWireParser::new(Some("gemini-4-neon".to_owned()), false)
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "openai-chat-gen3",
+                OpenAiChatWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-3-pro",
+                            "messages": [{"role": "user", "content": "hi"}]
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "openai-responses-gen4",
+                OpenAiResponsesWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-carbon",
+                            "input": "hi"
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "anthropic-gen3",
+                AnthropicWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-3.8-flash",
+                            "max_tokens": 128,
+                            "messages": [{"role": "user", "content": "hi"}]
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+        ];
+        for (label, req) in bare_cases {
+            let out = GeminiNativeBuilder::default()
+                .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+                .unwrap();
+            let tc = &out.payload.generation_config.as_ref().unwrap()["thinkingConfig"];
+            assert_eq!(
+                tc,
+                &json!({ "thinkingLevel": "medium", "includeThoughts": true }),
+                "{label} missing thinking must default to semantic auto (medium)"
+            );
+        }
+
+        // Gen 2.5 missing thinking -> thinkingBudget: 8192
+        let bare_25 = OpenAiChatWireParser
+            .parse_normalized(
+                &serde_json::to_vec(&json!({
+                    "model": "gemini-2.5-pro",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .unwrap(),
+                &headers,
+            )
+            .unwrap();
+        let out_25 = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(bare_25)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out_25.payload.generation_config.as_ref().unwrap()["thinkingConfig"],
+            json!({ "thinkingBudget": 8192, "includeThoughts": true })
+        );
+
+        // 2) Invalid thinking parameters across all 4 inbound wire parsers + invalid paren suffix
+        let invalid_cases: Vec<(&str, NormalizedFlatRequest)> = vec![
+            (
+                "gemini-invalid-level",
+                GeminiWireParser::new(Some("gemini-4-neon".to_owned()), false)
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                            "generationConfig": { "thinkingConfig": { "thinkingLevel": "bogus" } }
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "gemini-non-object-tc",
+                GeminiWireParser::new(Some("gemini-3-pro".to_owned()), false)
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                            "generationConfig": { "thinking_config": "bad" }
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "openai-chat-invalid-effort",
+                OpenAiChatWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-neon(bogus)",
+                            "reasoning_effort": "turbo",
+                            "messages": [{"role": "user", "content": "hi"}]
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "openai-responses-invalid-effort",
+                OpenAiResponsesWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-3-pro",
+                            "reasoning": { "effort": "not_a_level" },
+                            "input": "hi"
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "anthropic-invalid-thinking-and-effort",
+                AnthropicWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-argon",
+                            "max_tokens": 128,
+                            "thinking": { "type": "unknown_mode" },
+                            "output_config": { "effort": "invalid_tier" },
+                            "messages": [{"role": "user", "content": "hi"}]
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+        ];
+        for (label, req) in invalid_cases {
+            let out = GeminiNativeBuilder::default()
+                .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+                .unwrap();
+            assert!(
+                !out.payload.model.as_deref().unwrap_or("").contains('('),
+                "{label} must strip invalid parenthesized effort from model: {:?}",
+                out.payload.model
+            );
+            let gc = out.payload.generation_config.as_ref().unwrap();
+            assert!(
+                gc.get("thinking_config").is_none(),
+                "{label} must strip snake_case thinking_config"
+            );
+            assert_eq!(
+                gc["thinkingConfig"],
+                json!({ "thinkingLevel": "medium", "includeThoughts": true }),
+                "{label} invalid thinking must fall back to semantic auto (medium)"
+            );
+        }
+
+        // 3) Explicit disable preserved across protocols (including `off`/`disabled`)
+        for (label, req) in [
+            (
+                "gemini-off",
+                GeminiWireParser::new(Some("gemini-4-neon".to_owned()), false)
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                            "generationConfig": { "thinkingConfig": { "thinkingLevel": "off" } }
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "responses-disabled",
+                OpenAiResponsesWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-neon",
+                            "reasoning": { "effort": "disabled" },
+                            "input": "hi"
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "chat-none",
+                OpenAiChatWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-neon",
+                            "reasoning_effort": "none",
+                            "messages": [{"role": "user", "content": "hi"}]
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+        ] {
+            let out = GeminiNativeBuilder::default()
+                .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+                .unwrap();
+            assert_eq!(
+                out.payload.generation_config.as_ref().unwrap()["thinkingConfig"],
+                json!({ "thinkingLevel": "low", "includeThoughts": false }),
+                "{label} explicit disable must remain disabled"
+            );
+        }
+
+        // 4) Non-thinking Google models must not get thinkingConfig injected
+        let img_req = OpenAiChatWireParser
+            .parse_normalized(
+                &serde_json::to_vec(&json!({
+                    "model": "gemini-2.0-flash",
+                    "reasoning_effort": "bogus",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .unwrap(),
+                &headers,
+            )
+            .unwrap();
+        let img_out = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(img_req)), &ctx)
+            .unwrap();
+        assert!(
+            img_out
+                .payload
+                .generation_config
+                .as_ref()
+                .and_then(|g| g.get("thinkingConfig"))
+                .is_none(),
+            "non-thinking model must omit thinkingConfig"
+        );
     }
 }

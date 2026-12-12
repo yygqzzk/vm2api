@@ -1,6 +1,7 @@
 pub mod cache_bridge;
 pub mod config;
 pub mod decompress;
+pub mod google_ai_plan_routes;
 pub mod handover;
 pub mod node_supervisor;
 pub mod p2_routes;
@@ -12,6 +13,7 @@ pub mod wiring;
 pub use cache_bridge::*;
 pub use config::*;
 pub use decompress::*;
+pub use google_ai_plan_routes::*;
 pub use handover::*;
 pub use node_supervisor::*;
 pub use p2_routes::*;
@@ -1424,7 +1426,7 @@ mod tests {
             // `gemini=false` falls back to Node, or returns 200 when enabled; either way 0 RPM burned.
             assert_ne!(r_gem_ct.status(), StatusCode::TOO_MANY_REQUESTS);
 
-            let r_ct_off = app
+            let r_ct_default = app
                 .clone()
                 .oneshot(
                     http::Request::builder()
@@ -1439,7 +1441,8 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(r_ct_off.status(), StatusCode::NOT_FOUND);
+            // `count_tokens` defaults to enabled; with no VMs it returns 503 and burns 0 RPM.
+            assert_eq!(r_ct_default.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
         let now_ms = crate::proxy::current_time_ms();
         assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);
@@ -1884,7 +1887,7 @@ mod tests {
             (
                 "/v1/messages",
                 "sk-reqid-gem",
-                r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"anti-claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
             ),
         ] {
             let resp = app_fallback

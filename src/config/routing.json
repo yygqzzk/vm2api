@@ -187,6 +187,8 @@
   },
 
   "compatibility": {
+    "count_tokens": true,
+    "count_tokens_mode": "calibrated",
     "persona_preset": "official_full",
     "craggemini_persona_preset": "official_full",
     "craggemini_inbound_system_mode": "default",
@@ -338,6 +340,11 @@
     "enabled": true,
     "delay_sec": 3600,
     "scan_interval_sec": 30
+  },
+  "credential_health": {
+    "claude": "enforce",
+    "codex": "enforce",
+    "gemini": "enforce"
   },
   "vm": {
     "default_runtime": "docker",
