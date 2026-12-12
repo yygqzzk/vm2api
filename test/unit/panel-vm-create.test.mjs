@@ -254,9 +254,14 @@ test('create returns the persisted VM when runtime start fails', async () => {
         getProxyForVm() {
           return proxy
         },
-        // A new slot without a requested zone takes its exit's.
+        // Startup refreshes the actual exit even when a cached zone exists.
         proxyTimezone() {
-          return 'Europe/Berlin'
+          return 'Asia/Hong_Kong'
+        },
+        async detectGeo(id, options) {
+          assert.equal(id, proxy.id)
+          assert.equal(options.force, true)
+          return { ok: true, geo: { timezone: 'Europe/Berlin' } }
         },
       },
     )
@@ -911,8 +916,20 @@ test('Codex ABI 2 single-writer: import, refresh (including reauthRequired->gran
       tokenPath: '/tmp/shared.token',
       token: 'tok',
     }),
+    getSharedCodexAccountHealth: async (_target, ref) => ({
+      ok: true,
+      status: 200,
+      ref,
+      credential: 'missing',
+      credential_generation: 0,
+    }),
     importCodexAccountCredential: async (_target, ref, payload) => {
-      calls.imports.push({ ref, env_generation: payload.env_generation, credential: payload.credential })
+      calls.imports.push({
+        ref,
+        env_generation: payload.env_generation,
+        expected_credential_generation: payload.expected_credential_generation,
+        credential: payload.credential,
+      })
       return { ok: true, credential_generation: 1 }
     },
     refreshCodexAccountCredential: async (_target, ref, payload) => {
@@ -943,6 +960,7 @@ test('Codex ABI 2 single-writer: import, refresh (including reauthRequired->gran
   assert.equal(imported.status, 200, JSON.stringify(imported.body))
   assert.equal(calls.imports.length, 1)
   assert.equal(calls.imports[0].env_generation, 3)
+  assert.equal(calls.imports[0].expected_credential_generation, 0)
   assert.equal(calls.imports[0].credential.access_token, 'at-shared-1')
   assert.equal(fs.existsSync(path.join(root, 'vms', vmId, 'codex-credentials.json')), false)
 
@@ -972,4 +990,169 @@ test('Codex ABI 2 single-writer: import, refresh (including reauthRequired->gran
   assert.equal(deleted.status, 200, JSON.stringify(deleted.body))
   assert.deepEqual(calls.removals, [vmId, vmId])
   assert.equal(fs.existsSync(path.join(root, 'data', 'computers', vmId)), false)
+})
+
+test('Codex ABI 2 re-import reads credential_generation (0->1->2), surfaces 409 generation_conflict, and fails closed on health errors', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-abi2-reimport-'))
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const vmId = 'vm-reimport-01'
+  fs.mkdirSync(path.join(root, 'vms', vmId), { recursive: true })
+  fs.mkdirSync(path.join(root, 'data', 'computers', vmId), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', `${vmId}.json`),
+    JSON.stringify({
+      id: vmId,
+      name: 'Reimport Codex',
+      platform: 'openai',
+      family: 'codex',
+      codex_kernel: true,
+      status: 'running',
+      runtime: { type: 'host' },
+      policy: { maxConcurrency: 7, concurrencyOverride: true, maxRpm: 15, rpmOverride: true },
+      device_id: '11111111-2222-4333-8444-555555555555',
+      codex: { installation_id: '11111111-2222-4333-8444-555555555555' },
+      proxy: { id: 'px-1', url: 'socks5://198.51.100.10:1080' },
+    }),
+  )
+
+  let kernelGeneration = 0
+  let healthOverride = null
+  let concurrentBumpTo = null
+  const seenExpected = []
+  const codexKernelOps = {
+    getCodexKernelMode: () => 'shared',
+    upsertSharedCodexAccount: async (vm) => ({
+      ok: true,
+      mode: 'shared',
+      ref: vm.id,
+      envGeneration: 2,
+      socketPath: '/tmp/shared.sock',
+      tokenPath: '/tmp/shared.token',
+      token: 'tok',
+    }),
+    getSharedCodexAccountHealth: async (_target, ref) => {
+      if (healthOverride) return healthOverride
+      return {
+        ok: false,
+        status: 200,
+        ref,
+        state: 'failing',
+        credential: kernelGeneration === 0 ? 'missing' : 'expired',
+        credential_generation: kernelGeneration === 0 ? null : kernelGeneration,
+      }
+    },
+    importCodexAccountCredential: async (_target, ref, payload) => {
+      assert.equal(ref, vmId)
+      const expected = payload.expected_credential_generation
+      seenExpected.push(expected)
+      if (concurrentBumpTo != null) {
+        kernelGeneration = concurrentBumpTo
+        concurrentBumpTo = null
+      }
+      if (expected !== kernelGeneration) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'generation_conflict',
+          error: `credential generation mismatch: expected ${expected}, actual ${kernelGeneration}`,
+        }
+      }
+      kernelGeneration += 1
+      return { ok: true, ref, credential_generation: kernelGeneration }
+    },
+  }
+
+  const invoke = async (method, urlPath, body = {}) => {
+    const h = makeCreateHandler(root, body, { unbindVm() {}, getProxyForVm: () => null }, null, {
+      codexKernelOps,
+    })
+    await h.handlePanel({ method }, {}, new URL(`http://localhost${urlPath}`))
+    return h.response
+  }
+
+  // 1. Empty slot first import: 0 -> 1
+  const first = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-1',
+    refresh_token: 'rt-1',
+    email: 'first@openai.example',
+  })
+  assert.equal(first.status, 200, JSON.stringify(first.body))
+  assert.equal(kernelGeneration, 1)
+  assert.deepEqual(seenExpected, [0])
+
+  // 2. Re-import on same slot (even when health reports ok:false / state:failing): 1 -> 2, keeps id and policy
+  const second = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-2',
+    refresh_token: 'rt-2',
+    email: 'second@openai.example',
+  })
+  assert.equal(second.status, 200, JSON.stringify(second.body))
+  assert.equal(kernelGeneration, 2)
+  assert.deepEqual(seenExpected, [0, 1])
+  const vmAfterSecond = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
+  assert.equal(vmAfterSecond.id, vmId)
+  assert.equal(vmAfterSecond.codex?.email, 'second@openai.example')
+  assert.equal(vmAfterSecond.policy?.maxConcurrency, 7)
+  assert.equal(vmAfterSecond.policy?.maxRpm, 15)
+
+  // 3. Concurrent update between health read (2) and credential import (kernel bumped to 3): returns 409 generation_conflict
+  concurrentBumpTo = 3
+  const conflict = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-stale',
+    refresh_token: 'rt-stale',
+    email: 'stale@openai.example',
+  })
+  assert.equal(conflict.status, 409, JSON.stringify(conflict.body))
+  assert.equal(conflict.body.ok, false)
+  assert.equal(conflict.body.error.code, 'generation_conflict')
+  assert.deepEqual(seenExpected, [0, 1, 2])
+  const vmAfterConflict = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
+  assert.equal(vmAfterConflict.codex?.email, 'second@openai.example')
+
+  // 4. Health read failure or missing credential_generation rejects explicitly without calling import
+  const callsBeforeErr = seenExpected.length
+  healthOverride = { ok: false, status: 503, code: 'worker_unavailable', error: 'shared kernel unreachable' }
+  const healthDown = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-err',
+    refresh_token: 'rt-err',
+    email: 'err@openai.example',
+  })
+  assert.equal(healthDown.status, 503, JSON.stringify(healthDown.body))
+  assert.equal(healthDown.body.ok, false)
+  assert.equal(healthDown.body.error.code, 'worker_unavailable')
+  assert.equal(seenExpected.length, callsBeforeErr)
+
+  healthOverride = { ok: true, status: 200, ref: vmId }
+  const missingGen = await invoke('POST', '/api/panel/vms/import', {
+    vm_id: vmId,
+    access_token: 'at-missing-gen',
+    refresh_token: 'rt-missing-gen',
+    email: 'missing@openai.example',
+  })
+  assert.equal(missingGen.status, 502, JSON.stringify(missingGen.body))
+  assert.equal(missingGen.body.ok, false)
+  assert.equal(missingGen.body.error.code, 'codex_credential_generation_unavailable')
+  assert.equal(seenExpected.length, callsBeforeErr)
+
+  healthOverride = { ok: false, status: 200, ref: vmId, credential: 'expired', credential_generation: null }
+  const invalid = await invoke('POST', '/api/panel/vms/import', { vm_id: vmId, access_token: 'fixture' })
+  assert.equal(invalid.status, 502)
+  assert.equal(seenExpected.length, callsBeforeErr)
+
+  const credentialFile = path.join(root, 'vms', vmId, 'codex-credentials.json')
+  const original = JSON.stringify({ accounts: [{ access_token: 'existing-fixture' }] })
+  fs.writeFileSync(credentialFile, original)
+  codexKernelOps.upsertSharedCodexAccount = async () => ({ ok: false, status: 503, code: 'worker_unavailable' })
+  const unavailable = await invoke('POST', '/api/panel/vms/import', { vm_id: vmId, access_token: 'fixture' })
+  assert.equal(unavailable.status, 503)
+  assert.equal(unavailable.body.error.code, 'worker_unavailable')
+  assert.equal(fs.readFileSync(credentialFile, 'utf8'), original)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'vms', vmId + '.json'))), vmAfterSecond)
 })
