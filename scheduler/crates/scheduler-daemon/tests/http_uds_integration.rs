@@ -1603,6 +1603,7 @@ async fn codex_quota_recovery_clears_only_the_older_account_quota_penalty() {
         active_sticky_bindings: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
     let invoke = |started, used| {

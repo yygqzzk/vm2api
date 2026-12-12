@@ -7,7 +7,11 @@ import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { deriveCodexSurfaceStableId } from '../../src/lib/oauth/codex-oauth.mjs'
-import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
+import {
+  getSharedCodexAccountHealth,
+  importCodexAccountCredential,
+} from '../../src/lib/transport/codex-kernel-client.mjs'
+import { stopSharedCodexKernel, upsertSharedCodexAccount } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
@@ -1155,4 +1159,67 @@ test('Codex ABI 2 re-import reads credential_generation (0->1->2), surfaces 409 
   assert.equal(unavailable.body.error.code, 'worker_unavailable')
   assert.equal(fs.readFileSync(credentialFile, 'utf8'), original)
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'vms', vmId + '.json'))), vmAfterSecond)
+})
+
+const bundledCodexBin = process.env.KIN_CODEX_KERNEL_BIN || path.resolve('bin/kin-codex-kernel')
+test('bundled Codex credential import handles an empty slot, re-import, and a competing kernel write', {
+  skip: process.platform !== 'linux' || !fs.existsSync(bundledCodexBin),
+}, async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-panel-'))
+  const previousMode = process.env.KIN_CODEX_KERNEL_MODE
+  process.env.KIN_CODEX_KERNEL_MODE = 'shared'
+  t.after(async () => {
+    await stopSharedCodexKernel({ projectRoot: project })
+    if (previousMode === undefined) delete process.env.KIN_CODEX_KERNEL_MODE
+    else process.env.KIN_CODEX_KERNEL_MODE = previousMode
+    fs.rmSync(project, { recursive: true, force: true })
+  })
+  const id = 'vm-panel'
+  const vm = {
+    id,
+    platform: 'openai',
+    family: 'codex',
+    codex_kernel: true,
+    runtime: { type: 'host' },
+    proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+  }
+  fs.mkdirSync(path.join(project, 'vms', id), { recursive: true })
+  const record = path.join(project, 'vms', id + '.json')
+  fs.writeFileSync(record, JSON.stringify(vm))
+  const shared = await upsertSharedCodexAccount(vm, { projectRoot: project })
+  assert.equal(shared.ok, true, shared.reason)
+  const target = { mode: 'shared', socketPath: shared.socketPath, token: shared.token }
+  const health = () => getSharedCodexAccountHealth(target, id)
+  const submit = async (n, codexKernelOps = {}) => {
+    const body = {
+      vm_id: id,
+      access_token: 'fixture-' + n,
+      refresh_token: 'fixture-rt-' + n,
+      email: n + '@example.test',
+    }
+    const handler = makeCreateHandler(project, body, null, null, { codexKernelOps })
+    await handler.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/import'))
+    return handler.response
+  }
+  assert.equal((await health()).credential, 'missing')
+  assert.equal((await submit(1)).status, 200)
+  assert.equal((await health()).credential_generation, 1)
+  assert.equal((await submit(2)).status, 200)
+  assert.equal((await health()).credential_generation, 2)
+  const conflict = await submit(3, {
+    async getSharedCodexAccountHealth() {
+      const seen = await health()
+      const won = await importCodexAccountCredential(target, id, {
+        env_generation: shared.envGeneration,
+        expected_credential_generation: seen.credential_generation,
+        credential: { access_token: 'fixture-winner', refresh_token: 'fixture-rt-winner' },
+      })
+      assert.equal(won.ok, true, won.error)
+      return seen
+    },
+  })
+  assert.equal(conflict.status, 409)
+  assert.equal(conflict.body.error.code, 'generation_conflict')
+  assert.equal((await health()).credential_generation, 3)
+  assert.equal(JSON.parse(fs.readFileSync(record)).codex.email, '2@example.test')
 })

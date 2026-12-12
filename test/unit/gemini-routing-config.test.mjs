@@ -862,7 +862,7 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
 
   // IMG-6 & IMG-4 shipped routing.json SSOT defaults
   const shipped = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
-  assert.equal(shipped.gemini.shm.request_mb, 16)
+  assert.equal(shipped.gemini.shm.request_mb, 4)
   assert.equal(shipped.compatibility.materialize_remote_images, true)
   assert.equal(resolveMaterializeRemoteImages({}), true)
   assert.equal(resolveMaterializeRemoteImages({ compatibility: { materialize_remote_images: false } }), false)

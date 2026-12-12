@@ -6252,6 +6252,7 @@ async fn image_pool_borrows_only_while_empty_and_isolates_global_pins() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let mut image = base_req(
         "borrow",

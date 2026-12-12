@@ -12,6 +12,7 @@ export const DEFAULT_CODEX_MODEL_MAPPING_FALLBACK = 'gpt-6.1-sol'
 
 export const DEFAULT_CODEX_MODEL_MAPPINGS = Object.freeze({
   'codex-auto-review': 'gpt-6-luna',
+  'gpt-astra-6.3': 'gpt-6.3-astra',
 })
 
 function bareModelId(model) {
