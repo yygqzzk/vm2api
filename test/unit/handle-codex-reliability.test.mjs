@@ -200,6 +200,37 @@ test('Codex drops incompatible function item IDs before the first hop without ch
   assert.deepEqual(input, original)
 })
 
+test('Codex removes incompatible custom tool IDs in long Astra history before the first hop', async (t) => {
+  const call = { type: 'custom_tool_call', call_id: 'call_patch', name: 'apply_patch', input: 'patch' }
+  const result = { type: 'custom_tool_call_output', call_id: call.call_id, output: 'done' }
+  const input = [
+    ...Array.from({ length: 241 }, () => ({ type: 'message', role: 'user', content: 'Next' })),
+    { ...call, id: 'item_0123456789abcdef01234567' },
+    { ...result, id: 'ctco_legacy' },
+    { ...call, id: 'ctc_keep', call_id: 'call_keep' },
+    { ...result, id: 'fc_keep', call_id: 'call_keep' },
+    { type: 'item_reference', id: 'ctc_keep' },
+  ]
+  const original = structuredClone(input)
+  const sent = []
+  const fx = fixture(t, {
+    body: { model: 'gpt-6.3-astra', input, store: false, reasoning: { effort: 'xhigh' } },
+    hop: async ({ envelope }) => {
+      sent.push(envelope.body.input)
+      if (envelope.body.input[241].id) {
+        return { ok: false, status: 400, body: { error: { code: 'invalid_id_prefix', param: 'input[241].id' } } }
+      }
+      return { ok: true, status: 200, body: response }
+    },
+  })
+
+  await handleCodexProtocol(fx.args)
+
+  assert.equal(fx.res.statusCode, 200)
+  assert.deepEqual(sent, [[...original.slice(0, 241), call, result, ...original.slice(243)]])
+  assert.deepEqual(input, original)
+})
+
 test('Codex omits nonempty reasoning content on the first hop when replaying Responses history', async (t) => {
   const summary = [{ type: 'summary_text', text: 'Earlier step' }]
   const encrypted = { type: 'reasoning', encrypted_content: 'opaque', summary }

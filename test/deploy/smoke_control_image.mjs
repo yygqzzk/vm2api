@@ -22,8 +22,15 @@ fs.writeFileSync(
     'VM2API_ADMIN_USER=acceptance',
     'HOST=127.0.0.1',
     'KIN_AUTO_SYNC_WRAP=0',
-    'VM2API_DB_DRIVER=postgres',
-    `DATABASE_URL=postgresql://vm2api:${pgPass}@${pgName}:5432/vm2api`,
+    // Older Compose installs pass auto and separate PostgreSQL fields even after upgrading.
+    'VM2API_DB_DRIVER=auto',
+    'DATABASE_URL=',
+    `DATABASE_HOST=${pgName}`,
+    'DATABASE_PORT=5432',
+    'DATABASE_USER=vm2api',
+    `DATABASE_PASSWORD=${pgPass}`,
+    'DATABASE_DBNAME=vm2api',
+    'DATABASE_SSLMODE=disable',
     ...['VM2API_API_KEY', 'VM2API_ADMIN_PASSWORD', 'VM2API_DB_SECRET'].map(
       (key) => `${key}=${crypto.randomBytes(24).toString('hex')}`,
     ),

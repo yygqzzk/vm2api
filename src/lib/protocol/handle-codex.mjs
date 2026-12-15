@@ -370,6 +370,11 @@ function stripIncompatibleCodexItemIds(input) {
       if (!(Array.isArray(item.content) || typeof item.content === 'string') || !item.content.length) continue
     } else if (item.type === 'function_call' || item.type === 'function_call_output') {
       if (item.id.startsWith('fc')) continue
+    } else if (item.type === 'custom_tool_call' || item.type === 'custom_tool_call_output') {
+      if (typeof item.call_id !== 'string' || !item.call_id.trim()) continue
+      // Responses validates custom calls as ctc, but replayed outputs use the fc namespace.
+      const prefix = item.type === 'custom_tool_call' ? 'ctc' : 'fc'
+      if (item.id.startsWith(prefix) && item.id.length <= 64) continue
     } else continue
 
     // Inline tool pairs use call_id. Omit the invalid item ID without inventing an upstream reference.
