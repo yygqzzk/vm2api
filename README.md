@@ -6,12 +6,12 @@
 
 **Next-Generation Fully Isolated VM-Level AI Subscription-to-API Gateway**
 
-[![Release](https://img.shields.io/badge/Release-v1.5.006-blue.svg?style=for-the-badge&logo=github)](https://github.com/dofastted/vm2api/releases/tag/v1.5.006)
+[![Fork CI](https://github.com/yygqzzk/vm2api/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/yygqzzk/vm2api/actions/workflows/test.yml)
 [![License](https://img.shields.io/badge/License-Noncommercial-amber.svg?style=for-the-badge)](LICENSE)
 [![Benchmarks](https://img.shields.io/badge/Benchmarks-Clean%20Verified-00C853?style=for-the-badge&logo=shield)](docs/benchmarks/README.md)
 [![Cluster](https://img.shields.io/badge/Cluster-Multi--VPS%20Ready-7928CA?style=for-the-badge&logo=docker)](docs/DEPLOY.md)
 
-[🇨🇳 简体中文](#-简体中文) | [🇬🇧 English](#-english) | [入门文档](https://vm2api.fkcodex.com/zh/) | [CHANGELOG](CHANGELOG.md) | [技术路线](docs/技术路线.md) | [部署指南](docs/DEPLOY.md)
+[🇨🇳 简体中文](#-简体中文) | [🇬🇧 English](#-english) | [入门文档](https://vm2api.fkcodex.com/zh/) | [CHANGELOG](CHANGELOG.md) | [技术路线](docs/技术路线.md) | [Fork 部署指南](docs/fork/DEPLOY.md)
 
 **[部署安装](#部署安装) · [近期更新](#-近期更新) · [功能特性](#功能特性) · [界面预览](#界面预览) · [交流与支持](#-交流与赞助支持--community--sponsorship)**
 
@@ -186,6 +186,8 @@ vm2api 严格遵循行业最严苛的**纯净度基准**。入站请求不泄露
 
 ## 部署安装
 
+> **二开版**请按 [fork 部署指南](docs/fork/DEPLOY.md) 发布和回滚。以下安装命令使用作者镜像。
+
 推荐在 **Ubuntu 24.04 LTS** 环境使用官方 Docker Compose 一键启动。
 
 ### 1. 一键脚本安装（推荐）
@@ -221,7 +223,7 @@ docker compose pull && docker compose up -d
 - **Anthropic 协议调用**：`POST http://<您的IP>:8787/v1/messages`
 - **OpenAI 兼容协议**：`POST http://<您的IP>:8787/v1/chat/completions`
 
-生产环境升级与面板一键更新见 [docs/DEPLOY.md](docs/DEPLOY.md) 或 `curl …/deploy/install.sh | sudo bash -s -- upgrade`。
+作者版本的升级方式见 [上游部署指南](docs/DEPLOY.md)。
 
 ```bash
 # 调用示例（以 Anthropic 原生接口为例）
@@ -393,6 +395,8 @@ The **Risk** page (`/console/#/risk`) links bans to their source logs and lists 
 
 ## Deployment
 
+> For this fork, follow the [fork deployment guide](docs/fork/DEPLOY.md). The commands below install upstream images.
+
 ```bash
 # Recommended one-line installation on Ubuntu 24.04 LTS
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash
@@ -416,9 +420,9 @@ VM 页「总计」按当前账号累计本平台已记录的官方价费用和 t
 
 ## 开发验证与 CI
 
-**提 PR 前先确认目标分支（base）是 `dev`。** 功能与修复 PR 一律指向 `dev`，分支从 `origin/dev` 切出；`main` 只接受 `dev → main` 的发版 PR 或 `hotfix/<slug>`，tag 只打在 `main` 上。base 选错不用重开 PR，在 PR 页面标题下方的 base 下拉框改成 `dev` 即可。分支、工作树与发版流程见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+**向本 fork 提 PR 时，目标选 `yygqzzk/vm2api:main`。** 从 `origin/main` 建 `fork/<topic>`，开发与同步流程见 [fork 仓库指南](docs/fork/REPO.md)。向作者仓库 `dofastted/vm2api` 贡献时，常规 PR 才以 `dev` 为目标，详见[上游开发流程](docs/DEVELOPMENT.md)。
 
-CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准，使用 Node.js 24、pnpm 10、Go 1.26 和 Rust 1.86.0。主线推理与调度已切换至 Rust（`scheduler/`），日常验证以 Rust 门禁 + 精简控制面核心集为主，按模块局部运行，完整回归按需触发。
+工具链版本以 [CI](.github/workflows/test.yml) 和 [Dockerfile](Dockerfile) 为准。日常验证按改动选择相关测试。
 
 先按需安装依赖：后端 `npm ci`，前端 `pnpm -C web install --frozen-lockfile`。以下命令均在仓库根目录执行：
 
@@ -435,14 +439,9 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 | 前端全量单测               | `pnpm -C web test`                                            |
 | 前端类型检查与生产构建     | `pnpm -C web build`                                           |
 
-日常 CI 的业务结果统一为 `ci`，`changes` 负责识别改动目录：
+本 fork 在 PR、推送到 `main` 和手动运行时触发 `ci`。`changes` 按路径选择 PostgreSQL / Redis 集成测试、控制面和槽位浏览器镜像验收。只有 `main` 可发布镜像。仅改 Markdown 通常跳过构建，修改 `VERSION` 则会触发控制面镜像构建。
 
-- 后端改动运行并行语法检查、契约门禁和精简核心集（6 文件），追加本次新增或修改的后端单测文件，不再无条件编 Rust 二进制；前端改动运行核心集（5 文件）、追加新增或修改及同名关联的前端测试文件，并执行类型检查与生产构建。本地 `test:ci` 命令只运行固定核心集。
-- `scheduler/` 或契约改动运行 Rust 门禁（`cargo fmt --check`、`cargo clippy`、`cargo test --workspace --locked`）、debug `kin-gateway` 构建与路由归属探测；`worker/`（保留基建）、`api-kernel/` 或 `redact/`（过渡辅助）改动运行对应 Go 测试；打包相关改动才下载和校验完整 pinned payload、执行 native CLI 打包单测。日常 CI 选中 `oauth-binary.test.mjs` 时，单独准备并校验其依赖的 `kin-oauth-auth`。
-- 纯文档或 `VERSION` 改动只做目录识别与状态收尾，不安装依赖、不运行业务测试。
-- 全仓格式检查与 ARM 镜像构建不作为日常 CI 的必过条件。格式工具和仅处理改动文件的方法见 [docs/FORMAT.md](docs/FORMAT.md)。
-
-需要更广的验证时，在 GitHub Actions 的 `ci` 工作流选择 **Run workflow**：`full=true` 运行后端、前端全量单测、三个 Go 模块测试、Rust `scheduler` 检查、payload/打包检查和全仓格式检查；`arm64=true` 独立启用原生 ARM 镜像构建及离线 smoke 测试，`full` 不会自动开启 ARM 检查。两项默认均为 `false`。
+手动运行时，`full` 开启全量回归和格式检查，`arm64` 独立开启原生 ARM 验证。浏览器和离线包选项见 [fork CI](docs/fork/REPO.md#ci)。
 
 `test:unit`、`test:ci` 和 `test:e2e` 逐个文件起独立进程组运行，单个文件超过 5 分钟或常驻内存超过 4096 MB（仅 Linux）即被 SIGKILL 并记为失败，避免卡在原生代码里的测试耗尽宿主内存。可用 `VM2API_TEST_FILE_TIMEOUT_MS`、`VM2API_TEST_FILE_MAX_RSS_MB` 调整，设为 `0` 关闭对应限制。
 
@@ -450,17 +449,17 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 
 全机排队：一次跑 50 个以上文件（如全量单测）时，运行器先经 `scripts/check-slot.sh` 拿一个全机检查槽位（默认 2 个，`/tmp/heyroute-check-slots`，与同机其他仓库的检查共用），都占满就排队并每 15 秒报一次谁占着；指定少量文件的定向跑、设了 `CI` 的环境不排队，`HEYROUTE_CHECK_SLOTS=0` 关闭。
 
-临时文件和残留：运行器给每个文件一个独立的 `TMPDIR`（`<tmp>/vt-<随机>/<序号>`），文件结束即删，整轮结束删掉整个运行目录。运行器全程对运行目录里的 `.lock` 持 flock；被 `kill -9` 后锁随之释放，下一次运行杀掉它留下的测试进程并删掉目录。死活只看锁不看进程号，所以容器里（进程号是 1）和宿主机上同时跑也不会互删。文件结束后，凡是它起的进程还活着（按环境变量 `VM2API_TEST_FILE` 认，脱离进程组的守护进程也认得出），或者它绕过 `TMPDIR` 直接在 `/tmp`、`/dev/shm` 建了东西，该文件记为失败并在输出里点名，残留进程会被杀掉；绕过 `TMPDIR` 的东西只报告，只在设了 `CI` 时删除（共享的机器上可能有人正在单跑同一个测试、用着同名目录）；仍挂着本轮临时目录的容器在最后报出。所以别绕过运行器直接 `node --test` 跑整个目录：那样测试建的上千个临时目录都会留下。要在 Node 22 容器里复现 CI，带上本人 uid，不要以 root 跑，否则挂进来的 `/dev/shm` 会积下删不掉的 root 目录：
+临时文件和残留：运行器给每个文件一个独立的 `TMPDIR`（`<tmp>/vt-<随机>/<序号>`），文件结束即删，整轮结束删掉整个运行目录。运行器全程对运行目录里的 `.lock` 持 flock；被 `kill -9` 后锁随之释放，下一次运行杀掉它留下的测试进程并删掉目录。死活只看锁不看进程号，所以容器里（进程号是 1）和宿主机上同时跑也不会互删。文件结束后，凡是它起的进程还活着（按环境变量 `VM2API_TEST_FILE` 认，脱离进程组的守护进程也认得出），或者它绕过 `TMPDIR` 直接在 `/tmp`、`/dev/shm` 建了东西，该文件记为失败并在输出里点名，残留进程会被杀掉；绕过 `TMPDIR` 的东西只报告，只在设了 `CI` 时删除（共享的机器上可能有人正在单跑同一个测试、用着同名目录）；仍挂着本轮临时目录的容器在最后报出。所以别绕过运行器直接 `node --test` 跑整个目录：那样测试建的上千个临时目录都会留下。要在 Node 24 容器里复现 CI，带上本人 uid，不要以 root 跑，否则挂进来的 `/dev/shm` 会积下删不掉的 root 目录：
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/dev/shm -v /dev/shm:/dev/shm -v "$PWD:$PWD" -w "$PWD" node:22-bookworm-slim node scripts/run-isolated-tests.mjs test/unit .test.mjs <名称…>
+docker run --rm --user "$(id -u):$(id -g)" -e TMPDIR=/dev/shm -v /dev/shm:/dev/shm -v "$PWD:$PWD" -w "$PWD" node:24-bookworm-slim node scripts/run-isolated-tests.mjs test/unit .test.mjs <名称…>
 ```
 
 `test:unit`、`test:ci` 本地默认并行（`test:e2e` 仍默认串行：每个文件都要冷启动整套 gateway，几十个同时起会超过测试等就绪的 8 秒）：并发数取 `min(CPU 数的一半, 当前可用内存的一半 / 512 MB)`（CPU 数取 `os.availableParallelism()`，已按 cgroup 配额如 `docker --cpus` 折算），可用内存低于 `min(4 GB, 内存总量的 10%)` 时暂停启动新文件；每个文件结束打印墙钟、CPU 时间（user+sys，含它等待过的子进程）、进程组峰值常驻内存和退出码，这些数字记到 `node_modules/.cache/vm2api/test-timings.json`，下次并行时最慢的文件先跑。设了 `CI` 环境变量时仍逐个串行（CI 全量显式用 4 个）。`VM2API_TEST_CONCURRENCY` 指定并发数（`1` 为串行，`auto` 为上面的默认），`VM2API_TEST_FILE_RSS_BUDGET_MB`、`VM2API_TEST_MEM_RESERVE_MB` 调整每个并发的内存预算和保留量，`VM2API_TEST_TIMINGS_FILE` 换耗时记录位置（`0` 不读写）。
 
 `npm test` 执行 Rust 主线测试（`npm run test:rust`）与精简后端核心集（`npm run test:ci`）；`npm run test:all` 保留为后端单测和 `npm run test:go`（`worker`）。CI 绿灯只表示该次实际执行的检查通过；日常 CI 不代表全量、ARM 或生产验证已经完成。
 
-Open pull requests against `dev`, branched from `origin/dev`; `main` only takes release PRs from `dev` or `hotfix/<slug>`. If you opened one against `main`, switch the base with the dropdown — no need to reopen. Daily CI runs core tests plus added or modified test files for affected components. Full regression and formatting checks are available with `full=true`; native ARM packaging is enabled separately with `arm64=true`.
+For this fork, branch from `origin/main` as `fork/<topic>` and open your PR against `yygqzzk/vm2api:main`. See the [fork guide](docs/fork/REPO.md) for CI and releases. Regular contributions to the upstream repository target `dofastted/vm2api:dev`.
 
 ---
 

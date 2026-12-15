@@ -1,5 +1,8 @@
 # 部署
 
+> [!IMPORTANT]
+> 本文介绍作者版本。部署或回滚 `yygqzzk/vm2api` 请使用 [fork 部署指南](fork/DEPLOY.md)。运行下方安装或升级命令会切换到作者镜像。
+
 推荐 **Docker Compose**，**拉预构建镜像**，不在你的机器上构建。安装目录任意（下文用 `/opt/vm2api`）。
 
 ## 机器
