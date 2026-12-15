@@ -279,6 +279,21 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
         if (msg.type === 'response.create') {
           const turnNum = wsReceivedMessages.filter((m) => m.type === 'response.create').length
           const textInput = JSON.stringify(msg.input || [])
+          if (msg.previous_response_id && textInput.includes('reject persisted context')) {
+            ws.send(
+              JSON.stringify({
+                type: 'error',
+                status: 400,
+                error: {
+                  type: 'invalid_request_error',
+                  code: 'unsupported_persisted_item_context',
+                  param: 'previous_response_id',
+                  message: 'Persisted response contains state that Rustponses cannot replay.',
+                },
+              }),
+            )
+            return
+          }
           if (textInput.includes('first-event quota') && quotaRefusals++ === 0) {
             ws.send(
               JSON.stringify({
@@ -839,7 +854,11 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   await t.test('HTTP image history uses verified WS prefixes and survives disconnects', async (t) => {
     // Separate HTTP POSTs share only an explicit session and the completed prefix.
     let httpTurnNumber = 0
-    async function httpImageTurn(input, extraHeaders = {}, { stream = false, path = '/v1/responses' } = {}) {
+    async function httpImageTurn(
+      input,
+      extraHeaders = {},
+      { stream = false, path = '/v1/responses', model = 'gpt-5.4', reasoning } = {},
+    ) {
       const turn = String(++httpTurnNumber)
       const response = await fetch(`http://127.0.0.1:${gwPort}${path}`, {
         method: 'POST',
@@ -852,7 +871,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
           'x-codex-window-id': 'image-window',
           ...extraHeaders,
         },
-        body: JSON.stringify({ model: 'gpt-5.4', stream, store: false, input }),
+        body: JSON.stringify({ model, reasoning, stream, store: false, input }),
       })
       assert.equal(response.status, 200)
       if (stream) {
@@ -943,6 +962,39 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
       await httpImageTurn(history, { 'session-id': 'replay-function-ids' })
       assert.deepEqual(wsReceivedMessages.at(-1).input, [history[0], call, result])
     })
+    await t.test(
+      'replays the full input once when the kernel auto-increment hits unsupported persisted context',
+      async () => {
+        const headers = { 'session-id': 'persisted-context' }
+        const options = { stream: true, model: 'gpt-6.3-astra', reasoning: { effort: 'ultra' } }
+        const initial = [user('start'), { type: 'reasoning', summary: [] }, user('rich codex output rich-turn-1')]
+        const first = await httpImageTurn(initial, headers, options)
+        const call = first.output.find((item) => item.type === 'function_call')
+        const result = { type: 'function_call_output', call_id: call.call_id, output: 'reject persisted context' }
+        const before = wsReceivedMessages.length
+        await httpImageTurn([...initial, ...first.output, result], headers, options)
+        assert.equal(wsReceivedMessages.length, before + 2)
+        const [incremental, full] = wsReceivedMessages.slice(before)
+        for (const turn of [incremental, full]) {
+          assert.equal(turn.model, options.model)
+          assert.equal(turn.reasoning.effort, 'ultra')
+        }
+        assert.equal(incremental.previous_response_id, first.id)
+        assert.deepEqual(incremental.input, [result])
+        assert.equal(full.previous_response_id, undefined)
+        assert.deepEqual(
+          full.input.map((i) => i.type),
+          [...initial, ...first.output, result].map((i) => i.type),
+        )
+        assert.equal(full.input.at(-2).call_id, result.call_id)
+        assert.deepEqual(full.input.at(-1), result)
+        assert.deepEqual(lastKernelEnvelope.options.ws_replay, {})
+        assert.deepEqual(
+          finishBags.at(-1).hop_meta.codex_vm_timing.attempts.map((a) => a.upstream.request_mode),
+          ['incremental', 'full'],
+        )
+      },
+    )
     for (const path of ['/v1/responses', '/responses']) {
       await t.test(`two SSE image turns over ${path}`, async () => {
         const headers = { 'session-id': `sse-image${path.replaceAll('/', '-')}` }

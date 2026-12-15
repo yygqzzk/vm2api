@@ -122,7 +122,7 @@ export function codexImageStats(input) {
   return { image_count: imageCount, estimated_inline_image_bytes: bytes }
 }
 
-export function hasSelfContainedInput(body) {
+export function hasSelfContainedInput(body, { fullRetry = false } = {}) {
   if (
     body.conversation ||
     body.previous_response_id ||
@@ -134,7 +134,15 @@ export function hasSelfContainedInput(body) {
   )
     return false
   const calls = new Set()
+  let hasContext = false
   for (const item of body.input) {
+    if (fullRetry) {
+      // The full retry needs no verifiable prefix. Preserve inline history, including
+      // summary-only reasoning, but never depend on an item stored by the provider.
+      if (item?.type === 'agent_message' && item.content != null) continue
+      if (item?.type === 'reasoning' && Array.isArray(item.summary)) continue
+      if (typeof item === 'string' || item?.role === 'user' || item?.type === 'compaction') hasContext = true
+    }
     if (typeof item === 'string' || (item?.role && item.content != null && (!item.type || item.type === 'message')))
       continue
     if (item?.type === 'additional_tools' && Array.isArray(item.tools)) continue
@@ -160,7 +168,7 @@ export function hasSelfContainedInput(body) {
     )
       return false
   }
-  return true
+  return !fullRetry || (hasContext && body.input.length > 1 && !body.conversation_id)
 }
 
 // The kernel pools by x-codex-window-id. Only ignore headers that can vary on a reused connection.
