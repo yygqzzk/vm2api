@@ -14,16 +14,16 @@
 //!   blocks, concurrent indexed `tool_calls`, and uncached `PromptTokens` usage (`#22` Iron Rule 6).
 
 use crate::codex_oauth::{
-    build_codex_function_tools, build_responses_instructions_and_input,
+    build_codex_function_tools, build_responses_instructions_and_input_for_slot,
     build_responses_tool_choice, is_reasoning_item_reference, strip_billing_header_lines,
 };
 use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamEventDecoder};
 use compact_str::CompactString;
 use gateway_ir::{
     AttemptDraft, CacheTtl, CanonicalStreamError, DirectiveOrigin, DirectivePos, DirectiveRole,
-    FlatBlock, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, MediaKind,
-    MediaSource, OfficialHarnessKind, SealedBlob, SlotContext, SystemDirective, ThinkingMode,
-    ToolChoice, VendorProto, VendorSignature,
+    FlatBlock, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, InlineToolOp,
+    MediaKind, MediaSource, OfficialHarnessKind, SealedBlob, SlotContext, SystemDirective,
+    ThinkingMode, ToolChoice, VendorProto, VendorSignature,
 };
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use http::{HeaderMap, HeaderValue};
@@ -41,6 +41,8 @@ const BETA_COMPACT_20260112: &str = "compact-2026-01-12";
 const BETA_COMPACT_20260904: &str = "compact-2026-09-04";
 const BETA_ADVISOR_TOOL: &str = "advisor-tool-2026-03-01";
 const BETA_STRUCTURED_OUTPUTS: &str = "structured-outputs-2025-12-15";
+const BETA_ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
+const BETA_TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 
 /// Resolve Anthropic sampling parameters (`temperature`, `top_p`, `top_k`) aligned with
 /// `gateway_proto::body_prep::align_sampling_with_thinking_in_place` (SSOT):
@@ -315,7 +317,13 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         );
 
         // 4) Thinking & generation parameters
-        let (thinking, mut max_tokens) = resolve_anthropic_direct_thinking_and_max_tokens(draft);
+        let has_unsigned_open_loop =
+            crate::cc_native::has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
+        let (mut thinking, mut max_tokens) =
+            resolve_anthropic_direct_thinking_and_max_tokens(draft);
+        if has_unsigned_open_loop {
+            thinking = None;
+        }
         let thinking_active = is_anthropic_thinking_active(thinking.as_ref());
 
         let tool_choice = build_anthropic_direct_tool_choice(draft, has_tools, thinking_active);
@@ -687,6 +695,42 @@ fn build_anthropic_direct_betas(
         );
     }
 
+    let wants_advanced_tool_use = draft.tools().iter().any(|t| {
+        t.defer_loading
+            || t.server_tool_type
+                .as_deref()
+                .is_some_and(|st| st.starts_with("tool_search_tool_"))
+            || t.raw_server_spec
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|m| {
+                    m.get("allowed_callers").is_some_and(|v| !v.is_null())
+                        || m.get("input_examples").is_some_and(|v| !v.is_null())
+                })
+    });
+    if wants_advanced_tool_use {
+        push_beta_token(
+            &mut betas,
+            &mut seen_lower,
+            &rejected_lower,
+            BETA_ADVANCED_TOOL_USE,
+        );
+    }
+
+    if draft
+        .passthrough()
+        .extra_fields
+        .get("output_config_task_budget")
+        .is_some_and(|v| !v.is_null())
+    {
+        push_beta_token(
+            &mut betas,
+            &mut seen_lower,
+            &rejected_lower,
+            BETA_TASK_BUDGETS,
+        );
+    }
+
     betas
 }
 
@@ -735,13 +779,24 @@ fn build_anthropic_direct_tools(
         if let Some(strict) = tool.strict {
             obj.insert("strict".to_owned(), Value::Bool(strict));
         }
-        if let Some(eager) = tool.eager_input_streaming {
+        if tool.defer_loading {
+            obj.insert("defer_loading".to_owned(), Value::Bool(true));
+        } else if let Some(eager) = tool.eager_input_streaming {
             obj.insert("eager_input_streaming".to_owned(), Value::Bool(eager));
         }
-        if let Some(ttl) = tool.cache_ttl {
-            if *cache_budget_used < ANTHROPIC_MAX_CACHE_BREAKPOINTS {
-                *cache_budget_used += 1;
-                obj.insert("cache_control".to_owned(), ephemeral_cache_json(ttl));
+        if let Some(Value::Object(raw_spec)) = &tool.raw_server_spec {
+            for field in ["allowed_callers", "input_examples"] {
+                if let Some(val) = raw_spec.get(field).filter(|v| !v.is_null()) {
+                    obj.insert(field.to_owned(), val.clone());
+                }
+            }
+        }
+        if !tool.defer_loading {
+            if let Some(ttl) = tool.cache_ttl {
+                if *cache_budget_used < ANTHROPIC_MAX_CACHE_BREAKPOINTS {
+                    *cache_budget_used += 1;
+                    obj.insert("cache_control".to_owned(), ephemeral_cache_json(ttl));
+                }
             }
         }
         out.push(Value::Object(obj));
@@ -757,8 +812,15 @@ fn build_anthropic_direct_tool_choice(
     if !has_tools {
         return None;
     }
-    match draft.tool_choice() {
-        ToolChoice::Auto => None,
+    let disable_parallel = draft.params().parallel_tool_calls == Some(false);
+    let mut choice = match draft.tool_choice() {
+        ToolChoice::Auto => {
+            if disable_parallel {
+                Some(json!({ "type": "auto" }))
+            } else {
+                None
+            }
+        }
         ToolChoice::None => Some(json!({ "type": "none" })),
         // Anthropic rejects forced `any` / `tool` when extended thinking is active; degrade safely to `auto`.
         ToolChoice::Any => {
@@ -787,7 +849,15 @@ fn build_anthropic_direct_tool_choice(
                 Some(json!({ "type": "auto" }))
             }
         }
+    };
+    if disable_parallel {
+        if let Some(Value::Object(ref mut obj)) = choice {
+            if obj.get("type").and_then(Value::as_str) != Some("none") {
+                obj.insert("disable_parallel_tool_use".to_owned(), Value::Bool(true));
+            }
+        }
     }
+    choice
 }
 
 fn resolve_anthropic_direct_thinking_and_max_tokens(draft: &AttemptDraft) -> (Option<Value>, u32) {
@@ -799,16 +869,29 @@ fn resolve_anthropic_direct_thinking_and_max_tokens(draft: &AttemptDraft) -> (Op
     let thinking = match &draft.params().thinking {
         ThinkingMode::Unspecified => None,
         ThinkingMode::Disabled => Some(json!({ "type": "disabled" })),
-        ThinkingMode::Adaptive { .. } => Some(json!({ "type": "adaptive" })),
-        ThinkingMode::Enabled { budget_tokens, .. } => {
+        ThinkingMode::Adaptive { display } => {
+            let mut obj = Map::new();
+            obj.insert("type".to_owned(), Value::String("adaptive".to_owned()));
+            if let Some(d) = display.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("display".to_owned(), Value::String(d.to_owned()));
+            }
+            Some(Value::Object(obj))
+        }
+        ThinkingMode::Enabled {
+            budget_tokens,
+            display,
+        } => {
             let budget = budget_tokens.unwrap_or(4_096).max(1_024);
             if max_tokens <= budget {
                 max_tokens = budget.saturating_add(4_096);
             }
-            Some(json!({
-                "type": "enabled",
-                "budget_tokens": budget,
-            }))
+            let mut obj = Map::new();
+            obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
+            obj.insert("budget_tokens".to_owned(), json!(budget));
+            if let Some(d) = display.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("display".to_owned(), Value::String(d.to_owned()));
+            }
+            Some(Value::Object(obj))
         }
         ThinkingMode::Level { level } => {
             let l = level.trim().to_ascii_lowercase();
@@ -859,14 +942,24 @@ fn build_anthropic_direct_output_config(draft: &AttemptDraft) -> Option<Value> {
             .and_then(|js| js.get("schema"))
             .or_else(|| rf.get("schema"))
         {
+            let mut normalized_schema = schema.clone();
+            crate::cc_native::ensure_additional_properties_false(&mut normalized_schema, 0);
             cfg.insert(
                 "format".to_owned(),
                 json!({
                     "type": "json_schema",
-                    "schema": schema,
+                    "schema": normalized_schema,
                 }),
             );
         }
+    }
+    if let Some(tb) = draft
+        .passthrough()
+        .extra_fields
+        .get("output_config_task_budget")
+        .filter(|v| !v.is_null())
+    {
+        cfg.insert("task_budget".to_owned(), tb.clone());
     }
     (!cfg.is_empty()).then_some(Value::Object(cfg))
 }
@@ -921,14 +1014,16 @@ fn build_anthropic_direct_messages(
                     call_id,
                     output_text,
                     attachments,
+                    loaded_tools,
                     is_error,
                     ..
                 } => {
                     let upstream_id = draft.id_map.to_upstream_tool_id(call_id);
-                    let content_val = if attachments.is_empty() {
+                    let content_val = if attachments.is_empty() && loaded_tools.is_empty() {
                         Value::String(output_text.clone())
                     } else {
-                        let mut parts = Vec::with_capacity(attachments.len() + 1);
+                        let mut parts =
+                            Vec::with_capacity(attachments.len() + loaded_tools.len() + 1);
                         if !output_text.is_empty() {
                             parts.push(json!({ "type": "text", "text": output_text }));
                         }
@@ -936,6 +1031,13 @@ fn build_anthropic_direct_messages(
                             if let Some(att_obj) = flat_media_to_anthropic_block(att) {
                                 parts.push(Value::Object(att_obj));
                             }
+                        }
+                        for lt in loaded_tools {
+                            let upstream_lt = draft.id_map.to_upstream_tool_name(lt);
+                            parts.push(json!({
+                                "type": "tool_reference",
+                                "tool_name": upstream_lt,
+                            }));
                         }
                         Value::Array(parts)
                     };
@@ -970,9 +1072,12 @@ fn build_anthropic_direct_messages(
                     }
                     push_block(&mut out_messages, FlatRole::User, cloned);
                 }
-                FlatBlock::Thinking { .. }
-                | FlatBlock::ToolCall { .. }
-                | FlatBlock::InlineToolOp(_) => {}
+                FlatBlock::InlineToolOp(op) => {
+                    if let Some(op_val) = serialize_direct_inline_tool_op(op, draft) {
+                        push_block(&mut out_messages, FlatRole::User, op_val);
+                    }
+                }
+                FlatBlock::Thinking { .. } | FlatBlock::ToolCall { .. } => {}
             },
             FlatRole::Assistant => match &item.block {
                 FlatBlock::Thinking {
@@ -995,7 +1100,9 @@ fn build_anthropic_direct_messages(
                                     }
                                     _ => !require_known_owner,
                                 };
-                                if acct_ok && !data.is_empty() {
+                                if (draft.preserve_thinking_signatures || acct_ok)
+                                    && !data.is_empty()
+                                {
                                     push_block(
                                         &mut out_messages,
                                         FlatRole::Assistant,
@@ -1028,8 +1135,10 @@ fn build_anthropic_direct_messages(
                         let owner_verified = !require_known_owner
                             || (!target_acct.is_empty()
                                 && sig.origin_account_id.as_deref() == Some(target_acct));
-                        if sig.matches_account(VendorProto::Anthropic, target_acct)
-                            && owner_verified
+                        if sig.proto == VendorProto::Anthropic
+                            && (draft.preserve_thinking_signatures
+                                || (sig.matches_account(VendorProto::Anthropic, target_acct)
+                                    && owner_verified))
                             && !sig.raw_signature.is_empty()
                         {
                             push_block(
@@ -1073,8 +1182,12 @@ fn build_anthropic_direct_messages(
                     maybe_cache(item.cache_ttl, &mut obj);
                     push_block(&mut out_messages, FlatRole::Assistant, Value::Object(obj));
                 }
-                FlatBlock::Media(_) | FlatBlock::ToolResult { .. } | FlatBlock::InlineToolOp(_) => {
+                FlatBlock::InlineToolOp(op) => {
+                    if let Some(op_val) = serialize_direct_inline_tool_op(op, draft) {
+                        push_block(&mut out_messages, FlatRole::Assistant, op_val);
+                    }
                 }
+                FlatBlock::Media(_) | FlatBlock::ToolResult { .. } => {}
             },
         }
 
@@ -1105,12 +1218,23 @@ fn build_anthropic_direct_messages(
                 });
             }
             FlatRole::Assistant => {
-                blocks.sort_by_key(|b| {
-                    usize::from(!matches!(
+                // Only promote thinking blocks when the message does not already start with
+                // `thinking`, `redacted_thinking`, or `compaction` — preserving interleaved
+                // thinking block order (`thinking -> tool_use -> thinking -> text`).
+                let already_starts_with_thinking_or_compaction = blocks.first().is_some_and(|b| {
+                    matches!(
                         b.get("type").and_then(Value::as_str),
-                        Some("thinking" | "redacted_thinking")
-                    ))
+                        Some("thinking" | "redacted_thinking" | "compaction")
+                    )
                 });
+                if !already_starts_with_thinking_or_compaction {
+                    blocks.sort_by_key(|b| {
+                        usize::from(!matches!(
+                            b.get("type").and_then(Value::as_str),
+                            Some("thinking" | "redacted_thinking")
+                        ))
+                    });
+                }
             }
         }
     }
@@ -1152,6 +1276,81 @@ fn build_anthropic_direct_messages(
             })
         })
         .collect()
+}
+
+fn serialize_direct_inline_tool_op(op: &InlineToolOp, draft: &AttemptDraft) -> Option<Value> {
+    match op {
+        InlineToolOp::ToolReference { tool_name, payload } => {
+            let upstream = draft.id_map.to_upstream_tool_name(tool_name).trim();
+            if upstream.is_empty() {
+                return None;
+            }
+            if let Some(Value::Object(mut raw)) = payload.clone() {
+                raw.insert(
+                    "type".to_owned(),
+                    Value::String("tool_reference".to_owned()),
+                );
+                raw.insert("tool_name".to_owned(), Value::String(upstream.to_owned()));
+                return Some(Value::Object(raw));
+            }
+            Some(json!({
+                "type": "tool_reference",
+                "tool_name": upstream,
+            }))
+        }
+        InlineToolOp::ToolAddition { definition } => {
+            let mut def = definition.clone();
+            let wrapped = if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
+                if let Some(obj) = def.as_object_mut() {
+                    let raw_name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            obj.remove("tool_name")
+                                .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+                                .filter(|s| !s.is_empty())
+                        });
+                    obj.remove("tool_name");
+                    let Some(name) = raw_name else {
+                        return None;
+                    };
+                    let upstream = draft.id_map.to_upstream_tool_name(&name).trim().to_owned();
+                    if upstream.is_empty() {
+                        return None;
+                    }
+                    obj.insert("name".to_owned(), Value::String(upstream));
+                }
+                def
+            } else if def.get("type").is_some() && def.get("definition").is_some() {
+                def
+            } else {
+                json!({
+                    "type": "tool_definition",
+                    "definition": def,
+                })
+            };
+            Some(json!({
+                "type": "tool_addition",
+                "tool": wrapped,
+            }))
+        }
+        InlineToolOp::ToolRemoval { tool_name } => {
+            let upstream = draft.id_map.to_upstream_tool_name(tool_name).trim();
+            if upstream.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "type": "tool_removal",
+                "tool": {
+                    "type": "tool_reference",
+                    "name": upstream,
+                },
+            }))
+        }
+    }
 }
 
 fn flat_media_to_anthropic_block(media: &FlatMedia) -> Option<Map<String, Value>> {
@@ -1479,8 +1678,11 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     .get("instructions_kept")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let (instructions, mut input) =
-                    build_responses_instructions_and_input(draft, instructions_kept);
+                let (instructions, mut input) = build_responses_instructions_and_input_for_slot(
+                    draft,
+                    instructions_kept,
+                    Some(ctx),
+                );
                 let tools = build_codex_function_tools(draft, None, "openai_api_direct", false);
                 let tool_choice = build_responses_tool_choice(draft, !tools.is_empty());
                 let reasoning = build_standard_responses_reasoning(draft);
@@ -1504,8 +1706,23 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     .as_ref()
                     .map(ToString::to_string);
                 let include = draft.passthrough().responses_include.clone();
-                let previous_response_id = draft.passthrough().previous_response_id.clone();
-                let prompt_cache_key = draft.passthrough().prompt_cache_key.clone();
+                let switched_or_purified = ctx.slot_switched || ctx.session_purified;
+                let previous_response_id = if switched_or_purified {
+                    None
+                } else {
+                    draft.passthrough().previous_response_id.clone()
+                };
+                let prompt_cache_key = if switched_or_purified {
+                    draft.passthrough().prompt_cache_key.as_ref().map(|k| {
+                        if !ctx.slot_id.is_empty() && !k.starts_with(ctx.slot_id.as_str()) {
+                            format!("{}:{k}", ctx.slot_id)
+                        } else {
+                            k.clone()
+                        }
+                    })
+                } else {
+                    draft.passthrough().prompt_cache_key.clone()
+                };
 
                 let has_extended_fields = text.is_some()
                     || store.is_some()
@@ -2535,6 +2752,7 @@ impl OpenAiChatUpstreamEventDecoder {
             call_id: call_id.clone(),
             name: raw_name.to_owned(),
             signature: google_sig,
+            is_custom: false,
         });
         if !args_piece.is_empty() {
             out.push(FlatStreamEvent::ToolCallArgsDelta {
@@ -2576,6 +2794,7 @@ impl OpenAiChatUpstreamEventDecoder {
                 call_id: h.call_id.clone(),
                 name: h.name,
                 signature: h.signature,
+                is_custom: false,
             });
             if !h.args_buf.is_empty() {
                 out.push(FlatStreamEvent::ToolCallArgsDelta {
@@ -3416,7 +3635,10 @@ fn build_gemini_direct_tools_and_config(
             decl.insert("description".to_owned(), Value::String(desc.clone()));
         }
         if tool.input_schema.is_object() {
-            decl.insert("parameters".to_owned(), tool.input_schema.clone());
+            decl.insert(
+                "parameters".to_owned(),
+                crate::gemini_native::sanitize_gemini_parameters_schema(&tool.input_schema, 0),
+            );
         }
         fn_decls.push(Value::Object(decl));
     }
@@ -3554,6 +3776,7 @@ fn build_gemini_direct_thinking_config(
     let is_google_gemini = lower_model.starts_with("gemini-");
     let is_gemini_3_or_newer =
         lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4");
+    let is_gemini_4 = lower_model.starts_with("gemini-4");
     let is_gemini_2 = !is_gemini_3_or_newer;
     let is_flash = lower_model.contains("flash");
     let effort_hint = draft
@@ -3582,9 +3805,13 @@ fn build_gemini_direct_thinking_config(
         match classify_gemini_effort(raw) {
             GeminiEffortSignal::Disabled => direct_disabled(),
             GeminiEffortSignal::Auto => direct_auto(include_thoughts),
-            GeminiEffortSignal::Level(lvl) => {
-                effort_to_gemini_thinking_config(lvl, is_gemini_2, is_flash, include_thoughts)
-            }
+            GeminiEffortSignal::Level(lvl) => effort_to_gemini_thinking_config(
+                lvl,
+                is_gemini_2,
+                is_gemini_4,
+                is_flash,
+                include_thoughts,
+            ),
             GeminiEffortSignal::Budget(b) => {
                 if is_gemini_2 {
                     json!({
@@ -3596,6 +3823,8 @@ fn build_gemini_direct_thinking_config(
                         "MINIMAL"
                     } else if b <= 4_096 {
                         "LOW"
+                    } else if is_gemini_4 && b > 24_576 {
+                        "XHIGH"
                     } else if b >= 16_384 {
                         "HIGH"
                     } else {
@@ -3644,6 +3873,8 @@ fn build_gemini_direct_thinking_config(
                             "MINIMAL"
                         } else if *b <= 4_096 {
                             "LOW"
+                        } else if is_gemini_4 && *b > 24_576 {
+                            "XHIGH"
                         } else if *b >= 16_384 {
                             "HIGH"
                         } else {
@@ -3668,6 +3899,7 @@ fn build_gemini_direct_thinking_config(
 fn effort_to_gemini_thinking_config(
     eff: &str,
     is_gemini_2: bool,
+    is_gemini_4: bool,
     is_flash: bool,
     include_thoughts: bool,
 ) -> Value {
@@ -3693,6 +3925,7 @@ fn effort_to_gemini_thinking_config(
                 }
             }
             "low" => "LOW",
+            "xhigh" | "max" | "ultra" if is_gemini_4 => "XHIGH",
             "high" | "xhigh" | "max" | "ultra" => "HIGH",
             _ => "MEDIUM",
         };
@@ -4948,5 +5181,356 @@ mod tests {
             .fill(&AttemptDraft::from_shared(Arc::new(req_non_think)), &ctx)
             .unwrap();
         assert!(out_non_think.payload.generation_config.is_none());
+    }
+
+    #[test]
+    fn gemini_api_direct_preserves_gemini4_xhigh_and_sanitizes_tool_schemas() {
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Gemini),
+            "acct-gem-direct",
+        );
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gemini-4-neon",
+            false,
+        ));
+        req.params.thinking = ThinkingMode::Level {
+            level: CompactString::const_new("xhigh"),
+        };
+        req.tools.push(FlatToolDef {
+            custom_tool: false,
+            name: "search".to_owned(),
+            description: Some("Search docs".to_owned()),
+            input_schema: json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            server_tool_type: None,
+            raw_server_spec: None,
+            strict: Some(true),
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+        });
+        req.items.push(FlatItem::user_text(0, "Hi"));
+        req.after_parse();
+
+        let out = GeminiApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out.payload.generation_config.as_ref().unwrap()["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "XHIGH" })
+        );
+        let params =
+            &out.payload.tools.as_ref().unwrap()[0]["functionDeclarations"][0]["parameters"];
+        assert!(params.get("$schema").is_none());
+        assert!(params.get("additionalProperties").is_none());
+    }
+
+    #[test]
+    fn anthropic_api_direct_preserves_interleaved_thinking_tool_fields_and_open_loop_guard() {
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            "acct-anth-direct",
+        );
+
+        // 1. Interleaved thinking + defer_loading + allowed_callers + disable_parallel_tool_use + loaded_tools + task_budget
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.params.thinking = ThinkingMode::Adaptive {
+            display: Some(CompactString::const_new("summarized")),
+        };
+        req.params.parallel_tool_calls = Some(false);
+        req.params.response_format = Some(json!({
+            "type": "json_schema",
+            "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+        }));
+        req.passthrough.extra_fields.insert(
+            "output_config_task_budget".to_owned(),
+            json!({ "total": 20000 }),
+        );
+        req.tools.push(FlatToolDef {
+            custom_tool: false,
+            name: "lookup".to_owned(),
+            description: Some("Lookup".to_owned()),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            server_tool_type: None,
+            raw_server_spec: Some(json!({
+                "name": "lookup",
+                "allowed_callers": ["direct"],
+                "input_examples": [{}]
+            })),
+            strict: None,
+            defer_loading: true,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+        });
+        req.items = vec![
+            FlatItem::user_text(0, "go"),
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::Thinking {
+                    text: Some("first thought".to_owned()),
+                    signature: Some(VendorSignature {
+                        proto: VendorProto::Anthropic,
+                        raw_signature: "sig_1".to_owned(),
+                        origin_account_id: Some(CompactString::const_new("acct-anth-direct")),
+                    }),
+                    sealed: None,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "toolu_1".to_owned(),
+                    name: "lookup".to_owned(),
+                    args_json: "{}".to_owned(),
+                    signature: None,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::Thinking {
+                    text: Some("interleaved thought".to_owned()),
+                    signature: Some(VendorSignature {
+                        proto: VendorProto::Anthropic,
+                        raw_signature: "sig_2".to_owned(),
+                        origin_account_id: Some(CompactString::const_new("acct-anth-direct")),
+                    }),
+                    sealed: None,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 2,
+                role: FlatRole::User,
+                block: FlatBlock::ToolResult {
+                    call_id: "toolu_1".to_owned(),
+                    tool_name: Some("lookup".to_owned()),
+                    output_text: "found".to_owned(),
+                    attachments: Vec::new(),
+                    loaded_tools: vec!["lookup".to_owned()],
+                    is_error: false,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+        ];
+        req.after_parse();
+        let out = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+            .unwrap();
+
+        assert_eq!(
+            out.payload.thinking,
+            Some(json!({ "type": "adaptive", "display": "summarized" }))
+        );
+        assert_eq!(
+            out.payload.tool_choice,
+            Some(json!({ "type": "auto", "disable_parallel_tool_use": true }))
+        );
+        let tool0 = &out.payload.tools.as_ref().unwrap()[0];
+        assert_eq!(tool0["defer_loading"], true);
+        assert_eq!(tool0["allowed_callers"], json!(["direct"]));
+        assert_eq!(tool0["input_examples"], json!([{}]));
+        let oc = out.payload.output_config.as_ref().unwrap();
+        assert_eq!(oc["task_budget"], json!({ "total": 20000 }));
+        assert_eq!(oc["format"]["schema"]["additionalProperties"], false);
+        // Interleaved thinking order preserved: thinking -> tool_use -> thinking
+        let asst_blocks = out.payload.messages[1]["content"].as_array().unwrap();
+        assert_eq!(asst_blocks[0]["type"], "thinking");
+        assert_eq!(asst_blocks[1]["type"], "tool_use");
+        assert_eq!(asst_blocks[2]["type"], "thinking");
+        // ToolResult loaded_tools preserved as tool_reference
+        let tr_content = out.payload.messages[2]["content"][0]["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tr_content[1]["type"], "tool_reference");
+        assert_eq!(tr_content[1]["tool_name"], "lookup");
+
+        // 2. Open tool loop without signed thinking (e.g. Codex Turn 2) disables thinking instead of 400
+        let mut req_unsigned = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req_unsigned.params.thinking = ThinkingMode::Enabled {
+            budget_tokens: Some(4096),
+            display: None,
+        };
+        req_unsigned.items = vec![
+            FlatItem::user_text(0, "go"),
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "call_1".to_owned(),
+                    name: "lookup".to_owned(),
+                    args_json: "{}".to_owned(),
+                    signature: None,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 2,
+                role: FlatRole::User,
+                block: FlatBlock::ToolResult {
+                    call_id: "call_1".to_owned(),
+                    tool_name: Some("lookup".to_owned()),
+                    output_text: "done".to_owned(),
+                    attachments: Vec::new(),
+                    loaded_tools: Vec::new(),
+                    is_error: false,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+        ];
+        req_unsigned.after_parse();
+        let out_unsigned = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req_unsigned)), &ctx)
+            .unwrap();
+        assert!(
+            out_unsigned.payload.thinking.is_none(),
+            "open tool loop without signed thinking must disable thinking on ApiDirect"
+        );
+    }
+
+    #[test]
+    fn anthropic_api_direct_serializes_inline_tool_ops_with_anthropic_wire_schema() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.items = vec![
+            FlatItem::user_text(0, "start"),
+            FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::InlineToolOp(InlineToolOp::ToolAddition {
+                    definition: json!({
+                        "name": "lookup",
+                        "description": "Lookup",
+                        "input_schema": { "type": "object", "properties": {} }
+                    }),
+                }),
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::InlineToolOp(InlineToolOp::ToolAddition {
+                    definition: json!({
+                        "type": "tool_reference",
+                        "tool_name": "search_docs"
+                    }),
+                }),
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval {
+                    tool_name: "lookup".to_owned(),
+                }),
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 0,
+                role: FlatRole::User,
+                block: FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval {
+                    tool_name: "   ".to_owned(),
+                }),
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+        ];
+        req.after_parse();
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            "acct-anth-direct",
+        );
+        let out = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+            .unwrap();
+        let blocks = out.payload.messages[0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[1]["type"], "tool_addition");
+        assert_eq!(blocks[1]["tool"]["type"], "tool_definition");
+        assert_eq!(blocks[1]["tool"]["definition"]["name"], "lookup");
+        assert_eq!(
+            blocks[2],
+            json!({
+                "type": "tool_addition",
+                "tool": {
+                    "type": "tool_reference",
+                    "name": "search_docs"
+                }
+            })
+        );
+        assert_eq!(
+            blocks[3],
+            json!({
+                "type": "tool_removal",
+                "tool": {
+                    "type": "tool_reference",
+                    "name": "lookup"
+                }
+            })
+        );
     }
 }

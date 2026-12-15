@@ -18,6 +18,49 @@ pub const DEFAULT_MAX_BODY_CEILING_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_REQUEST_MIB_MIN: u64 = 8;
 pub const MAX_REQUEST_MIB_MAX: u64 = 128;
+/// `KIN_SCHEDULER_LEASE_TTL_MS` default (same as `scheduler-daemon`).
+pub const DEFAULT_SCHEDULER_LEASE_TTL_MS: u64 = 120_000;
+/// `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS` default (`EngineOptions::default()`).
+pub const DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS: u64 = 2_000;
+/// `KIN_SCHEDULER_REAP_INTERVAL_MS` default (same as `scheduler-daemon`).
+pub const DEFAULT_SCHEDULER_REAP_INTERVAL_MS: u64 = 5_000;
+
+/// Who compiles and pushes the scheduler topology (`ConfigSnapshot`), the 2s control-plane
+/// telemetry and owns the `scheduler_*` persistence (`KIN_SCHEDULER_TOPOLOGY_OWNER`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologyOwner {
+    /// Hosted Node `SchedulerRuntime` bootstraps / syncs the engine (legacy, default).
+    #[default]
+    Node,
+    /// `kin-gateway` builds the snapshot with `vm2-schedcfg` and Node backs off.
+    Rust,
+}
+
+impl TopologyOwner {
+    pub fn parse_env(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "rust" => Self::Rust,
+            _ => Self::Node,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Rust => "rust",
+        }
+    }
+}
+
+/// A positive integer env var, else `default` (unset, empty, `0` or garbage).
+fn positive_u64_env(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +214,17 @@ pub fn resolve_worker_threads_from_raw(raw: Option<&str>, host_cores: usize) -> 
         .unwrap_or(fallback)
 }
 
+/// Resolve a filesystem path override from a raw env value: a non-blank value wins
+/// verbatim (same blank handling as `KIN_ROUTING_FILE`), otherwise `default()` is used.
+pub fn resolve_path_override_from_raw(
+    raw: Option<&str>,
+    default: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    raw.filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default)
+}
+
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
     pub project_root: PathBuf,
@@ -208,6 +262,14 @@ pub struct GatewayConfig {
     pub rate_refill_per_sec: f64,
     pub rate_capacity_explicit: bool,
     pub max_body_bytes: usize,
+    /// `EngineOptions.lease_ttl_ms` (`KIN_SCHEDULER_LEASE_TTL_MS`).
+    pub scheduler_lease_ttl_ms: u64,
+    /// `EngineOptions.config_barrier_timeout_ms` (`KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS`).
+    pub scheduler_config_barrier_timeout_ms: u64,
+    /// Embedded scheduler lease reaper period (`KIN_SCHEDULER_REAP_INTERVAL_MS`).
+    pub scheduler_reap_interval_ms: u64,
+    /// `KIN_SCHEDULER_TOPOLOGY_OWNER` (`node` | `rust`, default `node`).
+    pub topology_owner: TopologyOwner,
 }
 
 impl Default for GatewayConfig {
@@ -251,11 +313,23 @@ impl Default for GatewayConfig {
             rate_refill_per_sec: 1.0,
             rate_capacity_explicit: false,
             max_body_bytes: DEFAULT_MAX_BODY_CEILING_BYTES,
+            scheduler_lease_ttl_ms: DEFAULT_SCHEDULER_LEASE_TTL_MS,
+            scheduler_config_barrier_timeout_ms: DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS,
+            scheduler_reap_interval_ms: DEFAULT_SCHEDULER_REAP_INTERVAL_MS,
+            topology_owner: TopologyOwner::Node,
         }
     }
 }
 
 impl GatewayConfig {
+    /// `EngineOptions` from `KIN_SCHEDULER_LEASE_TTL_MS` / `KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS`,
+    /// both fields explicit (the same knobs `kin-scheduler` honours).
+    pub fn engine_options(&self) -> scheduler_core::EngineOptions {
+        scheduler_core::EngineOptions {
+            lease_ttl_ms: self.scheduler_lease_ttl_ms,
+            config_barrier_timeout_ms: self.scheduler_config_barrier_timeout_ms,
+        }
+    }
     pub fn from_env() -> Result<Self, StoreError> {
         let project_root = std::env::var("KIN_PROJECT_ROOT")
             .ok()
@@ -282,7 +356,12 @@ impl GatewayConfig {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "node".to_owned());
-        let node_script = project_root.join("src").join("server.mjs");
+        // The Node fallback entry is a runtime interface, not a source-tree assumption:
+        // `KIN_NODE_SCRIPT` wins, the image layout (`<root>/src/server.mjs`) is the default.
+        let node_script = resolve_path_override_from_raw(
+            std::env::var("KIN_NODE_SCRIPT").ok().as_deref(),
+            || project_root.join("src").join("server.mjs"),
+        );
         let manage_node = std::env::var("KIN_GATEWAY_MANAGE_NODE")
             .ok()
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -376,6 +455,21 @@ impl GatewayConfig {
             std::env::var("KIN_RATE_REFILL").ok().as_deref(),
         );
         let max_body_bytes = parse_max_body_env(std::env::var("KIN_MAX_BODY").ok().as_deref());
+        let scheduler_lease_ttl_ms =
+            positive_u64_env("KIN_SCHEDULER_LEASE_TTL_MS", DEFAULT_SCHEDULER_LEASE_TTL_MS);
+        let scheduler_config_barrier_timeout_ms = positive_u64_env(
+            "KIN_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS",
+            DEFAULT_SCHEDULER_CONFIG_BARRIER_TIMEOUT_MS,
+        );
+        let scheduler_reap_interval_ms = positive_u64_env(
+            "KIN_SCHEDULER_REAP_INTERVAL_MS",
+            DEFAULT_SCHEDULER_REAP_INTERVAL_MS,
+        );
+        let topology_owner = TopologyOwner::parse_env(
+            std::env::var("KIN_SCHEDULER_TOPOLOGY_OWNER")
+                .ok()
+                .as_deref(),
+        );
 
         Ok(Self {
             project_root,
@@ -413,6 +507,10 @@ impl GatewayConfig {
             rate_refill_per_sec,
             rate_capacity_explicit,
             max_body_bytes,
+            scheduler_lease_ttl_ms,
+            scheduler_config_barrier_timeout_ms,
+            scheduler_reap_interval_ms,
+            topology_owner,
         })
     }
 

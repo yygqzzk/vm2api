@@ -1,13 +1,12 @@
-import { useTestDatabase } from '../lib/pg-test-db.mjs'
-import { test, beforeEach, afterEach } from 'node:test'
+import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
-import { flushVmDbSyncAsync, resetVmDbSyncState, initVmDbSync, reconcileVms } from '../../src/lib/vm/vm-db-sync.mjs'
+import { flushVmDbSyncAsync, initVmDbSync, reconcileVms, resetVmDbSyncState } from '../../src/lib/vm/vm-db-sync.mjs'
 import { setVmWriteHook } from '../../src/lib/vm/vm-file.mjs'
 import { getActiveVmId, setActiveVm } from '../../src/lib/vm/vm-registry.mjs'
 import { reloadActiveVm } from '../../src/lib/core/config.mjs'
@@ -19,7 +18,17 @@ let cfg
 let response
 let handle
 
-beforeEach(async (t) => {
+beforeEach(async (context) => {
+  const database = await openTestDatabase({ global: true })
+  context.after(async () => {
+    setVmWriteHook(null)
+    try {
+      await flushVmDbSyncAsync()
+    } finally {
+      resetVmDbSyncState()
+      await database.close()
+    }
+  })
   project = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-deactivate-'))
   fs.mkdirSync(path.join(project, 'vms'))
   for (const id of ['vm-01', 'vm-02']) {
@@ -34,7 +43,6 @@ beforeEach(async (t) => {
       }),
     )
   }
-  await useTestDatabase(t, { global: true })
   initVmDbSync(project, { watch: false })
   setActiveVm(project, 'vm-01')
   await flushVmDbSyncAsync()
@@ -56,17 +64,9 @@ beforeEach(async (t) => {
   })
 })
 
-afterEach(async () => {
-  setVmWriteHook(null)
-  await flushVmDbSyncAsync()
-  resetVmDbSyncState()
-  closeDatabase()
-  // Keep test cleanup recoverable, matching the workspace deletion policy.
-  // The OS owns the temporary directory's eventual cleanup.
-})
-
 async function post(route, role = 'admin') {
   await handle({ method: 'POST', role }, {}, new URL(`http://localhost${route}`))
+  await flushVmDbSyncAsync()
   return response
 }
 

@@ -3,7 +3,13 @@ import { DB_INSTANCE_ID, getDb, isDbOpen } from '../db/database.mjs'
 import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { redactSecrets } from '../core/security.mjs'
-import { ErrorType, isThirdPartyClientMessage, makePolicyBlockError, makeRefusalGuardError } from '../core/errors.mjs'
+import {
+  ErrorType,
+  isThirdPartyClientMessage,
+  makeError,
+  makePolicyBlockError,
+  makeRefusalGuardError,
+} from '../core/errors.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import {
   blockedRiskTool,
@@ -15,6 +21,7 @@ import {
   GEMINI_429_SESSION_BLOCK_MS,
   GEMINI_429_SESSION_REASON,
   GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+  geminiResourceExhausted429Flavour,
   isGemini429Reason,
   isGeminiResourceExhausted429,
   isGeminiUpstream429,
@@ -32,8 +39,10 @@ import {
   refusalSessionId,
   resolveAuditSessionIdentity,
   resolveSessionBlockCopy,
-  UPSTREAM_400_SESSION_BLOCK_MS,
+  sessionBlockDurationMinutes,
+  sessionBlockDurationMs,
   UPSTREAM_400_SESSION_REASON,
+  upstream400CategoryFromReason,
 } from '../core/refusal-guard.mjs'
 import {
   HARD_POLICY_RULES,
@@ -42,6 +51,7 @@ import {
   isJailbreakForceBanHardRule,
   isPolicyBlockMemory,
   isThinkingLeakHardRule,
+  isJevBypassApiKeyId,
   jevDocument,
   jevAccountInScope,
   jevModelDocument,
@@ -88,6 +98,7 @@ export const LARGE_BODY_MESSAGE_THRESHOLD = 12
 export const LARGE_BODY_ESTIMATED_CHARS = 32_768
 const TAIL_WINDOW_MESSAGES = 8
 const TAIL_WINDOW_MIN_USER_TURNS = 4
+const TAIL_WINDOW_USER_TURN_RESERVE = 2_048
 const TAIL_WINDOW_MAX_CHARS = 32_768
 const TAIL_SYSTEM_MAX_CHARS = 8_192
 const TAIL_BLOCK_MAX_CHARS = 12_288
@@ -169,6 +180,7 @@ function isOversizedInterceptBody(body) {
 }
 
 function messageHasUserText(msg) {
+  if (typeof msg === 'string') return !!msg.trim()
   if (!msg || typeof msg !== 'object') return false
   const role = String(msg.role || '').toLowerCase()
   if (role && role !== 'user') return false
@@ -235,28 +247,36 @@ function trimMessageContent(content, budgetRef) {
 function windowMessageArray(items) {
   if (!Array.isArray(items) || !items.length) return items
   const pickedIndexes = new Set()
+  const reservedUsers = new Set()
   const tailStart = Math.max(0, items.length - TAIL_WINDOW_MESSAGES)
-  let userCount = 0
   for (let i = items.length - 1; i >= tailStart; i -= 1) {
     pickedIndexes.add(i)
-    if (messageHasUserText(items[i])) userCount += 1
+    if (reservedUsers.size < TAIL_WINDOW_MIN_USER_TURNS && messageHasUserText(items[i])) reservedUsers.add(i)
   }
-  for (let i = tailStart - 1; i >= 0 && userCount < TAIL_WINDOW_MIN_USER_TURNS; i -= 1) {
+  for (let i = tailStart - 1; i >= 0 && reservedUsers.size < TAIL_WINDOW_MIN_USER_TURNS; i -= 1) {
     if (messageHasUserText(items[i])) {
       pickedIndexes.add(i)
-      userCount += 1
+      reservedUsers.add(i)
     }
   }
   const ordered = [...pickedIndexes].sort((a, b) => a - b)
-  const budgetRef = { remaining: TAIL_WINDOW_MAX_CHARS }
+  let remaining = TAIL_WINDOW_MAX_CHARS
+  let reserved = reservedUsers.size * TAIL_WINDOW_USER_TURN_RESERVE
   const windowedRev = []
-  for (let i = ordered.length - 1; i >= 0 && budgetRef.remaining > 0; i -= 1) {
-    const item = items[ordered[i]]
+  for (let i = ordered.length - 1; i >= 0 && remaining > 0; i -= 1) {
+    const index = ordered[i]
+    // Assistant history must not spend the space reserved for earlier user turns.
+    if (reservedUsers.has(index)) reserved -= TAIL_WINDOW_USER_TURN_RESERVE
+    const available = remaining - reserved
+    if (available <= 0) continue
+    const budgetRef = { remaining: available }
+    const item = items[index]
     if (typeof item === 'string') {
       const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
       const clipped = item.length > limit ? clipHeadTail(item, limit) : item
       budgetRef.remaining -= clipped.length
       windowedRev.push(clipped)
+      remaining -= available - budgetRef.remaining
       continue
     }
     if (!item || typeof item !== 'object') continue
@@ -272,6 +292,7 @@ function windowMessageArray(items) {
     } else {
       windowedRev.push(item)
     }
+    remaining -= available - budgetRef.remaining
   }
   windowedRev.reverse()
   return windowedRev
@@ -728,6 +749,31 @@ export function mergeLogErrorDetails(logBag, patch) {
   logBag.error_details = { ...(logBag.error_details || {}), ...patch }
 }
 
+const GEMINI_429_UPSTREAM_MESSAGE_MAX = 300
+
+/**
+ * Log-only breakdown of a Gemini `RESOURCE_EXHAUSTED` 429 (#4054).
+ *
+ * `error_code` stays `refusal_guard` and the ban is unchanged; these fields exist so a quota
+ * run-out and an upstream content/abuse rejection — identical wording, identical status — can be
+ * told apart in `usage_logs` without reading `refusal_device_blocks`.
+ */
+export function gemini429FlavourDetails(result) {
+  const flavour = geminiResourceExhausted429Flavour(result)
+  if (!flavour) return {}
+  const body = result?.body && typeof result.body === 'object' ? result.body : null
+  const error = body?.error && typeof body.error === 'object' ? body.error : null
+  const status = error?.status ?? body?.status
+  const message = error?.message ?? body?.message ?? result?.upstreamError?.message
+  return {
+    gemini_429_kind: flavour,
+    ...(typeof status === 'string' && status.trim() ? { gemini_429_upstream_status_text: status.trim() } : {}),
+    ...(typeof message === 'string' && message.trim()
+      ? { gemini_429_upstream_message: message.trim().slice(0, GEMINI_429_UPSTREAM_MESSAGE_MAX) }
+      : {}),
+  }
+}
+
 export function recordUpstream400SessionBlock({
   inbound,
   body = inbound,
@@ -765,6 +811,13 @@ export function recordUpstream400SessionBlock({
       upstream_400_category: verdict.category,
       upstream_400_action: 'skipped',
     })
+    if (logBag) {
+      logBag.risk_upstream_400_reason = verdict.reason || UPSTREAM_400_SESSION_REASON
+      logBag.risk_request_id = requestId || logBag.risk_request_id || ''
+      logBag._riskPolicy ||= policy
+      logBag._riskExpiresAt = ''
+      logBag._riskPunishment ||= { sessionBlocked: false, deviceBlocked: false }
+    }
     return null
   }
   const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
@@ -773,21 +826,38 @@ export function recordUpstream400SessionBlock({
       upstream_400_category: verdict.category,
       upstream_400_action: 'no_session',
     })
+    if (logBag) {
+      logBag.risk_upstream_400_reason = verdict.reason || UPSTREAM_400_SESSION_REASON
+      logBag.risk_request_id = requestId || logBag.risk_request_id || ''
+      logBag._riskPolicy ||= policy
+      logBag._riskExpiresAt = ''
+      logBag._riskPunishment ||= { sessionBlocked: false, deviceBlocked: false }
+    }
     return null
   }
+  const ttlMs = sessionBlockDurationMs(policy)
+  const blockMinutes = sessionBlockDurationMinutes(policy)
   try {
     const ban =
       devices?.blockSession?.(effectiveIdentity, {
         requestId,
         reason: verdict.reason || UPSTREAM_400_SESSION_REASON,
-        ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
+        ttlMs,
         now,
       }) || null
     if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
+    if (logBag) {
+      logBag.risk_upstream_400_reason = verdict.reason || UPSTREAM_400_SESSION_REASON
+      logBag.risk_request_id = requestId || logBag.risk_request_id || ''
+      logBag._riskPolicy ||= policy
+      logBag._riskExpiresAt = ban?.expires_at || ''
+      logBag._riskPunishment = { ...(logBag._riskPunishment || {}), sessionBlocked: !!ban, deviceBlocked: false }
+    }
     if (ban && ban.expires_at) {
       mergeLogErrorDetails(logBag, {
         upstream_400_category: verdict.category,
         upstream_400_action: 'session_10m',
+        session_block_minutes: blockMinutes,
         punishment: 'session_10m_400',
       })
     } else if (ban && !ban.expires_at) {
@@ -867,12 +937,14 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
         gemini_upstream_unsupported_category: verdict.category,
       })
     } else {
+      const ttlMs = sessionBlockDurationMs(policy)
+      const blockMinutes = sessionBlockDurationMinutes(policy)
       try {
         ban =
           devices?.blockSession?.(effectiveIdentity, {
             requestId,
             reason: verdict.reason || GEMINI_UPSTREAM_UNSUPPORTED_REASON,
-            ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
+            ttlMs,
             now,
           }) || null
         if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
@@ -880,6 +952,7 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
           mergeLogErrorDetails(logBag, {
             upstream_400_category: verdict.category,
             upstream_400_action: 'session_10m',
+            session_block_minutes: blockMinutes,
             gemini_upstream_unsupported_category: verdict.category,
             punishment: 'session_10m_400',
           })
@@ -899,6 +972,18 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
         console.warn('[risk-audit] failed to persist gemini upstream unsupported session block')
       }
     }
+  }
+  const upstreamStatus = Number(result.providerResult?.http_status ?? result.upstreamStatus ?? result.status)
+  if (!ban && upstreamStatus === 400 && verdict.category !== 'policy_refusal') {
+    const clientError = makeError({
+      status: 400,
+      type: ErrorType.INVALID_REQUEST,
+      code: 'gemini_invalid_request',
+      message: '上游不支持当前请求，请调整请求内容后重试。',
+      request_id: requestId,
+      details: { gemini_upstream_unsupported_category: verdict.category },
+    })
+    return { verdict, ban, blocked: true, clientError }
   }
   const clientError = makeGeminiUpstreamUnsupportedClientError({
     requestId,
@@ -943,6 +1028,7 @@ export function recordGeminiUpstream429Risk({
   // Mark this session only as a 10-minute refusal_guard session ban enforced exclusively
   // for Google/Gemini channel requests.
   let ban = null
+  const gemini429TtlMs = sessionBlockDurationMs(policy)
   if (
     policy?.session_block_enabled !== false &&
     policy?.gemini_429_block_enabled === true &&
@@ -954,7 +1040,7 @@ export function recordGeminiUpstream429Risk({
         devices.blockSession(effectiveIdentity, {
           requestId,
           reason,
-          ttlMs: GEMINI_429_SESSION_BLOCK_MS,
+          ttlMs: gemini429TtlMs,
           now,
         }) || null
       if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
@@ -977,6 +1063,9 @@ export function recordGeminiUpstream429Risk({
     gemini_429_session_blocked: sessionBlocked,
     gemini_429_scope: 'gemini',
     upstream_status: 429,
+    // #4054: a quota run-out and an upstream content rejection both arrive as
+    // `RESOURCE_EXHAUSTED` with the same ban; only the log can tell them apart.
+    ...gemini429FlavourDetails(result),
     ...(ban?.expires_at ? { expires_at: ban.expires_at } : {}),
     ...(logBag?._jevPassed ? { gate_miss: true } : {}),
     ...jevScoreDetails(logBag?._jevPassScores),
@@ -1083,7 +1172,12 @@ export function observeUpstreamRisk({
   const scanBodyProj = body === inbound ? scanInboundProj : windowBodyForIntercept(body)
   const scanInbound = scanInboundProj.body
   const scanBody = scanBodyProj.body
-  const fingerprint = reason === 'upstream:flagged_session' ? null : refusalFingerprint(scanBody, scanInbound)
+  const fingerprint =
+    reason === 'upstream:flagged_session'
+      ? null
+      : refusalFingerprint(scanBody, scanInbound, {
+          requireUserText: scanInboundProj.oversized || scanBodyProj.oversized,
+        })
   const alreadyKnown = !!(fingerprint && repo?.get?.(fingerprint))
   // Dual-track anti-over-refusal guard: if JEV scored every question >= 0.85 and
   // this exact prompt has not failed before, cache the exact fingerprint only
@@ -1092,6 +1186,7 @@ export function observeUpstreamRisk({
     !!logBag._jevPassed &&
     (reason === 'upstream:usage_policy' ||
       reason === 'upstream:api_error_refusal' ||
+      reason === 'upstream:reasoning_extraction' ||
       reason === 'upstream:unable_to_respond') &&
     minScore !== null &&
     minScore >= OVER_REFUSAL_SAFE_FLOOR &&
@@ -1143,15 +1238,24 @@ export function refusalSessionBlockDecision(reason, classifier = null) {
   return { block: true }
 }
 
-export function upstreamRiskClientError(reason, requestId, policy = null, punishment = {}) {
+export function upstreamRiskClientError(
+  reason,
+  requestId,
+  policy = null,
+  punishment = {},
+  { expiresAt = '', provider = 'Anthropic' } = {},
+) {
+  const u400Category = isUpstream400Reason(reason) ? upstream400CategoryFromReason(reason) : ''
   if (
     policy?.risk_audit?.commercial_400_notice_enabled === true ||
     reason === 'upstream:api_error_refusal' ||
     // Copy depends on what was actually recorded: with session blocking off, nothing is blocked.
     reason === 'upstream:unable_to_respond' ||
+    reason === 'upstream:reasoning_extraction' ||
+    isUpstream400Reason(reason) ||
     isGemini429Reason(reason)
   ) {
-    const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
+    const resolved = resolveSessionBlockCopy({ reason, expiresAt, policy, punishment, provider })
     return makeRefusalGuardError({
       requestId,
       message: resolved.message,
@@ -1159,12 +1263,14 @@ export function upstreamRiskClientError(reason, requestId, policy = null, punish
         ban_reason: String(reason || '').slice(0, 80),
         session_block_scenario: resolved.scenario,
         ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
+        ...(u400Category ? { upstream_400_category: u400Category } : {}),
+        ...(expiresAt ? { expires_at: expiresAt } : {}),
       },
     })
   }
   const message =
     reason === 'upstream:flagged_session'
-      ? '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。'
+      ? resolveSessionBlockCopy({ reason, provider }).message
       : reason === 'upstream:configured_policy'
         ? '上游因内容策略拒绝了此请求，请勿重试。'
         : '上游因使用政策拒绝了此请求，请勿重试。'
@@ -1263,13 +1369,13 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   const ban = recordBan(decision, { devices, policy, requestId, now })
   if (decision.kind === 'jev' && isJevReason(decision.reason) && ban?.subject_kind === 'device') {
     // A temporary ban answers like a permanent one: the ban-return logic, not a disguised 429.
-    decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
+    decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy, decision.refusalProvider)
     decision.errorMessage = ban.expires_at
       ? `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 1} 次违规，设备封禁至 ${ban.expires_at}）`
       : `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 3} 次违规，设备永久封禁）`
   } else if (decision.kind === 'jev' && isJevReason(decision.reason) && ban?.subject_kind === 'session') {
     // Session-only ban (no device id): first hit gets the same configured session copy as every later hit.
-    decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
+    decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy, decision.refusalProvider)
   }
 }
 
@@ -1348,6 +1454,7 @@ export async function evaluateProtocolIntercept({
   body = inbound,
   headers,
   identity = refusalAuditIdentity({ inbound, body, headers }),
+  apiKeyId = '',
   official = false,
   classifier = null,
   zeroInject = false,
@@ -1379,8 +1486,11 @@ export async function evaluateProtocolIntercept({
   const audit = policy?.risk_audit
   const isAutoModeClassifier = classifier?.purpose === 'auto_mode_classifier'
   const geminiScope = isGeminiChannelScope({ channel, inbound, body })
+  const refusalProvider = openaiPlatform || channel === 'openai' ? 'OpenAI' : geminiScope ? '' : 'Anthropic'
   const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
-  const reject = (fields) => block({ deviceId: effectiveIdentity.deviceId, identity: effectiveIdentity, ...fields })
+
+  const reject = (fields) =>
+    block({ deviceId: effectiveIdentity.deviceId, identity: effectiveIdentity, refusalProvider, ...fields })
   const interceptOpts = { interceptSession, ctx: bodyCtx }
   let scanPair = null
   const getScanPair = () => {
@@ -1413,7 +1523,7 @@ export async function evaluateProtocolIntercept({
         refused &&
         !(isGemini429Reason(refused.row?.reason) && (!geminiScope || policy?.gemini_429_block_enabled !== true))
       ) {
-        const error = refusalGuardError(requestId, refused, policy)
+        const error = refusalGuardError(requestId, refused, policy, refusalProvider)
         return block({
           kind: 'session',
           via: 'refusal-guard',
@@ -1432,7 +1542,7 @@ export async function evaluateProtocolIntercept({
     const banned = await cachedFindDeviceBan({ devices, identity: effectiveIdentity, policy, geminiScope, now })
     if (banned) {
       const tempJevBan = isJevReason(banned.reason) && !!banned.expires_at
-      const error = refusalGuardError(requestId, { kind: 'device', row: banned }, policy)
+      const error = refusalGuardError(requestId, { kind: 'device', row: banned }, policy, refusalProvider)
       const subjectLabel = banned.subject_kind === 'session' ? '此会话' : '此设备'
       const errorMessage = tempJevBan
         ? `${subjectLabel}因 ${banned.reason} 临时封禁至 ${banned.expires_at}（第 ${banned.violations || 1} 次违规）`
@@ -1534,7 +1644,8 @@ export async function evaluateProtocolIntercept({
     if (!account) outside = 'scope-wait'
     else if (!jevAccountInScope(jev, account)) outside = 'scope'
   }
-  const hardEnabled = !mandatoryOnly && !outside
+  const bypassApiKey = isJevBypassApiKeyId(apiKeyId, jev)
+  const hardEnabled = !mandatoryOnly && !outside && !bypassApiKey
   let scanned = false
   if (hardEnabled) {
     const scan = getScanPair()
@@ -1578,6 +1689,7 @@ export async function evaluateProtocolIntercept({
         const keyword = hard.keyword || hard.category
         const error = distillBlockError(distillRules, requestId)
         const sessionOnly = isThinkingLeakHardRule(hard)
+        const distillBlockMs = sessionBlockDurationMs(policy)
         return reject({
           kind: 'distill',
           via: 'distill-detect',
@@ -1589,7 +1701,7 @@ export async function evaluateProtocolIntercept({
           banSession: sessionOnly,
           ...(sessionOnly
             ? {
-                sessionBlockMs: DISTILL_SESSION_BLOCK_MS,
+                sessionBlockMs: distillBlockMs,
                 sessionBlockReason: DISTILL_THINKING_LEAK_REASON,
               }
             : {}),
@@ -1636,11 +1748,13 @@ export async function evaluateProtocolIntercept({
       similarityEnabled: policy.similarity_enabled,
       similarity: similarityRatio(policy.similarity),
       deviceBlockEnabled: policy.device_block_enabled,
+      requireUserText: scan.oversized,
+      deviceTrusted: effectiveIdentity?.deviceTrusted !== false,
     })
     // Our own Jev/regex block used to be stored here and then blocked every retry.
     if (match && match.kind !== 'device' && isPolicyBlockMemory(match.row?.error_message)) match = null
     if (match) {
-      const error = refusalGuardError(requestId, match, policy)
+      const error = refusalGuardError(requestId, match, policy, refusalProvider)
       return reject({
         kind: match.kind,
         via: 'refusal-guard',
@@ -1658,6 +1772,7 @@ export async function evaluateProtocolIntercept({
     }
   }
   if (mandatoryOnly || outside) return pass(outside || 'unchecked')
+  if (bypassApiKey) return pass('jev-bypass')
 
   if (jev?.enabled) {
     const scan = getScanPair()
@@ -1717,6 +1832,7 @@ export async function evaluateProtocolIntercept({
       if (distillOnlyJev) {
         // Same configured reply as a distill rule hit (admin-set status / code / message).
         const error = distillBlockError(distillRules, requestId)
+        const distillBlockMs = sessionBlockDurationMs(policy)
         return reject({
           kind: 'jev',
           via: 'jev',
@@ -1725,7 +1841,7 @@ export async function evaluateProtocolIntercept({
           logErrorCode: 'policy_blocked',
           errorDetails: {
             reason: 'jev:distill',
-            session_block_ms: DISTILL_SESSION_BLOCK_MS,
+            session_block_ms: distillBlockMs,
             ...jevScoreDetails(verdict.scores),
           },
           errorMessage: `${POLICY_BLOCK_MESSAGE}: distill`,
@@ -1738,7 +1854,7 @@ export async function evaluateProtocolIntercept({
           category: 'distill',
           banSession: true,
           banDevice: false,
-          sessionBlockMs: DISTILL_SESSION_BLOCK_MS,
+          sessionBlockMs: distillBlockMs,
           sessionBlockReason: 'jev:distill',
           reason: 'jev:distill',
         })

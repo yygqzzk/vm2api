@@ -411,14 +411,19 @@ fn body_prep_transforms_tools_eager_streaming_cache_breakpoints_and_thinking() {
     assert!(out.get("thread").is_none());
     assert!(out.get("diagnostics").is_none());
 
-    // Valid tool names pass through flat 1:1 (no mcp__ext__ prefix); eager_input_streaming respected.
-    assert_eq!(out["tools"][0]["name"], "my_custom_tool");
+    // Non-official tool names are rewritten to 3-segment mcp__ext__* with reverse map; eager_input_streaming respected.
+    assert_eq!(out["tools"][0]["name"], "mcp__ext__my_custom_tool");
     assert_eq!(out["tools"][0]["eager_input_streaming"], true);
-    assert_eq!(out["tools"][1]["name"], "opt_out_tool");
+    assert_eq!(out["tools"][1]["name"], "mcp__ext__opt_out_tool");
     assert_eq!(out["tools"][1]["eager_input_streaming"], false);
     assert!(out["tools"][2].get("eager_input_streaming").is_none());
-    assert_eq!(out["tool_choice"]["name"], "my_custom_tool");
-    assert!(prep.tool_name_reverse.is_empty());
+    assert_eq!(out["tool_choice"]["name"], "mcp__ext__my_custom_tool");
+    assert_eq!(
+        prep.tool_name_reverse
+            .get("mcp__ext__my_custom_tool")
+            .map(String::as_str),
+        Some("my_custom_tool")
+    );
 
     // Foreign thinking block dropped; own kept; open loop not hit because user turn followed.
     assert_eq!(prep.thinking_filtered.dropped, 1);
@@ -847,7 +852,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
     let wire_id = map_tool_use_id_for_account(seed, orig_id);
 
     let mut tool_name_restore = BTreeMap::new();
-    tool_name_restore.insert("custom_fn".to_owned(), "custom.fn".to_owned());
+    tool_name_restore.insert("mcp__ext__custom_fn".to_owned(), "custom_fn".to_owned());
 
     let mask_cfg = PersonaResponseMaskConfig::build(
         &["SECRET_INJECTED_BLOCK_XYZ".to_owned()],
@@ -882,7 +887,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
             "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Hi SECRET_INJECTED_\"}}}}\n\n",
             "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"BLOCK_XYZ ok\"}}}}\n\n",
             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
-            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{wire_id}\",\"name\":\"custom_fn\",\"input\":{{}}}}}}\n\n",
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{wire_id}\",\"name\":\"mcp__ext__custom_fn\",\"input\":{{}}}}}}\n\n",
             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n",
             "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
         ),
@@ -905,7 +910,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
     assert!(out.contains("Hi "));
     assert!(out.contains("ok"));
     // Tool name & Feistel tool ID both restored!
-    assert!(out.contains("\"name\":\"custom.fn\""));
+    assert!(out.contains("\"name\":\"custom_fn\""));
     assert!(out.contains(&format!("\"id\":\"{orig_id}\"")));
 }
 
@@ -1055,8 +1060,7 @@ fn build_headers_with_ua(ua: &str, session_id: &str, include_code_beta: bool) ->
     h
 }
 
-#[test]
-fn shared_golden_fixture_official_cc_compatibility_parity() {
+fn official_cc_compatibility_fixture() -> serde_json::Value {
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../test/fixtures/official-cc-compatibility.json");
     let raw_fixture = std::fs::read_to_string(&fixture_path).unwrap_or_else(|e| {
@@ -1065,9 +1069,12 @@ fn shared_golden_fixture_official_cc_compatibility_parity() {
             fixture_path.display()
         )
     });
-    let fixture: serde_json::Value =
-        serde_json::from_str(&raw_fixture).expect("valid golden fixture json");
+    serde_json::from_str(&raw_fixture).expect("valid golden fixture json")
+}
 
+#[test]
+fn shared_golden_fixture_official_cc_compatibility_parity() {
+    let fixture = official_cc_compatibility_fixture();
     let clients = fixture["clients"].as_array().expect("clients array");
     let local_commands = fixture["localCommands"]
         .as_array()
@@ -1160,7 +1167,276 @@ fn shared_golden_fixture_official_cc_compatibility_parity() {
 }
 
 #[test]
-fn security_2961_title_injection_and_tier3a_cch_hardening() {
+fn cli_2_1_346_naming_shared_golden() {
+    let fixture = official_cc_compatibility_fixture();
+    let naming = &fixture["cliNaming"];
+    let session = "11111111-2222-4333-8444-555555555555";
+    let user_id = json!({"device_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90".repeat(2), "account_uuid": "", "session_id": session});
+    let routing = json!({ "compatibility": { "claude_code_only": true } });
+    for case in naming["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let mut headers =
+            build_headers_with_ua(naming["userAgent"].as_str().unwrap(), session, true);
+        if let Some(overrides) = case["headers"].as_object() {
+            for (key, value) in overrides {
+                headers.insert(
+                    http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value.as_str().unwrap()).unwrap(),
+                );
+            }
+        }
+        let mut body = naming["body"].clone();
+        body["metadata"] = json!({ "user_id": user_id.to_string() });
+        if let Some(tools) = case.get("tools") {
+            body["tools"] = tools.clone();
+        }
+        if case["omitTools"] == true {
+            body.as_object_mut().unwrap().remove("tools");
+        }
+        let blocks = body["system"].as_array_mut().unwrap();
+        if case["seal"] == true {
+            blocks[0]["text"] = json!(format!(
+                "{} cch=00000;",
+                blocks[0]["text"].as_str().unwrap()
+            ));
+        }
+        if let Some(prompt) = case.get("prompt") {
+            blocks[2]["text"] = prompt.clone();
+        }
+        if let Some(count) = case["repeatPrompt"].as_u64() {
+            blocks[2]["text"] = json!(blocks[2]["text"].as_str().unwrap().repeat(count as usize));
+        }
+        if case["omitIdentity"] == true {
+            blocks.remove(1);
+        }
+        if let Some(text) = case["extraBlock"].as_str() {
+            blocks.push(json!({"type":"text", "text":text}));
+        }
+        if let Some(suffix) = case["append"].as_str() {
+            blocks[2]["text"] = json!(format!("{}{suffix}", blocks[2]["text"].as_str().unwrap()));
+        }
+        let req = parse_anthropic_inbound(seal_cch_in_raw_json(&body.to_string())).unwrap();
+        let failure = case["failure"].as_str();
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (_, actual) => panic!("{name}: expected {failure:?}, got {actual:?}"),
+        };
+        let tier = match case["tier"].as_str() {
+            Some("official_auxiliary") => OfficialCcTier::OfficialAuxiliary,
+            Some("official_proxied") => OfficialCcTier::OfficialProxied,
+            None => OfficialCcTier::SpoofedCc,
+            other => panic!("unexpected tier {other:?}"),
+        };
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{name}"
+        );
+        assert_eq!(verdict.tier, tier, "{name}");
+        assert_eq!(verdict.official, failure.is_none(), "{name}");
+        assert_eq!(
+            verdict.auxiliary,
+            tier == OfficialCcTier::OfficialAuxiliary,
+            "{name}"
+        );
+        assert_eq!(verdict.allow_passthrough, failure.is_none(), "{name}");
+    }
+}
+
+#[test]
+fn cli_2_1_346_haiku_subagent_and_zero_tool_shared_golden() {
+    let fixture = official_cc_compatibility_fixture();
+    let spec = &fixture["cli21346Subagent"];
+    let version = spec["version"].as_str().unwrap();
+    let entrypoint = spec["entrypoint"].as_str().unwrap();
+    let default_ua = spec["userAgent"].as_str().unwrap();
+    let agent_id_val = spec["agentId"].as_str().unwrap();
+    let prompt = spec["prompt"].as_str().unwrap();
+    let fp3 = compute_fingerprint_from_text_utf16(prompt, version);
+    let session = "11111111-2222-4333-8444-555555555555";
+    let user_id = json!({
+        "device_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90".repeat(2),
+        "account_uuid": "",
+        "session_id": session,
+    });
+    let routing = json!({
+        "compatibility": { "claude_code_only": true, "detect_proxied_official_cc": true }
+    });
+
+    for case in spec["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let mut headers = build_headers_with_ua(default_ua, session, true);
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219"),
+        );
+        if case["agentId"] == true {
+            headers.insert(
+                "x-claude-code-agent-id",
+                HeaderValue::from_str(agent_id_val).unwrap(),
+            );
+        }
+        if let Some(overrides) = case["headers"].as_object() {
+            for (key, value) in overrides {
+                headers.insert(
+                    http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value.as_str().unwrap()).unwrap(),
+                );
+            }
+        }
+        let subagent_seg = if case["subagentFlag"] == true {
+            " cc_is_subagent=true;"
+        } else {
+            ""
+        };
+        let mut tools = case
+            .get("tools")
+            .unwrap_or_else(|| &spec["tools"])
+            .as_array()
+            .unwrap()
+            .clone();
+        if let Some(extra_tool) = case.get("extraTool") {
+            tools.push(extra_tool.clone());
+        }
+        let body = json!({
+            "model": case["model"],
+            "max_tokens": 4096,
+            "stream": true,
+            "system": [
+                {
+                    "type": "text",
+                    "text": format!(
+                        "x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint}; cch=00000;{subagent_seg}"
+                    )
+                },
+                {
+                    "type": "text",
+                    "text": case["systemIdentity"]
+                }
+            ],
+            "tools": tools,
+            "metadata": { "user_id": user_id.to_string() },
+            "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
+        });
+        let req = parse_anthropic_inbound(seal_cch_in_raw_json(&body.to_string())).unwrap();
+        let failure = case["failure"].as_str();
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (_, actual) => panic!("{name}: expected {failure:?}, got {actual:?}"),
+        };
+        let tier = match case["tier"].as_str() {
+            Some("official_direct") => OfficialCcTier::OfficialDirect,
+            Some("official_proxied") => OfficialCcTier::OfficialProxied,
+            None => OfficialCcTier::SpoofedCc,
+            other => panic!("unexpected tier {other:?}"),
+        };
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{name}"
+        );
+        assert_eq!(verdict.tier, tier, "{name}");
+        assert_eq!(verdict.official, failure.is_none(), "{name}");
+        assert_eq!(verdict.allow_passthrough, failure.is_none(), "{name}");
+    }
+}
+
+#[test]
+fn proxied_entrypoint_compatibility_and_t3_code_block() {
+    let fixture = official_cc_compatibility_fixture();
+    let cases = fixture["proxiedEntrypoints"].as_array().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", HeaderValue::from_static("litellm/1.100.5"));
+    let routing = json!({
+        "compatibility": { "claude_code_only": true, "detect_proxied_official_cc": true }
+    });
+    let block_t3_code = json!({
+        "compatibility": { "claude_code_only": true, "blocked_clients": { "t3_code": true } }
+    });
+    let text = "Please explain the synthetic relay regression.";
+    for case in cases {
+        let entrypoint = case["entrypoint"].as_str().unwrap();
+        let version = case["version"].as_str().unwrap_or("2.1.332");
+        let cch = case["cch"].as_str().unwrap_or("sealed");
+        let suffix = match cch {
+            "omitted" => String::new(),
+            "sealed" => " cch=00000;".to_owned(),
+            value => format!(" cch={value};"),
+        };
+        let bad_fp3 = case["badFp3"] == true;
+        let failure = case["failure"].as_str();
+        let fp3 = if bad_fp3 {
+            "000".into()
+        } else {
+            compute_fingerprint_from_text_utf16(text, version)
+        };
+        let mut body = json!({
+            "model": "claude-sonnet-4-6",
+            "system": [
+                {"type": "text", "text": format!("x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint};{suffix}")},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "tools": [
+                {"name": "Bash", "input_schema": {"type": "object"}},
+                {"name": "Read", "input_schema": {"type": "object"}},
+                {"name": "Edit", "input_schema": {"type": "object"}}
+            ],
+            "metadata": {},
+            "messages": [{"role": "user", "content": text}]
+        });
+        if case["omitUserId"] != true {
+            body["metadata"]["user_id"] = json!(format!(
+                "user_{}_account__session_11111111-2222-4333-8444-555555555555",
+                "b".repeat(64)
+            ));
+        }
+        if entrypoint == "t3-code" {
+            body["tools"].as_array_mut().unwrap().push(json!({
+                "name": "mcp__t3-code__send_to_user", "input_schema": {"type": "object"}
+            }));
+        }
+        let raw = body.to_string();
+        let req = parse_anthropic_inbound(if cch == "sealed" {
+            seal_cch_in_raw_json(&raw)
+        } else {
+            Bytes::from(raw)
+        })
+        .unwrap();
+        if entrypoint == "t3-code" {
+            assert!(matches!(
+                evaluate_inbound_gates(&headers, &req, &block_t3_code, false),
+                InboundGateOutcome::BlockedClient(blocked) if blocked.id == "t3_code"
+            ));
+        }
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (expected, actual) => panic!("{case}: expected {expected:?}, got {actual:?}"),
+        };
+        assert_eq!(verdict.billing.fp3_verified, !bad_fp3, "{entrypoint}");
+        assert_eq!(verdict.billing.cch_verified, cch == "sealed", "{case}");
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{entrypoint}"
+        );
+        let expected_tier = if failure.is_some() {
+            OfficialCcTier::ThirdParty
+        } else {
+            OfficialCcTier::OfficialProxied
+        };
+        assert_eq!(verdict.tier, expected_tier, "{entrypoint}");
+        assert_eq!(verdict.allow_passthrough, failure.is_none(), "{entrypoint}");
+    }
+}
+
+#[test]
+fn security_2961_title_injection_and_tier3a_optional_cch() {
     let session_id = "11111111-2222-4333-8444-555555555555";
     let device_id = "c".repeat(64);
     let user_text = "Summarize this session cleanly for title generation.";
@@ -1267,7 +1543,6 @@ fn security_2961_title_injection_and_tier3a_cch_hardening() {
     assert_eq!(v3.tier, OfficialCcTier::OfficialAuxiliary);
     assert!(v3.official);
 
-    // 4. Tier 3a `claude-desktop-3p` >= 2.1.296 WITHOUT `cch` MUST be rejected (`proxied_cch_required`).
     let mut relay_h = HeaderMap::new();
     relay_h.insert("user-agent", HeaderValue::from_static("custom-relay/1.0"));
     let fp3_desktop = compute_fingerprint_from_text_utf16(user_text, "2.1.335");
@@ -1295,15 +1570,9 @@ fn security_2961_title_injection_and_tier3a_cch_hardening() {
             ..Default::default()
         },
     );
-    assert!(!v_no_cch.official);
-    assert!(
-        v_no_cch
-            .fail_reasons
-            .iter()
-            .any(|r| r == "proxied_cch_required"),
-        "expected proxied_cch_required, got {:?}",
-        v_no_cch.fail_reasons
-    );
+    assert_eq!(v_no_cch.tier, OfficialCcTier::OfficialProxied);
+    assert!(v_no_cch.official);
+    assert!(!v_no_cch.billing.cch_verified);
 
     // 5. Same Tier 3a `claude-desktop-3p` WITH sealed `cch` passes as OfficialProxied.
     let with_cch_placeholder = json!({
@@ -1405,6 +1674,121 @@ fn environment_heading_anchored_no_false_official_or_false_drop() {
     assert!(is_official_environment_block(real_env));
     assert!(!is_foreign_official_system_block(real_env, false, false));
     assert!(is_official_cc_boilerplate_system_block(real_env));
+
+    // Issue #4195: standalone volatile `<total_tokens>N tokens left</total_tokens>` reminders
+    // (ASCII case-insensitive) are stripped as boilerplate, while non-standalone text containing
+    // `<total_tokens>` is preserved.
+    assert!(is_official_cc_boilerplate_system_block(
+        "<total_tokens>14649768 tokens left</total_tokens>"
+    ));
+    assert!(is_official_cc_boilerplate_system_block(
+        "  <TOTAL_TOKENS>  42\t Tokens \n Left </TOTAL_TOKENS>  "
+    ));
+    assert!(!is_official_cc_boilerplate_system_block(
+        "Custom instructions\n<total_tokens>100 tokens left</total_tokens>"
+    ));
+    assert!(!is_official_cc_boilerplate_system_block(
+        "<total_tokens>abc tokens left</total_tokens>"
+    ));
+    assert!(!is_official_cc_boilerplate_system_block(
+        "<total_tokens>100tokens left</total_tokens>"
+    ));
+}
+
+#[test]
+fn issue_3920_local_agent_leading_reminder_fp3_parity() {
+    let fixture = official_cc_compatibility_fixture();
+    let vectors = &fixture["localAgentFp3"];
+    let texts = &vectors["blocks"];
+    let session_id = "11111111-2222-4333-8444-555555555555";
+    let device_id = "b".repeat(64);
+    let version = "2.1.345";
+
+    for case in vectors["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let entrypoint = case["entrypoint"].as_str().unwrap_or("local-agent");
+        let local_agent = entrypoint == "local-agent";
+        let sdk = if entrypoint == "cli" {
+            ""
+        } else {
+            ", agent-sdk/0.3.345"
+        };
+        let headers = build_headers_with_ua(
+            &format!("claude-cli/{version} (external, {entrypoint}{sdk})"),
+            session_id,
+            true,
+        );
+        let messages: Vec<_> = case["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| {
+                let content: Vec<_> = turn
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|block| json!({"type": "text", "text": texts[block.as_str().unwrap()]}))
+                    .collect();
+                json!({"role": "user", "content": content})
+            })
+            .collect();
+        let fp3 = compute_fingerprint_from_text_utf16(
+            texts[case["fp3"].as_str().unwrap()].as_str().unwrap(),
+            version,
+        );
+        let prompt = if local_agent {
+            "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+        } else {
+            "You are Claude Code, Anthropic's official CLI for Claude."
+        };
+        let mut system = vec![
+            json!({"type": "text", "text": format!("x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint};")}),
+            json!({"type": "text", "text": prompt}),
+        ];
+        if local_agent && case["omitEnvelope"].as_bool() != Some(true) {
+            system.push(json!({"type": "text", "text": "<application_details>\nClaude is operating as an agent inside the Claude desktop app. This agent capability is currently a research preview.\n</application_details>"}));
+        }
+        let tools = if local_agent {
+            [
+                "Agent",
+                "Edit",
+                "Read",
+                "Write",
+                "mcp__cowork__present_files",
+                "mcp__workspace__bash",
+                "DeferredToolPlaceholder",
+            ]
+            .as_slice()
+        } else {
+            ["Bash", "Read", "Edit"].as_slice()
+        };
+        let tools: Vec<_> = tools
+            .iter()
+            .map(|tool| json!({"name": tool, "input_schema": {"type": "object"}}))
+            .collect();
+        let body = json!({
+            "model": "claude-sonnet-4-6", "max_tokens": 1024, "system": system, "tools": tools,
+            "metadata": {"user_id": format!("user_{device_id}_account__session_{session_id}")},
+            "messages": messages,
+        });
+        let verdict = verify_official_claude_code_detailed(&headers, &body, Default::default());
+        let failure = case["failure"].as_str();
+        assert_eq!(
+            verdict
+                .fail_reasons
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+            failure.into_iter().collect::<Vec<_>>(),
+            "{name}"
+        );
+        assert_eq!(verdict.official, failure.is_none(), "{name}");
+        assert_eq!(
+            verdict.billing.fp3_verified,
+            failure != Some("fp3_mismatch"),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -1753,21 +2137,21 @@ fn issue_3057_fixed_official_dedup_exemptions_and_persona_exclusion() {
 
     let user0_blocks = after["messages"][0]["content"].as_array().unwrap();
     assert_eq!(user0_blocks.len(), 4);
-    assert_eq!(
-        user0_blocks[0]["text"],
-        "<system-reminder>\n# Environment Variables\n- API_KEY: must be kept\n</system-reminder>"
-    );
-    assert_eq!(user0_blocks[0]["cache_control"]["ttl"], "1h");
-    // Already wrapped block MUST NOT be double-wrapped!
+    assert_eq!(user0_blocks[0]["text"], "Hello");
     assert_eq!(
         user0_blocks[1]["text"],
+        "<system-reminder>\n# Environment Variables\n- API_KEY: must be kept\n</system-reminder>"
+    );
+    assert_eq!(user0_blocks[1]["cache_control"]["ttl"], "1h");
+    // Already wrapped block MUST NOT be double-wrapped!
+    assert_eq!(
+        user0_blocks[2]["text"],
         "<system-reminder>\nAlready wrapped MCP instruction\n</system-reminder>"
     );
     assert_eq!(
-        user0_blocks[2]["text"],
+        user0_blocks[3]["text"],
         "<system-reminder>\nCustom caller coding guideline\n</system-reminder>"
     );
-    assert_eq!(user0_blocks[3]["text"], "Hello");
 
     // 4. `persona.rs` excludes caller-migrated `<system-reminder>` blocks from injected overlays & mask targets.
     assert!(extract_injected_parked_reminders(Some(&before), &after).is_empty());
@@ -1837,28 +2221,31 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
     let reverse = rewrite_tool_names_mcp_in_place(&mut body, false, true, false);
     assert_eq!(
         body["messages"][0]["content"][0]["tool_references"][0]["tool_name"],
-        "alpha_lookup"
+        "mcp__ext__alpha_lookup"
     );
     assert_eq!(
         body["messages"][0]["content"][1]["content"]["tool_references"][0]["tool_name"],
-        "beta_search_2"
+        "mcp__ext__beta_search_2"
     );
-    assert!(!reverse.contains_key("alpha_lookup"));
     assert_eq!(
-        reverse.get("beta_search_2").map(String::as_str),
+        reverse.get("mcp__ext__alpha_lookup").map(String::as_str),
+        Some("alpha_lookup")
+    );
+    assert_eq!(
+        reverse.get("mcp__ext__beta_search_2").map(String::as_str),
         Some("beta.search")
     );
 
-    // SSE restore passes flat alpha_lookup through and restores sanitized+deduped beta.search.
+    // SSE restore must restore BOTH top-level and nested `content.tool_references`.
     let mut sse_top = json!({
         "type": "content_block_start",
         "index": 0,
         "content_block": {
             "type": "tool_search_tool_result",
-            "tool_references": [{"type": "tool_reference", "tool_name": "alpha_lookup"}]
+            "tool_references": [{"type": "tool_reference", "tool_name": "mcp__ext__alpha_lookup"}]
         }
     });
-    assert!(!restore_tool_names_in_event(&mut sse_top, &reverse));
+    assert!(restore_tool_names_in_event(&mut sse_top, &reverse));
     assert_eq!(
         sse_top["content_block"]["tool_references"][0]["tool_name"],
         "alpha_lookup"
@@ -1871,7 +2258,7 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
             "type": "tool_search_tool_result",
             "content": {
                 "type": "tool_search_tool_search_result",
-                "tool_references": [{"type": "tool_reference", "tool_name": "beta_search_2"}]
+                "tool_references": [{"type": "tool_reference", "tool_name": "mcp__ext__beta_search_2"}]
             }
         }
     });
@@ -2121,8 +2508,10 @@ fn body_prep_verified_official_tool_passthrough_vs_third_party_mcp_rewrite() {
     );
     let req = parse_anthropic_inbound(raw).unwrap();
 
-    // 1. Verified OfficialDirect skips mcp__ rewriting, locks native_tools_mode="caller" (never alters input_schema),
-    //    preserves allowed_callers/input_examples, and drops stray tool keys.
+    // 1. Even on verified OfficialDirect / OfficialAuxiliary, non-official tools (not in the 69
+    //    official CC 2.1.337 builtins and not 3-segment `mcp__*`) are bridged via `mcp__ext__*`
+    //    while preserving `input_schema`, `allowed_callers`, `input_examples`, and dropping stray keys.
+    //    Official CC 2.1.337 builtins (e.g. `Bash`, `Read`, `ToolSearch`) pass through untouched.
     for tier in [
         OfficialCcTier::OfficialDirect,
         OfficialCcTier::OfficialAuxiliary,
@@ -2139,8 +2528,13 @@ fn body_prep_verified_official_tool_passthrough_vs_third_party_mcp_rewrite() {
         )
         .unwrap();
         let out: serde_json::Value = serde_json::from_slice(&prep.body_bytes).unwrap();
-        assert_eq!(out["tools"][0]["name"], "FutureCcTool_2027");
-        assert!(prep.tool_name_reverse.is_empty());
+        assert_eq!(out["tools"][0]["name"], "mcp__ext__FutureCcTool_2027");
+        assert_eq!(
+            prep.tool_name_reverse
+                .get("mcp__ext__FutureCcTool_2027")
+                .map(String::as_str),
+            Some("FutureCcTool_2027")
+        );
         assert_eq!(out["tools"][0]["input_schema"], custom_schema);
         assert_eq!(
             out["tools"][0]["allowed_callers"],
@@ -2171,27 +2565,44 @@ fn body_prep_verified_official_tool_passthrough_vs_third_party_mcp_rewrite() {
         )
         .unwrap();
         let out: serde_json::Value = serde_json::from_slice(&prep.body_bytes).unwrap();
-        assert_eq!(out["tools"][0]["name"], "FutureCcTool_2027");
-        assert!(prep.tool_name_reverse.is_empty());
+        assert_eq!(out["tools"][0]["name"], "mcp__ext__FutureCcTool_2027");
+        assert_eq!(
+            prep.tool_name_reverse
+                .get("mcp__ext__FutureCcTool_2027")
+                .map(String::as_str),
+            Some("FutureCcTool_2027")
+        );
         assert_eq!(out["tools"][0]["input_schema"], custom_schema);
     }
 
-    // 3. Valid custom tools pass flat 1:1; invalid/overlong/malformed-2-segment names serialize
-    //    via `sanitize_flat_anthropic_tool_name` (never prepending `mcp__ext__`).
+    // 3. Invalid tool name (>64 chars or illegal characters) does NOT get verified passthrough exemption,
+    //    and non-official custom tools ALWAYS serialize as valid 3-segment `mcp__ext__<sanitized_name>`.
     let spec = ClaudeCodeSpec::embedded();
     assert!(!is_valid_anthropic_tool_name("bad tool!"));
     assert!(!is_valid_anthropic_tool_name(&"a".repeat(65)));
     assert_eq!(
         wire_tool_name_with_spec("FutureCcTool_2027", false, false, true, None, false, &spec),
-        "FutureCcTool_2027"
+        "mcp__ext__FutureCcTool_2027"
+    );
+    assert_eq!(
+        wire_tool_name_with_spec("session_search", false, false, true, None, false, &spec),
+        "mcp__ext__session_search"
+    );
+    assert_eq!(
+        wire_tool_name_with_spec("memory", false, false, true, None, false, &spec),
+        "mcp__ext__memory"
     );
     assert_eq!(
         wire_tool_name_with_spec("bad tool!", true, true, true, None, false, &spec),
-        "bad_tool_"
+        "mcp__ext__bad_tool_"
     );
     assert_eq!(
         wire_tool_name_with_spec("bash", true, false, true, None, false, &spec),
-        "bash"
+        "mcp__ext__bash"
+    );
+    assert_eq!(
+        wire_tool_name_with_spec("Bash", true, false, true, None, false, &spec),
+        "Bash"
     );
     assert_eq!(
         wire_tool_name_with_spec(
@@ -2203,25 +2614,37 @@ fn body_prep_verified_official_tool_passthrough_vs_third_party_mcp_rewrite() {
             false,
             &spec
         ),
-        "alterdo_media_video"
+        "mcp__ext__alterdo_media_video"
     );
     assert_eq!(
         wire_tool_name_with_spec("mcp__git__status", false, false, true, None, false, &spec),
         "mcp__git__status"
     );
     assert_eq!(
+        wire_tool_name_with_spec(
+            "mcp__hermes__session_search",
+            false,
+            false,
+            true,
+            None,
+            false,
+            &spec
+        ),
+        "mcp__ext__session_search"
+    );
+    assert_eq!(
         wire_tool_name_with_spec("mcp__foo", false, false, true, None, false, &spec),
-        "mcp_foo"
+        "mcp__ext__mcp_foo"
     );
-    assert_eq!(sanitize_flat_anthropic_tool_name("搜索"), "__");
-    assert_eq!(sanitize_flat_anthropic_tool_name(""), "tool");
+    assert_eq!(sanitize_mcp_ext_tool_name("搜索"), "mcp__ext____");
+    assert_eq!(sanitize_mcp_ext_tool_name(""), "mcp__ext__tool");
     assert_eq!(
-        sanitize_flat_anthropic_tool_name(&"x".repeat(70)),
-        "x".repeat(64)
+        sanitize_mcp_ext_tool_name(&"x".repeat(70)),
+        format!("mcp__ext__{}", "x".repeat(54))
     );
     assert_eq!(
-        sanitize_flat_anthropic_tool_name(&format!("mcp__{}", "y".repeat(70))),
-        format!("mcp_{}", "y".repeat(59))
+        sanitize_mcp_ext_tool_name(&format!("mcp__{}", "y".repeat(70))),
+        format!("mcp__ext__mcp_{}", "y".repeat(50))
     );
     assert!(crate::spec::FORBIDDEN_INBOUND_FORWARD_HEADERS.contains(&"x-claude-code-upload-ahead"));
 }
@@ -2273,23 +2696,29 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
     let reverse = rewrite_tool_names_mcp_in_place(&mut body, false, true, false);
     assert_eq!(
         body["messages"][1]["content"][0]["tool"]["definition"]["name"],
-        "inline_lookup"
+        "mcp__ext__inline_lookup"
     );
     assert_eq!(
         body["messages"][1]["content"][1]["tool"]["name"],
-        "extra_ref_tool"
+        "mcp__ext__extra_ref_tool"
     );
     assert_eq!(
         body["messages"][1]["content"][2]["tool"]["name"],
-        "inline_lookup"
+        "mcp__ext__inline_lookup"
     );
     // Provider server tool `advisor` inside `tool_removal` must NOT be rewritten.
     assert_eq!(body["messages"][1]["content"][3]["tool"]["name"], "advisor");
-    assert_eq!(body["tool_choice"]["name"], "inline_lookup");
-    assert_eq!(body["messages"][2]["content"][0]["name"], "inline_lookup");
-    assert!(!reverse.contains_key("inline_lookup"));
+    assert_eq!(body["tool_choice"]["name"], "mcp__ext__inline_lookup");
     assert_eq!(
-        reverse.get("extra_ref_tool").map(String::as_str),
+        body["messages"][2]["content"][0]["name"],
+        "mcp__ext__inline_lookup"
+    );
+    assert_eq!(
+        reverse.get("mcp__ext__inline_lookup").map(String::as_str),
+        Some("inline_lookup")
+    );
+    assert_eq!(
+        reverse.get("mcp__ext__extra_ref_tool").map(String::as_str),
         Some("extra.ref.tool")
     );
 
@@ -2299,17 +2728,17 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
         "type": "message",
         "role": "assistant",
         "content": [
-            {"type": "tool_use", "id": "toolu_1", "name": "inline_lookup", "input": {}},
+            {"type": "tool_use", "id": "toolu_1", "name": "mcp__ext__inline_lookup", "input": {}},
             {
                 "type": "tool_addition",
                 "tool": {
                     "type": "tool_definition",
-                    "definition": {"name": "inline_lookup", "input_schema": {"type": "object"}}
+                    "definition": {"name": "mcp__ext__inline_lookup", "input_schema": {"type": "object"}}
                 }
             },
             {
                 "type": "tool_removal",
-                "tool": {"type": "tool_reference", "name": "extra_ref_tool"}
+                "tool": {"type": "tool_reference", "name": "mcp__ext__extra_ref_tool"}
             }
         ]
     });
@@ -2793,6 +3222,10 @@ fn issue_3084_strips_global_cache_scope_from_moved_system_and_role_blocks() {
         &vec![
             json!({
                 "type": "text",
+                "text": "Reply with exactly: ok"
+            }),
+            json!({
+                "type": "text",
                 "text": "<system-reminder>\nYou are a helpful assistant.\n</system-reminder>",
                 "cache_control": { "type": "ephemeral", "ttl": "1h" }
             }),
@@ -2823,10 +3256,6 @@ fn issue_3084_strips_global_cache_scope_from_moved_system_and_role_blocks() {
                 "type": "text",
                 "text": "<system-reminder>\nLeading role=system note.\n</system-reminder>",
                 "cache_control": { "type": "ephemeral", "ttl": "1h" }
-            }),
-            json!({
-                "type": "text",
-                "text": "Reply with exactly: ok"
             }),
             json!({
                 "type": "text",
@@ -2869,12 +3298,12 @@ fn issue_3084_strips_global_cache_scope_from_moved_system_and_role_blocks() {
     assert_eq!(
         official_body["messages"][0]["content"],
         json!([
+            { "type": "text", "text": "hi" },
             {
                 "type": "text",
                 "text": "<system-reminder>\nCustom appended instruction\n</system-reminder>",
                 "cache_control": { "type": "ephemeral", "ttl": "1h" }
-            },
-            { "type": "text", "text": "hi" }
+            }
         ])
     );
 
@@ -2904,7 +3333,8 @@ fn issue_3084_strips_global_cache_scope_from_moved_system_and_role_blocks() {
     };
     let prepared = prepare_anthropic_body(&inbound, &opts).unwrap();
     let out_json: serde_json::Value = serde_json::from_slice(&prepared.body_bytes).unwrap();
-    let moved_blk = &out_json["messages"][0]["content"][0];
+    assert_eq!(out_json["messages"][0]["content"][0]["text"], "hello");
+    let moved_blk = &out_json["messages"][0]["content"][1];
     assert_eq!(
         moved_blk["text"],
         "<system-reminder>\nCaller global system prompt.\n</system-reminder>"
@@ -3970,7 +4400,7 @@ fn issue_3203_powershell_satisfies_shell_core_tool_alongside_bash() {
     assert_eq!(proxied.tier, OfficialCcTier::OfficialProxied);
     assert!(proxied.official);
 
-    // Boundary: missing Edit still fails with missing_standard_tools; bad fp3 still fails as SpoofedCc
+    // Boundary: without the Agent SDK UA marker, PowerShell still requires Edit.
     let missing_edit_ph = json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 1024,
@@ -3988,8 +4418,13 @@ fn issue_3203_powershell_satisfies_shell_core_tool_alongside_bash() {
     });
     let sealed_missing = seal_cch_in_raw_json(&missing_edit_ph.to_string());
     let body_missing: serde_json::Value = serde_json::from_slice(&sealed_missing).unwrap();
+    let non_sdk_headers = build_headers_with_ua(
+        "claude-cli/2.1.334 (external, claude-desktop-3p)",
+        session_id,
+        true,
+    );
     let v_missing = verify_official_claude_code_detailed(
-        &headers,
+        &non_sdk_headers,
         &body_missing,
         OfficialCcVerifyOptions {
             raw_body_bytes: Some(&sealed_missing),
@@ -4253,17 +4688,16 @@ fn codex_responses_keepalive_is_scoped_to_protocol_and_user_agent() {
 }
 
 #[test]
-fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_flat_tool_wire_mapping() {
+fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
     let raw_baseline = include_str!(
         "../../../../scripts/protocol-baseline/golden/cc-2.1.337-crag-6.0.17-baseline.json"
     );
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.337");
-    assert_eq!(baseline["crag_version"], "6.0.22");
+    assert_eq!(baseline["crag_version"], "6.0.24");
     let tools = &baseline["outbound_messages"]["tools"];
-    assert_eq!(tools["flat_1to1"], true);
-    assert_eq!(tools["forbid_mcp_ext_prefix"], true);
+    assert_eq!(tools["mcp_ext_bridge"], true);
     assert_eq!(tools["zero_tool_array"], true);
 
     let cases = tools["cases"]
@@ -4280,16 +4714,258 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_flat_tool_wire_mapping() {
             "wire_tool_name_with_spec mismatch for {raw}"
         );
         assert!(
-            !actual_wire.starts_with("mcp__ext__"),
-            "forbidden mcp__ext__ prefix for {raw}: {actual_wire}"
+            actual_wire.starts_with("mcp__") && actual_wire.split("__").count() >= 3,
+            "expected valid 3-segment MCP wire name for third-party tool {raw}: {actual_wire}"
         );
         if !(raw.starts_with("mcp__") && raw.split("__").count() == 3) {
-            let sanitized = sanitize_flat_anthropic_tool_name(raw);
+            let sanitized = sanitize_mcp_ext_tool_name(raw);
             assert_eq!(
                 sanitized, expected_wire,
-                "sanitize_flat_anthropic_tool_name mismatch for {raw}"
+                "sanitize_mcp_ext_tool_name mismatch for {raw}"
             );
-            assert!(!sanitized.starts_with("mcp__ext__"));
+            assert!(sanitized.starts_with("mcp__ext__"));
         }
+    }
+}
+
+#[test]
+fn near_cc_prompt_and_identity_section_stripper_removes_edited_cc_while_preserving_custom_and_code_fences()
+ {
+    // 1. Mixed block: inline CC identity + slightly edited (~90% similar) CC # Harness section
+    //    + custom rule + # Environment Variables + fenced markdown containing CC text.
+    let mixed = concat!(
+        "You are Claude Code, Anthropic's official CLI for Claude. Keep answers concise.\n\n",
+        "# Harness\n",
+        " - Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.\n",
+        " - Tools run behind a user-selected permission mode; a denied call means the user declined it — adjust, don't retry verbatim.\n",
+        " - The system may send updates, reminders, or modifications to rules via mid-conversation system turns. These are system-controlled, unlike function results. Hooks may intercept tool calls; treat hook output as user feedback.\n",
+        " - Prefer the dedicated file/search tools over shell commands when one fits. Independent tool calls can run in parallel in one response.\n",
+        " - Reference code as `file_path:line_number` — it's clickable.\n\n",
+        "# Environment Variables\n",
+        "- API_ENDPOINT=https://example.internal\n\n",
+        "```markdown\n",
+        "You are Claude Code, Anthropic's official CLI for Claude.\n",
+        "```\n\n",
+        "Custom Hermes workflow rule: always run cargo check."
+    );
+
+    let cleaned = strip_near_cc_prompts_and_identities(mixed)
+        .expect("mixed block with CC identity and near-CC # Harness must be stripped");
+    assert!(
+        cleaned.contains("Keep answers concise."),
+        "inline custom suffix after CC identity must survive: {cleaned}"
+    );
+    assert!(
+        !cleaned.contains("Tools run behind a user-selected permission mode"),
+        "near-CC # Harness section must be removed: {cleaned}"
+    );
+    assert!(
+        cleaned.contains("# Environment Variables\n- API_ENDPOINT=https://example.internal"),
+        "# Environment Variables must NEVER be dropped: {cleaned}"
+    );
+    assert!(
+        cleaned.contains(
+            "```markdown\nYou are Claude Code, Anthropic's official CLI for Claude.\n```"
+        ),
+        "fenced code block must remain verbatim: {cleaned}"
+    );
+    assert!(
+        cleaned.contains("Custom Hermes workflow rule: always run cargo check."),
+        "custom instruction paragraph must survive: {cleaned}"
+    );
+    // Strict idempotency
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(&cleaned),
+        None,
+        "second pass must be a no-op"
+    );
+
+    // 2. Standalone near-CC edited paragraph (word swaps on CC 2.1.337 pronoun/privacy block) -> empty
+    let near_cc_only = concat!(
+        "When you use a pronoun for someone — the customer or anyone else you mention — and their pronouns ",
+        "haven't been stated, use they/them. A name doesn't tell you someone's pronouns; a wrong guess ",
+        "misgenders a real person in a way the neutral default never does, so never infer pronouns from a name. ",
+        "This applies to all user-visible text, including visible thoughts."
+    );
+    assert!(is_near_official_cc_section(near_cc_only));
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(near_cc_only).as_deref(),
+        Some("")
+    );
+
+    // 3. Unrelated custom prompt -> untouched (`None`)
+    let custom_only = "You are a domain specialist for financial ledger reconciliation. Always verify double-entry invariants before committing batch updates.";
+    assert!(!is_near_official_cc_section(custom_only));
+    assert_eq!(strip_near_cc_prompts_and_identities(custom_only), None);
+
+    // 4. Condensed 3-bullet `# Doing tasks` (Diff A3 regression) must be stripped while preserving
+    //    `# Custom Keep Section`, code fences, and strict idempotency.
+    let condensed_doing_tasks = concat!(
+        "# Doing tasks\n",
+        "- The user will primarily request you to perform software engineering tasks. These may include solving bugs, adding new functionality, refactoring code, explaining code, and more. When given an unclear or generic instruction, consider it in the context of these software engineering tasks and the current working directory.\n",
+        "- Do not propose changes to code you haven't read. If a user asks about or wants you to modify a file, read it first. Understand existing code before suggesting modifications.\n",
+        "- Avoid over-engineering. Only make changes that are directly requested or clearly necessary. Keep solutions simple and focused.\n\n",
+        "# Custom Keep Section\n",
+        "Always preserve this bespoke project rule.\n\n",
+        "```js\n",
+        "// Code fence must stay untouched\n",
+        "const keep = '# Doing tasks';\n",
+        "```"
+    );
+    let cleaned_doing = strip_near_cc_prompts_and_identities(condensed_doing_tasks)
+        .expect("condensed # Doing tasks must be stripped");
+    assert!(
+        !cleaned_doing.contains("Do not propose changes to code you haven't read"),
+        "condensed # Doing tasks section must be removed: {cleaned_doing}"
+    );
+    assert!(
+        !cleaned_doing.contains("Avoid over-engineering"),
+        "condensed # Doing tasks bullet must be removed: {cleaned_doing}"
+    );
+    assert!(
+        cleaned_doing.contains("# Custom Keep Section\nAlways preserve this bespoke project rule."),
+        "# Custom Keep Section must survive: {cleaned_doing}"
+    );
+    assert!(
+        cleaned_doing.contains(
+            "```js\n// Code fence must stay untouched\nconst keep = '# Doing tasks';\n```"
+        ),
+        "code fence must survive verbatim: {cleaned_doing}"
+    );
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(&cleaned_doing),
+        None,
+        "condensed # Doing tasks stripping must be strictly idempotent"
+    );
+
+    // 5. Issue #4195 (Diff A5): trailing `<total_tokens>` inside `role:"user"` (and `role:"system"`)
+    //    is stripped and its `cache_control` (including `ttl`) migrates back onto the preceding `tool_result`.
+    let mut user_4195_body = json!({
+        "model": "claude-sonnet-5-5",
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "Run echo hello" }] },
+            { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_4195", "name": "Bash", "input": { "command": "echo hello" } }] },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_4195", "content": "hello\n" },
+                    { "type": "text", "text": "<total_tokens>14649768 tokens left</total_tokens>", "cache_control": { "type": "ephemeral", "ttl": "1h" } }
+                ]
+            }
+        ]
+    });
+    dedup_and_relocate_system_for_fixed_official_in_place(&mut user_4195_body, false);
+    let m2_blocks = user_4195_body["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(
+        m2_blocks.len(),
+        1,
+        "trailing <total_tokens> must be stripped: {m2_blocks:?}"
+    );
+    assert_eq!(m2_blocks[0]["type"], "tool_result");
+    assert_eq!(
+        m2_blocks[0]["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" }),
+        "cache_control must migrate back onto preceding tool_result"
+    );
+
+    let mut sys_4195_body = json!({
+        "model": "claude-sonnet-5-5",
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "Run echo hello" }] },
+            { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_4195_s", "name": "Bash", "input": { "command": "echo hello" } }] },
+            { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_4195_s", "content": "hello\n" }] },
+            { "role": "system", "content": [{ "type": "text", "text": "<total_tokens>14649768 tokens left</total_tokens>", "cache_control": { "type": "ephemeral" } }] }
+        ]
+    });
+    dedup_and_relocate_system_for_fixed_official_in_place(&mut sys_4195_body, false);
+    assert_eq!(sys_4195_body["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        sys_4195_body["messages"][2]["content"][0]["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
+}
+
+#[test]
+fn agent_sdk_web_search_side_query_shared_golden() {
+    let fixture = official_cc_compatibility_fixture();
+    let spec = &fixture["agentSdkWebSearch"];
+    let version = spec["version"].as_str().unwrap();
+    let default_entrypoint = spec["entrypoint"].as_str().unwrap();
+    let default_ua = spec["userAgent"].as_str().unwrap();
+    let session = "11111111-2222-4333-8444-555555555555";
+    let device_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90".repeat(2);
+    let user_id = json!({
+        "device_id": device_id,
+        "account_uuid": "",
+        "session_id": session
+    })
+    .to_string();
+    let routing = json!({
+        "compatibility": { "claude_code_only": true, "detect_proxied_official_cc": true }
+    });
+
+    for case in spec["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let mut headers = build_headers_with_ua(default_ua, session, true);
+        if let Some(overrides) = case["headers"].as_object() {
+            for (key, value) in overrides {
+                headers.insert(
+                    http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value.as_str().unwrap()).unwrap(),
+                );
+            }
+        }
+        let mut body = spec["body"].clone();
+        body["metadata"] = json!({ "user_id": user_id });
+        if let Some(model) = case["model"].as_str() {
+            body["model"] = json!(model);
+        }
+        if let Some(tools) = case.get("tools") {
+            body["tools"] = tools.clone();
+        }
+        if let Some(prompt) = case["prompt"].as_str() {
+            body["messages"] = json!([
+                {"role": "user", "content": [{"type": "text", "text": prompt}]}
+            ]);
+        }
+        let prompt_text = body["messages"][0]["content"][0]["text"].as_str().unwrap();
+        let fp3 = compute_fingerprint_from_text_utf16(prompt_text, version);
+        let entrypoint = case["entrypoint"].as_str().unwrap_or(default_entrypoint);
+        body["system"][0]["text"] = json!(format!(
+            "x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint}; cch=00000;"
+        ));
+
+        let sealed = seal_cch_in_raw_json(&body.to_string());
+        let req = parse_anthropic_inbound(sealed).unwrap();
+        let failure = case["failure"].as_str();
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (_, actual) => panic!("{name}: expected failure={failure:?}, got {actual:?}"),
+        };
+        let expected_tier = match case["tier"].as_str() {
+            Some("official_auxiliary") => OfficialCcTier::OfficialAuxiliary,
+            Some("third_party") => OfficialCcTier::ThirdParty,
+            None => OfficialCcTier::SpoofedCc,
+            other => panic!("unexpected tier {other:?}"),
+        };
+        assert_eq!(verdict.tier, expected_tier, "{name}");
+        assert_eq!(verdict.official, failure.is_none(), "{name}");
+        assert_eq!(
+            verdict.auxiliary,
+            expected_tier == OfficialCcTier::OfficialAuxiliary,
+            "{name}"
+        );
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{name}"
+        );
+        assert_eq!(
+            is_official_auxiliary_request(&req.body_json, Some(&verdict)),
+            expected_tier == OfficialCcTier::OfficialAuxiliary,
+            "{name}"
+        );
     }
 }

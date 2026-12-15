@@ -106,7 +106,7 @@ function upstream(status, payload, { raw = null } = {}) {
   return { status, headers: new Map(), text: async () => raw ?? JSON.stringify(payload) }
 }
 
-async function images({ kind = 'generations', body, headers = {}, ops = {} } = {}) {
+async function images({ kind = 'generations', body, headers = {}, ops = {}, routing = {} } = {}) {
   await syncProjectVms()
   const res = { statusCode: 0, body: null, setHeader() {} }
   const logBag = {}
@@ -123,7 +123,7 @@ async function images({ kind = 'generations', body, headers = {}, ops = {} } = {
       res.body = payload
       return payload
     },
-    routing: {},
+    routing,
     projectRoot: root,
     ops,
     schedulerRuntime: sharedSchedulerRuntime,
@@ -472,7 +472,7 @@ test('images parks explicit 401/403 revocation, handles org disable, and rewrite
     seen.push(id)
     return responses[idx] || upstream(200, { created: 1, data: [] })
   }
-  const { res } = await images({ ops: { fetchImpl } })
+  const { res } = await images({ ops: { fetchImpl }, routing: { failover: { max_accounts_per_request: 3 } } })
   assert.equal(res.statusCode, 403)
   assert.equal(res.body.error.code, 'workspace_deactivated')
   assert.equal(seen.length, 3, 'stop at the per-request account cap')

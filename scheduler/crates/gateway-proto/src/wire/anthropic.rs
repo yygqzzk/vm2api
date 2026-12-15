@@ -1517,6 +1517,13 @@ fn parse_anthropic_full(
                     req.params.response_format = Some(fmt_val.clone());
                 }
             }
+            if let Some(tb_val) = oc_obj.get("task_budget") {
+                if !tb_val.is_null() {
+                    req.passthrough
+                        .extra_fields
+                        .insert("output_config_task_budget".to_owned(), tb_val.clone());
+                }
+            }
         }
     }
     if let Some(tier) = obj
@@ -1870,11 +1877,18 @@ pub fn is_top_system_boilerplate_text(text: &str, _verified_official: bool) -> b
     if core.is_empty() {
         return true;
     }
+    // If stripping official/near-CC sections leaves surviving custom text (mixed block),
+    // classify as CustomSystem so downstream strips ONLY the CC sections and keeps custom text!
+    if let Some(remaining) = crate::body_prep::strip_near_cc_prompts_and_identities(core) {
+        if !remaining.trim().is_empty() {
+            return false;
+        }
+        return true;
+    }
     if crate::body_prep::is_official_cc_boilerplate_system_block(core) {
         return true;
     }
-    if core.starts_with("<application_details>") && core.contains("Claude is powering Cowork mode")
-    {
+    if crate::inbound::is_cowork_application_details_block(core) {
         return true;
     }
     if core.chars().count() >= CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN
@@ -1979,13 +1993,14 @@ pub fn split_leading_official_prefix_lines(raw_text: &str) -> (&str, &str) {
 /// - `Some(String::new())` if the entire block was official boilerplate and should be dropped,
 /// - `Some(cleaned)` if leading billing/official lines were peeled leaving non-empty custom text.
 pub fn strip_official_boilerplate_from_text(raw_text: &str) -> Option<String> {
-    let billing_cleaned = crate::body_prep::strip_billing_lines_from_text(raw_text);
-    let trimmed = billing_cleaned.trim();
+    let near_cc_cleaned = crate::body_prep::strip_near_cc_prompts_and_identities(raw_text);
+    let working = near_cc_cleaned.as_deref().unwrap_or(raw_text);
+    let trimmed = working.trim();
     if trimmed.is_empty() {
         return Some(String::new());
     }
     if crate::inbound::text_matches_clone_signature(trimmed).is_some() {
-        return (billing_cleaned != raw_text).then(|| trimmed.to_owned());
+        return near_cc_cleaned;
     }
     let (peeled, rest) = split_leading_official_prefix_lines(trimmed);
     let effective = if peeled.is_empty() {
@@ -2000,10 +2015,10 @@ pub fn strip_official_boilerplate_from_text(raw_text: &str) -> Option<String> {
     {
         return Some(String::new());
     }
-    if !peeled.is_empty() || billing_cleaned != raw_text {
+    if !peeled.is_empty() {
         Some(effective.to_owned())
     } else {
-        None
+        near_cc_cleaned
     }
 }
 
@@ -2579,6 +2594,14 @@ fn extract_origin_account_from_block_or_sig(
     lookup_anthropic_signature_owner(sig_str)
 }
 
+fn parse_anthropic_inbound_signature(bobj: &Map<String, Value>, s: &str) -> VendorSignature {
+    if let Some(gem_owner) = crate::wire::gemini::lookup_gemini_signature_owner(s) {
+        return VendorSignature::new(VendorProto::Gemini, Some(gem_owner), s);
+    }
+    let owner = extract_origin_account_from_block_or_sig(bobj, s);
+    VendorSignature::new(VendorProto::Anthropic, owner, s)
+}
+
 fn parse_inline_tool_op(btype: &str, bobj: &Map<String, Value>) -> Option<InlineToolOp> {
     match btype {
         "tool_addition" => {
@@ -2591,13 +2614,13 @@ fn parse_inline_tool_op(btype: &str, bobj: &Map<String, Value>) -> Option<Inline
         }
         "tool_removal" => {
             let tool_name = bobj
-                .get("tool_name")
+                .get("tool")
+                .and_then(|t| t.get("name").or_else(|| t.get("tool_name")))
+                .or_else(|| bobj.get("tool_name"))
                 .or_else(|| bobj.get("name"))
-                .or_else(|| {
-                    bobj.get("tool")
-                        .and_then(|t| t.get("tool_name").or_else(|| t.get("name")))
-                })
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or_default()
                 .to_owned();
             Some(InlineToolOp::ToolRemoval { tool_name })
@@ -2764,10 +2787,7 @@ fn parse_anthropic_content_block(
                 .get("signature")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let owner = extract_origin_account_from_block_or_sig(bobj, s);
-                    VendorSignature::new(VendorProto::Anthropic, owner, s)
-                });
+                .map(|s| parse_anthropic_inbound_signature(bobj, s));
             push_anthropic_text_segments(role, text, sig, cc, seen_assistant, req);
         }
         "thinking" => {
@@ -2780,10 +2800,7 @@ fn parse_anthropic_content_block(
                 .get("signature")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let owner = extract_origin_account_from_block_or_sig(bobj, s);
-                    VendorSignature::new(VendorProto::Anthropic, owner, s)
-                });
+                .map(|s| parse_anthropic_inbound_signature(bobj, s));
             req.items.push(FlatItem {
                 turn_index: 0,
                 role: FlatRole::Assistant,
@@ -2879,10 +2896,8 @@ fn parse_anthropic_content_block(
                 .get("signature")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| {
-                    let owner = extract_origin_account_from_block_or_sig(bobj, s);
-                    VendorSignature::new(VendorProto::Anthropic, owner, s)
-                });
+                .map(|s| parse_anthropic_inbound_signature(bobj, s));
+            let has_sig = sig.is_some();
             req.items.push(FlatItem {
                 turn_index: 0,
                 role: FlatRole::Assistant,
@@ -2896,7 +2911,7 @@ fn parse_anthropic_content_block(
                 cache_ttl,
                 cache_scope,
                 is_system_context: false,
-                readonly_protected: false,
+                readonly_protected: has_sig,
             });
         }
         "tool_result" => {
@@ -3062,6 +3077,7 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                 eager_input_streaming: tobj.get("eager_input_streaming").and_then(Value::as_bool),
                 cache_ttl,
                 cache_scope,
+                custom_tool: false,
                 server_tool_type: None,
                 raw_server_spec: None,
             });
@@ -3102,6 +3118,7 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
                         .and_then(Value::as_bool),
                     cache_ttl,
                     cache_scope,
+                    custom_tool: false,
                     server_tool_type: Some(CompactString::from(raw_type)),
                     raw_server_spec: Some(tool_val.clone()),
                 });
@@ -3152,6 +3169,7 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
             eager_input_streaming,
             cache_ttl,
             cache_scope,
+            custom_tool: false,
             server_tool_type: None,
             raw_server_spec: has_extra_custom.then(|| tool_val.clone()),
         });
@@ -3262,10 +3280,26 @@ struct OpenAnthropicBlock {
     kind: AnthropicBlockKind,
     open: bool,
     emitted_args: bool,
+    emitted_signature: bool,
+}
+
+fn is_real_gemini_thought_signature(sig: &VendorSignature) -> bool {
+    sig.proto == VendorProto::Gemini
+        && !sig.raw_signature.is_empty()
+        && !crate::wire::gemini::is_mock_thought_signature(&sig.raw_signature)
+        && !crate::wire::gemini::is_forged_gemini_thought_signature(&sig.raw_signature)
+}
+
+fn is_anthropic_citation(value: &Value) -> bool {
+    !matches!(
+        value["type"].as_str(),
+        Some("url_citation" | "file_citation" | "container_file_citation" | "file_path")
+    )
 }
 
 #[derive(Debug, Default)]
 pub struct AnthropicStreamEncoder {
+    use_noop_delta_keepalive: bool,
     message_id: String,
     model: String,
     service_tier: Option<CompactString>,
@@ -3274,6 +3308,9 @@ pub struct AnthropicStreamEncoder {
     stopped: bool,
     errored: bool,
     has_tool_call: bool,
+    has_thinking_content: bool,
+    emitted_any_thinking_signature: bool,
+    pending_gemini_thought_signature: Option<VendorSignature>,
     usage: FlatUsage,
     next_client_index: u32,
     upstream_to_client: HashMap<u32, OpenAnthropicBlock>,
@@ -3348,6 +3385,12 @@ fn build_anthropic_usage_object(
 }
 
 impl AnthropicStreamEncoder {
+    pub fn with_user_agent(mut self, user_agent: &str) -> Self {
+        self.use_noop_delta_keepalive =
+            crate::keepalive::should_use_claude_code_noop_delta_keepalive(user_agent);
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -3500,9 +3543,93 @@ impl AnthropicStreamEncoder {
                 kind,
                 open: true,
                 emitted_args: false,
+                emitted_signature: false,
             },
         );
         c_idx
+    }
+
+    fn emit_signed_thinking_block(&mut self, out: &mut BytesMut, sig: &str) {
+        self.ensure_message_start(out);
+        self.close_open_blocks(out, None, false);
+        let c_idx = self.next_client_index;
+        self.next_client_index += 1;
+        write_named_sse(
+            out,
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": c_idx,
+                "content_block": {
+                    "type": "thinking",
+                    "thinking": "",
+                }
+            }),
+        );
+        write_named_sse(
+            out,
+            "content_block_delta",
+            &json!({
+                "type": "content_block_delta",
+                "index": c_idx,
+                "delta": {
+                    "type": "signature_delta",
+                    "signature": sig,
+                }
+            }),
+        );
+        write_named_sse(
+            out,
+            "content_block_stop",
+            &json!({
+                "type": "content_block_stop",
+                "index": c_idx,
+            }),
+        );
+        self.emitted_any_thinking_signature = true;
+    }
+
+    fn attach_or_emit_gemini_thought_signature(
+        &mut self,
+        out: &mut BytesMut,
+        sig: &VendorSignature,
+        allow_synthetic_block: bool,
+    ) {
+        if !is_real_gemini_thought_signature(sig) || self.emitted_any_thinking_signature {
+            return;
+        }
+        if let Some((c_idx, u_idx)) = self
+            .upstream_to_client
+            .iter()
+            .filter(|(_, blk)| {
+                blk.open && blk.kind == AnthropicBlockKind::Thinking && !blk.emitted_signature
+            })
+            .map(|(u_idx, blk)| (blk.client_index, *u_idx))
+            .max_by_key(|(c_idx, _)| *c_idx)
+        {
+            if let Some(blk) = self.upstream_to_client.get_mut(&u_idx) {
+                blk.emitted_signature = true;
+            }
+            self.emitted_any_thinking_signature = true;
+            self.pending_gemini_thought_signature = None;
+            write_named_sse(
+                out,
+                "content_block_delta",
+                &json!({
+                    "type": "content_block_delta",
+                    "index": c_idx,
+                    "delta": {
+                        "type": "signature_delta",
+                        "signature": sig.raw_signature,
+                    }
+                }),
+            );
+        } else if allow_synthetic_block {
+            self.pending_gemini_thought_signature = None;
+            self.emit_signed_thinking_block(out, &sig.raw_signature);
+        } else {
+            self.pending_gemini_thought_signature = Some(sig.clone());
+        }
     }
 }
 
@@ -3545,6 +3672,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 if text.is_empty() {
                     return Ok(());
                 }
+                self.has_thinking_content = true;
                 let c_idx =
                     self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Thinking);
                 write_named_sse(
@@ -3569,6 +3697,11 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 }
                 let c_idx =
                     self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Thinking);
+                if let Some(blk) = self.upstream_to_client.get_mut(&index) {
+                    blk.emitted_signature = true;
+                }
+                self.emitted_any_thinking_signature = true;
+                self.pending_gemini_thought_signature = None;
                 write_named_sse(
                     out,
                     "content_block_delta",
@@ -3755,10 +3888,24 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     );
                 }
             }
-            FlatStreamEvent::TextSignature { .. } => {
-                // Gemini-specific text `thoughtSignature` has no Anthropic SSE delta representation.
+            FlatStreamEvent::TextSignature { signature, .. } => {
+                // Gemini attaches `thoughtSignature` to trailing text parts (including empty
+                // final parts after thinking/text). Attach onto an open thinking block, emit a
+                // closed signed thinking block when this turn already produced thinking or tool
+                // calls, and otherwise stash it so zero-thought pure-text turns end with `text`
+                // instead of a trailing empty `thinking` block (#4159) while still flushing before
+                // any subsequent `tool_use`.
+                let allow_synthetic_block = self.has_thinking_content || self.has_tool_call;
+                self.attach_or_emit_gemini_thought_signature(
+                    out,
+                    &signature,
+                    allow_synthetic_block,
+                );
             }
             FlatStreamEvent::TextCitation { index, citation } => {
+                if !is_anthropic_citation(&citation) {
+                    return Ok(());
+                }
                 let c_idx = self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Text);
                 write_named_sse(
                     out,
@@ -3777,6 +3924,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 index,
                 call_id,
                 name,
+                signature,
                 ..
             } => {
                 if name.trim().is_empty() {
@@ -3784,6 +3932,12 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     return Ok(());
                 }
                 self.ensure_message_start(out);
+                if let Some(ref sig) = signature {
+                    self.attach_or_emit_gemini_thought_signature(out, sig, true);
+                }
+                if let Some(pending_sig) = self.pending_gemini_thought_signature.take() {
+                    self.attach_or_emit_gemini_thought_signature(out, &pending_sig, true);
+                }
                 self.close_open_blocks(out, None, false);
                 let c_idx = self.next_client_index;
                 self.next_client_index += 1;
@@ -3815,6 +3969,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                         kind: AnthropicBlockKind::ToolUse,
                         open: true,
                         emitted_args: false,
+                        emitted_signature: false,
                     },
                 );
             }
@@ -3892,6 +4047,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 reason,
                 stop_sequence,
             } => {
+                self.pending_gemini_thought_signature = None;
                 self.ensure_message_start(out);
                 self.close_open_blocks(out, None, true);
 
@@ -3954,7 +4110,34 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
     }
 
     fn keepalive(&mut self, out: &mut BytesMut) {
-        out.extend_from_slice(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        if self.stopped || self.errored {
+            return;
+        }
+        if !self.started_message && !self.message_id.is_empty() {
+            self.ensure_message_start(out);
+        }
+        if self.use_noop_delta_keepalive {
+            if let Some(block) = self
+                .upstream_to_client
+                .values()
+                .filter(|block| block.open)
+                .max_by_key(|block| block.client_index)
+            {
+                let delta_type = match block.kind {
+                    AnthropicBlockKind::Thinking => "thinking_delta",
+                    AnthropicBlockKind::Text => "text_delta",
+                    AnthropicBlockKind::ToolUse => "input_json_delta",
+                };
+                if let Some(frame) = crate::keepalive::build_claude_code_noop_delta_keepalive(
+                    block.client_index as usize,
+                    delta_type,
+                ) {
+                    out.extend_from_slice(&frame);
+                    return;
+                }
+            }
+        }
+        out.extend_from_slice(&crate::keepalive::build_ping_keepalive());
     }
 }
 
@@ -4063,6 +4246,8 @@ impl AnthropicResponseRenderer {
 
         let mut content: Vec<Value> = Vec::with_capacity(response.blocks.len());
         let mut has_tool_use = false;
+        let mut emitted_thinking_sig = false;
+        let mut fallback_gemini_sig: Option<&str> = None;
 
         for (idx, block) in response.blocks.iter().enumerate() {
             match block {
@@ -4104,9 +4289,29 @@ impl AnthropicResponseRenderer {
                     let sig_str = signature
                         .as_ref()
                         .map(|s| s.raw_signature.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            response.blocks[idx + 1..]
+                                .iter()
+                                .take_while(|b| !matches!(b, FlatBlock::Thinking { .. }))
+                                .find_map(|b| match b {
+                                    FlatBlock::ToolCall {
+                                        signature: Some(s), ..
+                                    }
+                                    | FlatBlock::Text {
+                                        signature: Some(s), ..
+                                    } if is_real_gemini_thought_signature(s) => {
+                                        Some(s.raw_signature.as_str())
+                                    }
+                                    _ => None,
+                                })
+                        })
                         .unwrap_or("");
                     if thought_str.is_empty() && sig_str.is_empty() {
                         continue;
+                    }
+                    if !sig_str.is_empty() {
+                        emitted_thinking_sig = true;
                     }
                     content.push(json!({
                         "type": "thinking",
@@ -4114,16 +4319,26 @@ impl AnthropicResponseRenderer {
                         "signature": sig_str,
                     }));
                 }
-                FlatBlock::Text { text, .. } => {
+                FlatBlock::Text { text, signature } => {
+                    if let Some(sig) = signature.as_ref() {
+                        if is_real_gemini_thought_signature(sig) {
+                            fallback_gemini_sig.get_or_insert(sig.raw_signature.as_str());
+                        }
+                    }
                     if !text.is_empty() {
                         let mut text_obj = json!({
                             "type": "text",
                             "text": text,
                         });
-                        if let Some(citations) =
-                            response.text_citations.get(&idx).filter(|c| !c.is_empty())
-                        {
-                            text_obj["citations"] = Value::Array(citations.clone());
+                        if let Some(citations) = response.text_citations.get(&idx) {
+                            let filtered: Vec<Value> = citations
+                                .iter()
+                                .filter(|c| is_anthropic_citation(c))
+                                .cloned()
+                                .collect();
+                            if !filtered.is_empty() {
+                                text_obj["citations"] = Value::Array(filtered);
+                            }
                         }
                         content.push(text_obj);
                     }
@@ -4132,10 +4347,15 @@ impl AnthropicResponseRenderer {
                     call_id,
                     name,
                     args_json,
-                    ..
+                    signature,
                 } => {
                     if name.trim().is_empty() {
                         continue;
+                    }
+                    if let Some(sig) = signature.as_ref() {
+                        if is_real_gemini_thought_signature(sig) {
+                            fallback_gemini_sig.get_or_insert(sig.raw_signature.as_str());
+                        }
                     }
                     has_tool_use = true;
                     let tool_id = if call_id.trim().is_empty() {
@@ -4209,6 +4429,19 @@ impl AnthropicResponseRenderer {
             }
         }
 
+        if !emitted_thinking_sig {
+            if let Some(sig) = fallback_gemini_sig {
+                content.insert(
+                    0,
+                    json!({
+                        "type": "thinking",
+                        "thinking": "",
+                        "signature": sig,
+                    }),
+                );
+            }
+        }
+
         let effective_stop = if has_tool_use && response.stop_reason == FlatStopReason::EndTurn {
             FlatStopReason::ToolUse
         } else {
@@ -4265,6 +4498,7 @@ pub struct NativeAnthropicMessageResult {
     pub usage: FlatUsage,
     pub service_tier: Option<CompactString>,
     pub stop_reason: FlatStopReason,
+    pub stop_details_category: Option<CompactString>,
     pub web_search_requests: u32,
     pub usage_iterations: Option<Vec<Value>>,
     pub message_id: Option<String>,
@@ -4425,6 +4659,13 @@ fn build_native_message_result(
     }
 
     let mut modified = false;
+    if message
+        .as_object_mut()
+        .and_then(|o| o.remove("_kin_provider_result"))
+        .is_some()
+    {
+        modified = true;
+    }
     if let Some(rev) = tool_name_restore.filter(|m| !m.is_empty()) {
         modified |= crate::body_prep::restore_tool_names_in_response(&mut message, rev);
     }
@@ -4461,6 +4702,13 @@ fn build_native_message_result(
         .and_then(Value::as_str)
         .map(map_wire_stop_reason)
         .unwrap_or(FlatStopReason::EndTurn);
+    let stop_details_category = message
+        .get("stop_details")
+        .and_then(|sd| sd.get("category"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
 
     let message_id = message
         .get("id")
@@ -4487,6 +4735,7 @@ fn build_native_message_result(
         usage,
         service_tier,
         stop_reason,
+        stop_details_category,
         web_search_requests,
         usage_iterations,
         message_id,
@@ -4700,6 +4949,21 @@ pub fn assemble_native_anthropic_message_from_sse(
                                 blk.insert(
                                     "content".to_owned(),
                                     Value::String(format!("{cur}{c}")),
+                                );
+                            }
+                            if let Some(enc) = delta
+                                .get("encrypted_content")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let cur = blk
+                                    .get("encrypted_content")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                blk.insert(
+                                    "encrypted_content".to_owned(),
+                                    Value::String(format!("{cur}{enc}")),
                                 );
                             }
                         }
@@ -5347,6 +5611,99 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_keepalive_tracks_only_open_client_blocks() {
+        let heartbeat = |encoder: &mut AnthropicStreamEncoder| {
+            let mut out = BytesMut::new();
+            encoder.keepalive(&mut out);
+            out.freeze()
+        };
+        let ping = crate::build_ping_keepalive();
+        for (ua, noop) in [
+            ("ordinary-client", false),
+            ("claude-cli/2.1.192", false),
+            ("claude-cli/2.1.193", true),
+            ("claude-cli/2.1.346", true),
+        ] {
+            let mut encoder = AnthropicStreamEncoder::new().with_user_agent(ua);
+            let mut out = BytesMut::new();
+            encoder
+                .encode(FlatStreamEvent::ThinkingStart { index: 5 }, &mut out)
+                .unwrap();
+            assert!(out.is_empty());
+            assert_eq!(heartbeat(&mut encoder), ping);
+            let events = [
+                (
+                    FlatStreamEvent::ThinkingDelta {
+                        index: 5,
+                        text: "think".into(),
+                    },
+                    "thinking_delta",
+                ),
+                (
+                    FlatStreamEvent::TextDelta {
+                        index: 6,
+                        text: "answer".into(),
+                    },
+                    "text_delta",
+                ),
+                (
+                    FlatStreamEvent::ToolCallStart {
+                        is_custom: false,
+                        index: 7,
+                        call_id: "toolu_test".into(),
+                        name: "Read".into(),
+                        signature: None,
+                    },
+                    "input_json_delta",
+                ),
+            ];
+            for (index, (event, kind)) in events.into_iter().enumerate() {
+                encoder.encode(event, &mut out).unwrap();
+                let expected = if noop {
+                    crate::build_claude_code_noop_delta_keepalive(index, kind).unwrap()
+                } else {
+                    ping.clone()
+                };
+                assert_eq!(heartbeat(&mut encoder), expected, "{ua} {kind}");
+            }
+            encoder
+                .encode(
+                    FlatStreamEvent::ToolCallEnd {
+                        index: 7,
+                        call_id: None,
+                    },
+                    &mut out,
+                )
+                .unwrap();
+            assert_eq!(heartbeat(&mut encoder), ping);
+            encoder
+                .encode(
+                    FlatStreamEvent::Stop {
+                        reason: FlatStopReason::EndTurn,
+                        stop_sequence: None,
+                    },
+                    &mut out,
+                )
+                .unwrap();
+            assert!(heartbeat(&mut encoder).is_empty());
+            let mut failed = AnthropicStreamEncoder::new().with_user_agent(ua);
+            failed
+                .encode(
+                    FlatStreamEvent::Error(CanonicalStreamError {
+                        code: "overloaded_error".into(),
+                        message: "busy".into(),
+                        status: 529,
+                        retryable: true,
+                        is_context_length_exceeded: false,
+                    }),
+                    &mut out,
+                )
+                .unwrap();
+            assert!(heartbeat(&mut failed).is_empty());
+        }
+    }
+
+    #[test]
     fn anthropic_stream_encoder_enforces_contiguous_zero_based_indices_empty_tool_input_no_done_and_truncation_safety()
      {
         let mut enc = AnthropicStreamEncoder::new();
@@ -5385,6 +5742,7 @@ mod tests {
                 call_id: "bad".to_owned(),
                 name: "  ".to_owned(),
                 signature: None,
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallEnd {
                 index: 7,
@@ -5396,6 +5754,7 @@ mod tests {
                 call_id: "toolu_valid".to_owned(),
                 name: "Read".to_owned(),
                 signature: None,
+                is_custom: false,
             },
             FlatStreamEvent::ToolCallArgsDelta {
                 index: 9,
@@ -6364,11 +6723,17 @@ mod tests {
             Some(CacheTtl::OneHour),
             "CodeBuddy system[0] must retain its 1h cache_control breakpoint"
         );
-        assert_eq!(
-            strip_official_boilerplate_from_text(codebuddy_system),
-            None,
-            "strip_official_boilerplate_from_text must not drop CodeBuddy system text"
-        );
+        // CodeBuddy embeds official CC identity line + official `# Environment` alongside its own
+        // custom sections and `<codebuddy_background_info>`: strip ONLY the embedded official CC
+        // identity & `# Environment` paragraphs while preserving CodeBuddy's custom instructions!
+        let stripped_cb = strip_official_boilerplate_from_text(codebuddy_system)
+            .expect("embedded CC identity & official # Environment should be stripped from CodeBuddy prompt");
+        assert!(stripped_cb.contains("You are CodeBuddy Code."));
+        assert!(stripped_cb.contains("# Tone and style\nBe concise."));
+        assert!(stripped_cb.contains("# Doing tasks\nFollow instructions carefully."));
+        assert!(stripped_cb.contains("<codebuddy_background_info>"));
+        assert!(!stripped_cb.contains("You are an interactive CLI tool that helps users"));
+        assert!(!stripped_cb.contains("Working directory: /app"));
 
         // Genuine official Claude Code boilerplate (without clone signature) is STILL TopSystemBoilerplate.
         let official_cc_system = concat!(
@@ -6646,5 +7011,676 @@ mod tests {
             "enc_idx_1"
         );
         assert_eq!(body["usage"]["server_tool_use"]["web_search_requests"], 1);
+    }
+
+    #[test]
+    fn gemini_tool_call_thought_signature_propagates_to_open_anthropic_thinking_block() {
+        let real_sig = "CiQBIx_gemini_tool_sig_for_anthropic_v1";
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_gem_tool".to_owned(),
+                model: "gemini-2.5-pro".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "need to read file".to_owned(),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 1,
+                call_id: "call_1".to_owned(),
+                name: "read_file".to_owned(),
+                signature: Some(VendorSignature::new(VendorProto::Gemini, None, real_sig)),
+                is_custom: false,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 1,
+                call_id: Some("call_1".to_owned()),
+                partial_json: "{\"path\":\"x\"}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: Some("call_1".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut sse_buf = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut sse_buf).unwrap();
+        }
+        enc.finish(&mut sse_buf).unwrap();
+        let sse = std::str::from_utf8(&sse_buf).unwrap();
+        assert!(
+            sse.contains(&format!(
+                "\"delta\":{{\"signature\":\"{real_sig}\",\"type\":\"signature_delta\"}}"
+            )) || sse.contains(&format!(
+                "\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{real_sig}\"}}"
+            )),
+            "Anthropic SSE must emit signature_delta before closing thinking block, got: {sse}"
+        );
+
+        let rendered = AnthropicResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["content"][0]["type"], "thinking");
+        assert_eq!(body["content"][0]["signature"], real_sig);
+        assert_eq!(body["content"][1]["type"], "tool_use");
+    }
+
+    fn parse_sse_frames(buf: &BytesMut) -> Vec<(String, Value)> {
+        let sse = std::str::from_utf8(buf).unwrap();
+        sse.split("\n\n")
+            .filter(|blk| !blk.trim().is_empty())
+            .map(|blk| {
+                let mut ev_name = String::new();
+                let mut data_str = String::new();
+                for line in blk.lines() {
+                    if let Some(rest) = line.strip_prefix("event: ") {
+                        ev_name = rest.to_owned();
+                    } else if let Some(rest) = line.strip_prefix("data: ") {
+                        data_str = rest.to_owned();
+                    }
+                }
+                (ev_name, serde_json::from_str(&data_str).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gemini_pure_text_sse_preserves_thought_signature_with_and_without_thinking() {
+        let real_sig = "CiQBIx_gemini_text_sig_for_anthropic_sse_v1";
+
+        // Case 1: ThinkingDelta -> TextDelta -> trailing TextSignature (real Gemini / CRAGGemini)
+        let with_thinking_events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_gem_text_1".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "28 + 16 = 44".to_owned(),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "44".to_owned(),
+            },
+            FlatStreamEvent::TextSignature {
+                index: 1,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut sse_buf = BytesMut::new();
+        for ev in with_thinking_events {
+            enc.encode(ev, &mut sse_buf).unwrap();
+        }
+        enc.finish(&mut sse_buf).unwrap();
+        let frames = parse_sse_frames(&sse_buf);
+        let start_indices: Vec<u64> = frames
+            .iter()
+            .filter(|(ev, _)| ev == "content_block_start")
+            .map(|(_, data)| data["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(
+            start_indices,
+            vec![0, 1, 2],
+            "SSE block indices must stay strictly contiguous 0..N"
+        );
+        let sig_frame = frames
+            .iter()
+            .find(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            })
+            .expect("Anthropic SSE pure-text must emit signature_delta for Gemini TextSignature");
+        assert_eq!(sig_frame.1["index"], 2);
+        assert_eq!(sig_frame.1["delta"]["signature"], real_sig);
+
+        // Case 1b: ThinkingDelta -> TextSignature (while thinking block is still open) -> TextDelta
+        let open_thinking_sig_events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_gem_text_1b".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "28 + 16 = 44".to_owned(),
+            },
+            FlatStreamEvent::TextSignature {
+                index: 0,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 1,
+                text: "44".to_owned(),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc1b = AnthropicStreamEncoder::new();
+        let mut sse_buf1b = BytesMut::new();
+        for ev in open_thinking_sig_events {
+            enc1b.encode(ev, &mut sse_buf1b).unwrap();
+        }
+        enc1b.finish(&mut sse_buf1b).unwrap();
+        let frames1b = parse_sse_frames(&sse_buf1b);
+        let starts1b: Vec<(u64, &str)> = frames1b
+            .iter()
+            .filter(|(ev, _)| ev == "content_block_start")
+            .map(|(_, data)| {
+                (
+                    data["index"].as_u64().unwrap(),
+                    data["content_block"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(starts1b, vec![(0, "thinking"), (1, "text")]);
+        let sig_frame1b = frames1b
+            .iter()
+            .find(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            })
+            .expect("Open thinking block must receive signature_delta directly");
+        assert_eq!(sig_frame1b.1["index"], 0);
+        assert_eq!(sig_frame1b.1["delta"]["signature"], real_sig);
+
+        // Case 2: Zero-thought pure-text turn (TextDelta -> trailing TextSignature, no thinking, no tool_use)
+        // Must NOT append a synthetic empty `thinking` block after `text`, otherwise clients like
+        // `claude -p` / Agent SDK inspect the last content block and extract an empty result (#4159).
+        let zero_thought_events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_gem_text_0".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "44".to_owned(),
+            },
+            FlatStreamEvent::TextSignature {
+                index: 0,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_sig),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc2 = AnthropicStreamEncoder::new();
+        let mut sse_buf2 = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in zero_thought_events {
+            collector.push(ev.clone());
+            enc2.encode(ev, &mut sse_buf2).unwrap();
+        }
+        enc2.finish(&mut sse_buf2).unwrap();
+        let frames2 = parse_sse_frames(&sse_buf2);
+        let starts2: Vec<(u64, &str)> = frames2
+            .iter()
+            .filter(|(ev, _)| ev == "content_block_start")
+            .map(|(_, data)| {
+                (
+                    data["index"].as_u64().unwrap(),
+                    data["content_block"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            starts2,
+            vec![(0, "text")],
+            "Zero-thought pure-text SSE must end with text and not append an empty thinking block"
+        );
+        assert!(
+            !frames2.iter().any(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            }),
+            "Zero-thought pure-text SSE must not emit a trailing signature_delta block"
+        );
+        let text_frame2 = frames2
+            .iter()
+            .find(|(ev, data)| ev == "content_block_delta" && data["delta"]["type"] == "text_delta")
+            .expect("Zero-thought pure-text SSE must emit text_delta");
+        assert_eq!(text_frame2.1["index"], 0);
+        assert_eq!(text_frame2.1["delta"]["text"], "44");
+
+        // Non-streaming JSON still prepends signed thinking at content[0] so the final block stays `text`.
+        let rendered = AnthropicResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["content"][0]["type"], "thinking");
+        assert_eq!(body["content"][0]["signature"], real_sig);
+        assert_eq!(body["content"][1]["type"], "text");
+        assert_eq!(body["content"][1]["text"], "44");
+    }
+
+    #[test]
+    fn gemini_zero_thought_tool_call_preserves_thought_signature_in_sse_and_json() {
+        let real_sig = "CiQBIx_gemini_zero_thought_tool_sig_v1";
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_gem_tool_0".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 0,
+                call_id: "call_add_1".to_owned(),
+                name: "calc_add".to_owned(),
+                signature: Some(VendorSignature::new(VendorProto::Gemini, None, real_sig)),
+                is_custom: false,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: Some("call_add_1".to_owned()),
+                partial_json: "{\"a\":14,\"b\":28}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 0,
+                call_id: Some("call_add_1".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut sse_buf = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut sse_buf).unwrap();
+        }
+        enc.finish(&mut sse_buf).unwrap();
+        let frames = parse_sse_frames(&sse_buf);
+        let starts: Vec<(u64, &str)> = frames
+            .iter()
+            .filter(|(ev, _)| ev == "content_block_start")
+            .map(|(_, data)| {
+                (
+                    data["index"].as_u64().unwrap(),
+                    data["content_block"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(starts, vec![(0, "thinking"), (1, "tool_use")]);
+        let sig_frame = frames
+            .iter()
+            .find(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            })
+            .expect("Zero-thought tool_use SSE must emit signed thinking block before tool_use");
+        assert_eq!(sig_frame.1["index"], 0);
+        assert_eq!(sig_frame.1["delta"]["signature"], real_sig);
+
+        let rendered = AnthropicResponseRenderer
+            .render(&collector.finish().unwrap())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["content"][0]["type"], "thinking");
+        assert_eq!(body["content"][0]["signature"], real_sig);
+        assert_eq!(body["content"][1]["type"], "tool_use");
+        assert_eq!(body["content"][1]["name"], "calc_add");
+
+        // Zero-thought text + TextSignature followed by ToolCallStart (without its own signature):
+        // must stash the signature until ToolCallStart, then emit a closed signed thinking block
+        // immediately before `tool_use` without breaking contiguous block ordering.
+        let text_then_tool_sig = "CiQBIx_gemini_text_then_tool_sig_v1";
+        let text_then_tool_events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_gem_text_tool_0".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "Calling calc_add".to_owned(),
+            },
+            FlatStreamEvent::TextSignature {
+                index: 0,
+                signature: VendorSignature::new(VendorProto::Gemini, None, text_then_tool_sig),
+            },
+            FlatStreamEvent::ToolCallStart {
+                is_custom: false,
+                index: 1,
+                call_id: "call_add_2".to_owned(),
+                name: "calc_add".to_owned(),
+                signature: None,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 1,
+                call_id: Some("call_add_2".to_owned()),
+                partial_json: "{\"a\":1,\"b\":2}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: Some("call_add_2".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ];
+        let mut ttt_enc = AnthropicStreamEncoder::new();
+        let mut ttt_buf = BytesMut::new();
+        for ev in text_then_tool_events {
+            ttt_enc.encode(ev, &mut ttt_buf).unwrap();
+        }
+        ttt_enc.finish(&mut ttt_buf).unwrap();
+        let ttt_frames = parse_sse_frames(&ttt_buf);
+        let ttt_starts: Vec<(u64, &str)> = ttt_frames
+            .iter()
+            .filter(|(ev, _)| ev == "content_block_start")
+            .map(|(_, data)| {
+                (
+                    data["index"].as_u64().unwrap(),
+                    data["content_block"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ttt_starts,
+            vec![(0, "text"), (1, "thinking"), (2, "tool_use")]
+        );
+        let ttt_stops: Vec<u64> = ttt_frames
+            .iter()
+            .filter(|(ev, _)| ev == "content_block_stop")
+            .map(|(_, data)| data["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ttt_stops, vec![0, 1, 2]);
+        let ttt_sig = ttt_frames
+            .iter()
+            .find(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            })
+            .expect("Stashed TextSignature must flush as a signed thinking block before tool_use");
+        assert_eq!(ttt_sig.1["index"], 1);
+        assert_eq!(ttt_sig.1["delta"]["signature"], text_then_tool_sig);
+
+        // Zero-thought text + TextSignature followed by ToolCallStart carrying its own real signature:
+        // must emit exactly one signed thinking block (preferring ToolCallStart's signature) before tool_use.
+        let tool_own_sig = "CiQBIx_gemini_tool_own_sig_v2";
+        let mut both_enc = AnthropicStreamEncoder::new();
+        let mut both_buf = BytesMut::new();
+        for ev in [
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_gem_text_tool_both".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "Working".to_owned(),
+            },
+            FlatStreamEvent::TextSignature {
+                index: 0,
+                signature: VendorSignature::new(VendorProto::Gemini, None, text_then_tool_sig),
+            },
+            FlatStreamEvent::ToolCallStart {
+                is_custom: false,
+                index: 1,
+                call_id: "call_add_3".to_owned(),
+                name: "calc_add".to_owned(),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    None,
+                    tool_own_sig,
+                )),
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 1,
+                call_id: Some("call_add_3".to_owned()),
+                partial_json: "{\"a\":3,\"b\":4}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: Some("call_add_3".to_owned()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ] {
+            both_enc.encode(ev, &mut both_buf).unwrap();
+        }
+        both_enc.finish(&mut both_buf).unwrap();
+        let both_frames = parse_sse_frames(&both_buf);
+        let both_starts: Vec<(u64, &str)> = both_frames
+            .iter()
+            .filter(|(ev, _)| ev == "content_block_start")
+            .map(|(_, data)| {
+                (
+                    data["index"].as_u64().unwrap(),
+                    data["content_block"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            both_starts,
+            vec![(0, "text"), (1, "thinking"), (2, "tool_use")]
+        );
+        let both_sigs: Vec<&str> = both_frames
+            .iter()
+            .filter(|(ev, data)| {
+                ev == "content_block_delta" && data["delta"]["type"] == "signature_delta"
+            })
+            .map(|(_, data)| data["delta"]["signature"].as_str().unwrap())
+            .collect();
+        assert_eq!(both_sigs, vec![tool_own_sig]);
+
+        // Mock thought signature must still be filtered out (not emitted as a fake thinking block).
+        let mut mock_enc = AnthropicStreamEncoder::new();
+        let mut mock_buf = BytesMut::new();
+        mock_enc
+            .encode(
+                FlatStreamEvent::TextDelta {
+                    index: 0,
+                    text: "ok".to_owned(),
+                },
+                &mut mock_buf,
+            )
+            .unwrap();
+        mock_enc
+            .encode(
+                FlatStreamEvent::TextSignature {
+                    index: 0,
+                    signature: VendorSignature::new(
+                        VendorProto::Gemini,
+                        None,
+                        "skip_thought_signature_validator",
+                    ),
+                },
+                &mut mock_buf,
+            )
+            .unwrap();
+        mock_enc.finish(&mut mock_buf).unwrap();
+        let mock_sse = std::str::from_utf8(&mock_buf).unwrap();
+        assert!(
+            !mock_sse.contains("signature_delta"),
+            "mock thoughtSignature must not emit signature_delta: {mock_sse}"
+        );
+    }
+
+    #[test]
+    fn anthropic_wire_parser_recognizes_recorded_gemini_thought_signature_on_roundtrip() {
+        let gem_sig = "CiQBIx_recorded_gemini_sig_anthropic_roundtrip_v1";
+        let anth_sig = "EqoBCgIYAiIA_recorded_anthropic_sig_roundtrip_v1";
+        crate::wire::gemini::record_gemini_signature_owner(gem_sig, "gem-acct-1");
+        record_anthropic_signature_owner(anth_sig, "anth-acct-1");
+
+        let body = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "messages": [
+                { "role": "user", "content": "28+16=?" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "44" },
+                        { "type": "thinking", "thinking": "", "signature": gem_sig },
+                        { "type": "thinking", "thinking": "old claude", "signature": anth_sig }
+                    ]
+                },
+                { "role": "user", "content": "-14=?" }
+            ]
+        }))
+        .unwrap();
+
+        let headers = HeaderMap::new();
+        let req = AnthropicWireParser.parse(&body, &headers).unwrap();
+        let thinking_sigs: Vec<(VendorProto, Option<&str>, &str)> = req
+            .items
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(sig),
+                    ..
+                } => Some((
+                    sig.proto,
+                    sig.origin_account_id.as_deref(),
+                    sig.raw_signature.as_str(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            thinking_sigs,
+            vec![
+                (VendorProto::Gemini, Some("gem-acct-1"), gem_sig),
+                (VendorProto::Anthropic, Some("anth-acct-1"), anth_sig),
+            ]
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_encoder_keepalive_emits_message_start_before_ping_once_started() {
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut before_start = BytesMut::new();
+        enc.keepalive(&mut before_start);
+        assert_eq!(
+            std::str::from_utf8(&before_start).unwrap(),
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+        );
+
+        let mut start_buf = BytesMut::new();
+        enc.encode(
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_ka_01".to_owned(),
+                model: "claude-opus-4-6".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            &mut start_buf,
+        )
+        .unwrap();
+        enc.encode(
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(42),
+                output_tokens: Some(0),
+                ..Default::default()
+            }),
+            &mut start_buf,
+        )
+        .unwrap();
+        assert!(start_buf.is_empty(), "message_start initially deferred");
+
+        let mut first_ka = BytesMut::new();
+        enc.keepalive(&mut first_ka);
+        let first_str = std::str::from_utf8(&first_ka).unwrap();
+        let ms_pos = first_str
+            .find("event: message_start\n")
+            .expect("first keepalive after MessageStart must emit message_start");
+        let ping_pos = first_str
+            .find("event: ping\n")
+            .expect("keepalive must emit ping");
+        assert!(
+            ms_pos < ping_pos,
+            "message_start must precede ping: {first_str}"
+        );
+        assert!(
+            first_str.contains("\"input_tokens\":42"),
+            "initial usage must be preserved in message_start: {first_str}"
+        );
+
+        let mut second_ka = BytesMut::new();
+        enc.keepalive(&mut second_ka);
+        assert_eq!(
+            std::str::from_utf8(&second_ka).unwrap(),
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+        );
+    }
+
+    #[test]
+    fn native_anthropic_sse_compaction_preserves_encrypted_content_and_json_strips_provider_result()
+    {
+        let frames: Vec<(Option<String>, String)> = vec![
+            (
+                Some("message_start".to_owned()),
+                r#"{"type":"message_start","message":{"id":"msg_cmp","type":"message","role":"assistant","model":"claude-opus-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}"#.to_owned(),
+            ),
+            (
+                Some("content_block_start".to_owned()),
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":""}}"#.to_owned(),
+            ),
+            (
+                Some("content_block_delta".to_owned()),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"Summary.","encrypted_content":"enc_part_1"}}"#.to_owned(),
+            ),
+            (
+                Some("content_block_delta".to_owned()),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","encrypted_content":"_part_2"}}"#.to_owned(),
+            ),
+            (
+                Some("content_block_stop".to_owned()),
+                r#"{"type":"content_block_stop","index":0}"#.to_owned(),
+            ),
+            (
+                Some("message_delta".to_owned()),
+                r#"{"type":"message_delta","delta":{"stop_reason":"compaction","stop_sequence":null},"usage":{"output_tokens":12}}"#.to_owned(),
+            ),
+            (
+                Some("message_stop".to_owned()),
+                r#"{"type":"message_stop"}"#.to_owned(),
+            ),
+        ];
+        let assembled =
+            assemble_native_anthropic_message_from_sse(&frames, None, None, None, None).unwrap();
+        let body: Value = serde_json::from_slice(&assembled.body_bytes).unwrap();
+        assert_eq!(body["stop_reason"], "compaction");
+        assert_eq!(body["content"][0]["content"], "Summary.");
+        assert_eq!(body["content"][0]["encrypted_content"], "enc_part_1_part_2");
+
+        let raw_json = serde_json::to_vec(&json!({
+            "id": "msg_strip_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+            "_kin_provider_result": {"type": "kin_provider_result", "schema_version": 2}
+        }))
+        .unwrap();
+        let finalized = finalize_native_anthropic_json(&raw_json, None, None, None, None).unwrap();
+        let out_val: Value = serde_json::from_slice(&finalized.body_bytes).unwrap();
+        assert!(out_val.get("_kin_provider_result").is_none());
     }
 }

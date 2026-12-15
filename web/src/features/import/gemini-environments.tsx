@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  queryOptions,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
   AutoStopSummary,
@@ -300,6 +305,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   oauth_imported?: boolean
   kernel_version: string | null
   max_concurrency?: number
+  effective_max_concurrency?: number
   active_slots?: number
   inflight?: number
   usage?: GeminiEnvironmentUsage | null
@@ -356,6 +362,9 @@ export type GeminiInventory = {
   available: boolean
   mock?: boolean
   experimental?: boolean
+  stale?: boolean
+  stale_age_ms?: number
+  host_error?: string | null
   host_message?: string
   payload_state?:
     | 'installed'
@@ -459,7 +468,7 @@ export function GeminiStartupStatus({
       {inventory.payload_mode === 'crag_subscription' ? (
         inventory.crag_subscription?.active ? (
           <p role='status'>
-            CRAGGemini 宿主订阅已激活（席位{' '}
+            CRAGGemini 宿主订阅已激活（授权名额{' '}
             {inventory.crag_subscription.used_slots ?? 0} /{' '}
             {inventory.crag_subscription.slot_limit === 'unlimited'
               ? '不限'
@@ -478,8 +487,8 @@ export function GeminiStartupStatus({
         ) : (
           <p role='status'>
             CRAGGemini 宿主订阅未激活：OAuth
-            环境需先兑换订阅码并绑定席位后方可调度与测试（纯 API Key
-            模式无需席位）。
+            环境需先兑换订阅码并绑定授权名额后方可调度与测试（纯 API Key
+            模式无需授权名额）。
           </p>
         )
       ) : null}
@@ -735,16 +744,17 @@ function GeminiBasicPrefs({
     environment.schedule_level_mode,
   ])
 
+  const isApiKeyEnv = environment.auth_method === 'api_key'
   const save = useGeminiMutation({
     mutationFn: async () => {
       const payload: Record<string, unknown> = {
         name: name.trim(),
         schedule_level: levelMode === 'manual' ? level : null,
       }
-      if (concurrency.trim() !== '') {
+      if (isApiKeyEnv && concurrency.trim() !== '') {
         const parsed = Number(concurrency.trim())
         if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 64) {
-          throw new Error('并发上限必须为 1 到 64 的整数')
+          throw new Error('同时请求数上限必须为 1 到 64 的整数')
         }
         if (parsed !== environment.max_concurrency) {
           payload.max_concurrency = parsed
@@ -810,7 +820,7 @@ function GeminiBasicPrefs({
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-              并发上限（1–64）
+              {isApiKeyEnv ? '同时请求数上限（1–64）' : '同时请求数上限（OAuth 固定）'}
             </Label>
             <Input
               id={`gemini-pref-conc-${environment.id}`}
@@ -818,11 +828,16 @@ function GeminiBasicPrefs({
               min={1}
               max={64}
               step={1}
-              placeholder='默认（宿主配置）'
-              value={concurrency}
-              disabled={busy || save.isPending}
+              placeholder={isApiKeyEnv ? '默认（宿主配置）' : '1'}
+              value={isApiKeyEnv ? concurrency : '1'}
+              disabled={!isApiKeyEnv || busy || save.isPending}
               onChange={(e) => setConcurrency(e.target.value)}
             />
+            {!isApiKeyEnv ? (
+              <p className='text-[11px] text-muted-foreground'>
+                OAuth / Antigravity 单账号固定 1 在途隔离；多并发仅 API Key 生效
+              </p>
+            ) : null}
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-weight-${environment.id}`}>
@@ -1030,11 +1045,11 @@ function EnvironmentData({
       </div>
       {environment.auth_method === 'oauth' && environment.crag_license ? (
         <div>
-          <dt className='text-muted-foreground'>CRAGGemini 席位</dt>
+          <dt className='text-muted-foreground'>CRAGGemini 授权名额</dt>
           <dd>
             {environment.crag_license.valid
               ? environment.crag_license.seat
-                ? `已绑定席位 #${environment.crag_license.seat}`
+                ? `已绑定授权名额 #${environment.crag_license.seat}`
                 : '许可有效'
               : geminiInferenceErrorLabel(
                   environment.crag_license.code ?? 'license_required'
@@ -1341,14 +1356,27 @@ function GeminiTerminal({
   )
 }
 
+const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
+  'gemini_host_timeout',
+  'gemini_host_socket_refused',
+  'gemini_host_socket_missing',
+])
+
 export function geminiInventoryOptions() {
   return queryOptions({
     queryKey: QUERY_KEY,
     queryFn: ({ signal }) => api<GeminiInventory>(ROOT, { signal }),
+    placeholderData: keepPreviousData,
     retry: false,
     refetchInterval: (query) => {
       const inventory = query.state.data
-      if (!inventory?.available || query.state.status === 'error') return false
+      if (query.state.status === 'error') return 5000
+      if (!inventory?.available) {
+        return inventory?.host_error &&
+          TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
+          ? 5000
+          : false
+      }
       return inventory.environments.some(
         (environment) =>
           environment.auth_state === 'authorizing' ||
@@ -2215,7 +2243,7 @@ export function GeminiEnvironments({
             )
             const itemProxyId = itemProxyIds[idx]
             if (!itemProxyId) {
-              failures.push(`${itemName}: 没有空的 Gemini 代理席位`)
+              failures.push(`${itemName}: 没有空的 Gemini 代理环境名额`)
               continue
             }
             try {
@@ -2560,8 +2588,8 @@ export function GeminiEnvironments({
             >
               {environment.crag_license?.code &&
               environment.crag_license.code !== 'license_required'
-                ? '重新绑定 CRAG 席位'
-                : '绑定 CRAG 席位'}
+                ? '重新绑定 CRAG 授权名额'
+                : '绑定 CRAG 授权名额'}
             </Button>
           ) : null}
           {isCragSubscription &&
@@ -2578,7 +2606,7 @@ export function GeminiEnvironments({
                 operation.mutate({ type: 'release_seat', id: environment.id })
               }
             >
-              释放 CRAG 席位
+              释放 CRAG 授权名额
             </Button>
           ) : null}
           {isCragSubscription && !cragSub?.sync_pending ? (
@@ -3066,7 +3094,7 @@ export function GeminiEnvironments({
                               />
                               批量导入全部 {accountImport.accounts.length}{' '}
                               {seats
-                                ? '个账号（每个账号各占一条代理的 Gemini 席位，从所选代理开始往下排）'
+                                ? '个账号（每个账号各占一条代理的 Gemini 环境名额，从所选代理开始往下排）'
                                 : '个账号（共用所选代理）'}
                             </label>
                             {batchImport && batchSeatsShort > 0 ? (

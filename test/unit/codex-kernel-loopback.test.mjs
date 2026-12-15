@@ -936,6 +936,13 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
       if (previousFlag === undefined) delete process.env.VM2API_CODEX_HTTP_WS_REPLAY
       else process.env.VM2API_CODEX_HTTP_WS_REPLAY = previousFlag
     }
+    await t.test('the kernel sends replayed function pairs without incompatible item IDs', async () => {
+      const call = { type: 'function_call', name: 'lookup', arguments: '{}', call_id: 'call_lookup' }
+      const result = { type: 'function_call_output', call_id: call.call_id, output: 'Found' }
+      const history = [user('lookup'), { ...call, id: 'item_lookup' }, { ...result, id: 'item_result' }]
+      await httpImageTurn(history, { 'session-id': 'replay-function-ids' })
+      assert.deepEqual(wsReceivedMessages.at(-1).input, [history[0], call, result])
+    })
     for (const path of ['/v1/responses', '/responses']) {
       await t.test(`two SSE image turns over ${path}`, async () => {
         const headers = { 'session-id': `sse-image${path.replaceAll('/', '-')}` }

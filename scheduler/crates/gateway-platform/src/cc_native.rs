@@ -108,6 +108,8 @@ const BETA_CACHE_DIAGNOSIS: &str = "cache-diagnosis-2026-04-07";
 const BETA_CONTEXT_1M: &str = "context-1m-2025-08-07";
 const BETA_COMPACT_20260904: &str = "compact-2026-09-04";
 const BETA_STRUCTURED_OUTPUTS: &str = "structured-outputs-2025-12-15";
+const BETA_INLINE_TOOLS: &str = "inline-tools-2026-09-15";
+const BETA_TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 
 const DEFAULT_15_BETAS: &[&str] = &[
     BETA_CLAUDE_CODE,
@@ -286,12 +288,14 @@ pub struct CcPromptSectionsConfig {
 
 impl CcPromptSectionsConfig {
     /// Default sections for a normalized preset when no explicit `routing.compatibility` toggles are provided:
-    /// - Config 1 (`official`): `core_prompt=false, behavior_guidance=false, environment.enabled=false`
+    /// - Config 1 (`official`): `core_prompt=true, behavior_guidance=true, environment.enabled=true`
+    ///   (matches CC 2.1.337 `-strict-v337` 4-block `system[]` + 5.x `# Environment` requirement;
+    ///   explicit `routing.compatibility` toggles can still disable individual sections).
     /// - Config 2 (`official_full`): `core_prompt=true, behavior_guidance=true, environment.enabled=true`
     /// - `zero` / `custom` / `passthrough`: all `false`.
     pub fn default_for_preset(preset: &str) -> Self {
         match normalize_cc_preset_name(Some(preset)) {
-            "official_full" => Self {
+            "official" | "official_full" => Self {
                 core_prompt: true,
                 behavior_guidance: true,
                 environment: CcPromptEnvConfig {
@@ -330,18 +334,18 @@ impl CcPromptSectionsConfig {
                 .and_then(Value::as_bool)
         };
 
-        let is_full = key == "official_full";
+        let default_on = matches!(key, "official" | "official_full");
         let core_prompt = block_map
             .and_then(|m| m.get("harness"))
             .and_then(Value::as_bool)
             .or_else(|| map_bool("persona_harness_presets"))
-            .unwrap_or(is_full);
+            .unwrap_or(default_on);
         let behavior_guidance = block_map
             .and_then(|m| m.get("guidance"))
             .and_then(Value::as_bool)
             .or_else(|| map_bool("persona_guidance_presets"))
-            .unwrap_or(is_full);
-        let env_master = map_bool("persona_env_presets").unwrap_or(is_full);
+            .unwrap_or(default_on);
+        let env_master = map_bool("persona_env_presets").unwrap_or(default_on);
         let primary_env = env_master
             && block_map
                 .and_then(|m| m.get("env"))
@@ -584,12 +588,15 @@ impl CcNativeBuilder {
                 == Some(true);
 
         // 3. Collect sticky-rejected betas (case-insensitive) for atomic header+field pairing.
-        let rejected_betas: HashSet<String> = ctx
+        let mut rejected_betas: HashSet<String> = ctx
             .sticky_rejected_betas
             .iter()
             .map(|b| b.trim().to_ascii_lowercase())
             .filter(|b| !b.is_empty())
             .collect();
+        if is_count_tokens {
+            rejected_betas.insert(BETA_TOOL_PROVENANCE.to_owned());
+        }
 
         // 4. Determine thinking config & conditional feature betas.
         let max_tokens = resolve_cc_max_tokens(
@@ -598,7 +605,7 @@ impl CcNativeBuilder {
             &draft.params().thinking,
         );
         let has_unsigned_open_loop_assistant =
-            has_assistant_without_signed_thinking_in_open_loop(draft);
+            has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
         let thinking_val = build_cc_thinking_value(
             &model_lower,
             &draft.params().thinking,
@@ -617,6 +624,11 @@ impl CcNativeBuilder {
         let compact_beta = detect_required_compact_beta(draft);
         let wants_structured_outputs = draft.params().response_format.is_some()
             || draft.tools().iter().any(|t| t.strict == Some(true));
+        let top_level_task_budget = draft
+            .passthrough()
+            .extra_fields
+            .get("output_config_task_budget")
+            .filter(|v| !v.is_null());
 
         // 5. Build ordered `anthropic-beta` token list (16 interactive `cli` default / 16 haiku-5 /
         //    11 haiku-4-5 / 15 auto with `thinking-display-updates-2026-08-18`) plus conditional
@@ -634,6 +646,12 @@ impl CcNativeBuilder {
             wants_1m_context,
             &rejected_betas,
         );
+        if top_level_task_budget.is_some()
+            && !rejected_betas.contains(BETA_TASK_BUDGETS)
+            && !active_betas.iter().any(|b| b == BETA_TASK_BUDGETS)
+        {
+            active_betas.push(BETA_TASK_BUDGETS.to_owned());
+        }
         if has_unsigned_open_loop_assistant && thinking_val.is_none() {
             active_betas.retain(|b| {
                 let lower = b.to_ascii_lowercase();
@@ -744,39 +762,43 @@ impl CcNativeBuilder {
         // - `Zero` / `Custom`: emit ONLY cleaned non-official `CustomSystem` leading blocks (`None` if empty).
         // - `Official` / `OfficialFull` on `CcNativeCrag` / `CcNativeShm` (without `emit_fixed_opt` or `count_tokens`):
         //   emit `None` directly so CRAG generates the single locked template from `prompt_spec`.
-        // - `Official` (with `emit_fixed_opt` / `count_tokens`): minimal `[billing, CC_CLI_IDENTITY]`.
-        // - `OfficialFull` (with `emit_fixed_opt` / `count_tokens`): 4 fixed `2.1.337` blocks.
+        // - `Official` / `OfficialFull` (with `emit_fixed_opt` / `count_tokens`): 4 fixed `2.1.337` blocks
+        //   when `core_prompt || behavior_guidance` (default for both presets), or minimal 2 blocks when
+        //   explicitly opted out via `prompt_sections`.
         let mut system_blocks = match prompt_mode {
             CcPromptMode::Zero | CcPromptMode::Custom => {
                 build_custom_or_zero_system_blocks(draft, default_ttl)
             }
-            CcPromptMode::Official => {
+            CcPromptMode::Official | CcPromptMode::OfficialFull => {
                 if is_crag_native_channel && !emit_fixed_opt && !is_count_tokens {
                     None
                 } else {
+                    let preset_name = match prompt_mode {
+                        CcPromptMode::Official => "official",
+                        _ => "official_full",
+                    };
+                    let resolved_sections = opts
+                        .prompt_sections
+                        .clone()
+                        .unwrap_or_else(|| CcPromptSectionsConfig::default_for_preset(preset_name));
                     let fp3 =
                         compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
-                    Some(build_cc_2_1_337_minimal_official_blocks(
-                        &fp3,
-                        subagent_telemetry.is_subagent,
-                    ))
-                }
-            }
-            CcPromptMode::OfficialFull => {
-                if is_crag_native_channel && !emit_fixed_opt && !is_count_tokens {
-                    None
-                } else {
-                    let fp3 =
-                        compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
-                    Some(build_cc_2_1_337_fixed_system_blocks_with_options(
-                        &fp3,
-                        &model_lower,
-                        slot_cwd,
-                        allow_caching_scope,
-                        default_ttl,
-                        entrypoint,
-                        subagent_telemetry.is_subagent,
-                    ))
+                    if resolved_sections.core_prompt || resolved_sections.behavior_guidance {
+                        Some(build_cc_2_1_337_fixed_system_blocks_with_options(
+                            &fp3,
+                            &model_lower,
+                            slot_cwd,
+                            allow_caching_scope,
+                            default_ttl,
+                            entrypoint,
+                            subagent_telemetry.is_subagent,
+                        ))
+                    } else {
+                        Some(build_cc_2_1_337_minimal_official_blocks(
+                            &fp3,
+                            subagent_telemetry.is_subagent,
+                        ))
+                    }
                 }
             }
         };
@@ -871,10 +893,13 @@ impl CcNativeBuilder {
             None
         } else if let Some(mut existing) = draft.passthrough().anthropic_context_management.clone()
         {
-            if !allow_compact_20260112 || !allow_compact_20260904 {
+            if !thinking_active || !allow_compact_20260112 || !allow_compact_20260904 {
                 if let Some(edits) = existing.get_mut("edits").and_then(Value::as_array_mut) {
                     edits.retain(|e| {
                         let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
+                        if !thinking_active && ty.starts_with("clear_thinking_") {
+                            return false;
+                        }
                         if !allow_compact_20260112 && ty.eq_ignore_ascii_case("compact_20260112") {
                             return false;
                         }
@@ -902,16 +927,44 @@ impl CcNativeBuilder {
             None
         };
 
+        let allow_task_budgets = active_beta_lower.contains(BETA_TASK_BUDGETS);
         let output_config_val = build_top_level_output_config(
             resolved_effort.as_deref(),
             draft.params().response_format.as_ref(),
+            allow_task_budgets
+                .then_some(top_level_task_budget)
+                .flatten(),
             is_count_tokens,
         );
 
         let diagnostics_val = if is_count_tokens || !allow_diagnostics {
             None
-        } else if ctx.slot_switched {
-            Some(json!({ "previous_message_id": Value::Null }))
+        } else if ctx.slot_switched || ctx.session_purified {
+            // #3755: a switched / purified session must never forward the caller's
+            // `previous_message_id` (it may point at the old slot); other diagnostics keys
+            // survive. Gateway-tracked ids are keyed by (session, account, node), so once the
+            // switch turn itself is over they are safe to chain on the new slot.
+            let mut reset = draft
+                .passthrough()
+                .anthropic_diagnostics
+                .clone()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            let chained = if ctx.slot_switched {
+                None
+            } else {
+                ctx.previous_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            if let Some(obj) = reset.as_object_mut() {
+                obj.insert(
+                    "previous_message_id".to_owned(),
+                    chained.map_or(Value::Null, |s| Value::String(s.to_owned())),
+                );
+            }
+            Some(reset)
         } else if let Some(existing) = draft
             .passthrough()
             .anthropic_diagnostics
@@ -978,6 +1031,18 @@ impl CcNativeBuilder {
             tools_val.as_deref().unwrap_or_default(),
         ) {
             messages = rectified;
+        }
+        // Assembly may fold away tool changes, so gate the beta on the final wire blocks.
+        if !rejected_betas.contains(BETA_INLINE_TOOLS)
+            && messages
+                .iter()
+                .filter_map(|msg| msg.get("content").and_then(Value::as_array))
+                .flatten()
+                .any(|block| {
+                    block["type"] == "tool_addition" && block["tool"]["type"] == "tool_definition"
+                })
+        {
+            active_betas.push(BETA_INLINE_TOOLS.to_owned());
         }
         let payload = CcNativeMessagesPayload {
             model: wire_model.clone(),
@@ -2045,11 +2110,166 @@ enum StagedMessage {
     Conversation {
         role: FlatRole,
         blocks: Vec<Value>,
+        /// User-side system / `<system-reminder>` blocks placed BELOW real user body blocks
+        /// (preserving leading `tool_result` blocks first).
+        reminder_blocks: Vec<Value>,
     },
     MidSystem {
         directive: Box<SystemDirective>,
         extra_inline_blocks: Vec<Value>,
     },
+    CarryBreakpoint(CacheControlMark),
+}
+
+fn is_wrapped_caveat_block(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("<local-command-caveat>") && trimmed.ends_with("</local-command-caveat>")
+}
+
+fn is_user_system_reminder_item(item: &gateway_ir::FlatItem) -> bool {
+    if item.role != FlatRole::User {
+        return false;
+    }
+    if item.is_system_context {
+        return true;
+    }
+    if item.readonly_protected {
+        return false;
+    }
+    if let FlatBlock::Text {
+        text,
+        signature: None,
+    } = &item.block
+    {
+        return ReminderWrapper::detect_and_unwrap(text).0 != ReminderWrapper::Plain
+            || is_wrapped_caveat_block(text);
+    }
+    false
+}
+
+fn is_wire_reminder_block(block: &Value) -> bool {
+    if block.get("type").and_then(Value::as_str) != Some("text") {
+        return false;
+    }
+    let Some(text) = block.get("text").and_then(Value::as_str) else {
+        return false;
+    };
+    ReminderWrapper::detect_and_unwrap(text).0 != ReminderWrapper::Plain
+        || is_wrapped_caveat_block(text)
+}
+
+fn build_ordered_user_wire_blocks(blocks: &[Value], reminder_blocks: &[Value]) -> Vec<Value> {
+    let mut tool_results = Vec::new();
+    let mut body = Vec::new();
+    for b in blocks {
+        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+            tool_results.push(b.clone());
+        } else {
+            body.push(b.clone());
+        }
+    }
+    let mut out = Vec::with_capacity(tool_results.len() + body.len() + reminder_blocks.len());
+    out.extend(tool_results);
+    out.extend(body);
+    out.extend(reminder_blocks.iter().cloned());
+    out
+}
+
+fn merge_user_wire_blocks(
+    existing: &mut Vec<Value>,
+    incoming_body: &[Value],
+    incoming_reminders: &[Value],
+) {
+    let mut tool_results = Vec::new();
+    let mut body = Vec::new();
+    let mut reminders = Vec::new();
+    for b in existing.drain(..) {
+        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+            tool_results.push(b);
+        } else if is_wire_reminder_block(&b) {
+            reminders.push(b);
+        } else {
+            body.push(b);
+        }
+    }
+    for b in incoming_body {
+        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+            tool_results.push(b.clone());
+        } else {
+            body.push(b.clone());
+        }
+    }
+    reminders.extend(incoming_reminders.iter().cloned());
+    existing.reserve(tool_results.len() + body.len() + reminders.len());
+    existing.extend(tool_results);
+    existing.extend(body);
+    existing.extend(reminders);
+}
+
+/// Splits leading balanced `<system-reminder>` segments concatenated ahead of real user text
+/// inside a single non-`is_system_context` `user` text block (e.g. OpenAI Chat/Responses/Gemini).
+fn split_leading_reminders_from_user_text(raw: &str) -> Option<(Vec<String>, String)> {
+    let mut cursor = raw;
+    let mut reminders = Vec::new();
+    while let Some(seg_end) = ReminderWrapper::find_leading_balanced_reminder_end(cursor) {
+        let seg = cursor[..seg_end].trim();
+        if ReminderWrapper::detect_and_unwrap(seg).0 == ReminderWrapper::Plain {
+            break;
+        }
+        reminders.push(seg.to_owned());
+        cursor = &cursor[seg_end..];
+    }
+    if reminders.is_empty() {
+        return None;
+    }
+    let rest = cursor
+        .strip_prefix("\r\n")
+        .or_else(|| cursor.strip_prefix('\n'))
+        .unwrap_or(cursor);
+    if rest.trim().is_empty() {
+        return None;
+    }
+    Some((reminders, rest.to_owned()))
+}
+
+fn directive_cache_control(dir: &SystemDirective) -> Option<CacheControlMark> {
+    dir.cache_control.clone().or_else(|| {
+        dir.turn_controls
+            .as_ref()
+            .and_then(|tc| tc.cache_control.clone())
+    })
+}
+
+fn staged_has_preceding_content(staged: &[StagedMessage]) -> bool {
+    staged.iter().any(|entry| match entry {
+        StagedMessage::Conversation {
+            blocks,
+            reminder_blocks,
+            ..
+        } => !blocks.is_empty() || !reminder_blocks.is_empty(),
+        StagedMessage::MidSystem {
+            directive,
+            extra_inline_blocks,
+        } => {
+            !extra_inline_blocks.is_empty()
+                || !directive
+                    .turn_controls
+                    .as_ref()
+                    .is_some_and(|tc| tc.is_pure_output_control(&directive.text))
+        }
+        StagedMessage::CarryBreakpoint(_) => false,
+    })
+}
+
+fn push_staged_after_item_entries(staged: &mut Vec<StagedMessage>, entries: Vec<StagedMessage>) {
+    for entry in entries {
+        if matches!(entry, StagedMessage::CarryBreakpoint(_))
+            && !staged_has_preceding_content(staged)
+        {
+            continue;
+        }
+        staged.push(entry);
+    }
 }
 
 fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Option<SystemDirective> {
@@ -2114,9 +2334,17 @@ fn assemble_cc_messages(
                 }
                 let wrapped = dir.wrapper.wrap_idempotent(&dir.text, false);
                 if !wrapped.trim().is_empty() {
+                    let cc = if matches!(
+                        prompt_mode,
+                        CcPromptMode::Official | CcPromptMode::OfficialFull
+                    ) {
+                        None
+                    } else {
+                        dir.cache_control.as_ref()
+                    };
                     leading_reminder_blocks.push(make_text_block_no_global_scope(
                         wrapped,
-                        dir.cache_control.as_ref(),
+                        cc,
                         default_ttl,
                     ));
                 }
@@ -2164,9 +2392,22 @@ fn assemble_cc_messages(
                     ReminderWrapper::wrap_bare_idempotent(effective, true)
                 };
                 if !wrapped.trim().is_empty() {
+                    // Scheme A (#4195): in fixed-official mode (`Official` / `OfficialFull`),
+                    // gateway/CRAG owns the `system[]` cache prefix. Never migrate a leading
+                    // `system[]` breakpoint into `messages[0]`, where it becomes a static
+                    // head marker that consumes message budget and blinds rolling tail guards.
+                    let cc = if matches!(
+                        prompt_mode,
+                        CcPromptMode::Official | CcPromptMode::OfficialFull
+                    ) && dir.origin == DirectiveOrigin::CustomSystem
+                    {
+                        None
+                    } else {
+                        dir.cache_control.as_ref()
+                    };
                     leading_reminder_blocks.push(make_text_block_no_global_scope(
                         wrapped,
-                        dir.cache_control.as_ref(),
+                        cc,
                         default_ttl,
                     ));
                 }
@@ -2174,15 +2415,28 @@ fn assemble_cc_messages(
         }
     }
 
-    // Index `AfterItem(idx)` directives by item index.
-    let mut after_item_dirs: BTreeMap<usize, Vec<SystemDirective>> = BTreeMap::new();
+    // Index `AfterItem(idx)` directives by item index, preserving carried breakpoints
+    // when boilerplate/env directives are stripped (#4195 Invariant 2).
+    let mut after_item_dirs: BTreeMap<usize, Vec<StagedMessage>> = BTreeMap::new();
     for dir in draft.directives() {
         if let DirectivePos::AfterItem(idx) = dir.position {
             match dir.origin {
                 DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate)
                 | DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity) => {
+                    if let Some(cc) = directive_cache_control(dir) {
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::CarryBreakpoint(cc));
+                    }
                     if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
-                        after_item_dirs.entry(idx).or_default().push(pure_dir);
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::MidSystem {
+                                directive: Box::new(pure_dir),
+                                extra_inline_blocks: Vec::new(),
+                            });
                     }
                     continue;
                 }
@@ -2190,9 +2444,22 @@ fn assemble_cc_messages(
                 | DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
                     if is_shm_channel || !is_official_cc_inbound =>
                 {
-                    // #74 cascade guard: never swallow per-turn `output_config` when stripping `# Environment`!
+                    // #74 cascade guard + #4195 carry-over: never swallow per-turn
+                    // `output_config` or `cache_control` when stripping `# Environment`!
+                    if let Some(cc) = directive_cache_control(dir) {
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::CarryBreakpoint(cc));
+                    }
                     if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
-                        after_item_dirs.entry(idx).or_default().push(pure_dir);
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::MidSystem {
+                                directive: Box::new(pure_dir),
+                                extra_inline_blocks: Vec::new(),
+                            });
                     }
                     continue;
                 }
@@ -2201,20 +2468,43 @@ fn assemble_cc_messages(
                 {
                     if let Some(cleaned) = strip_official_boilerplate_from_text(&dir.text) {
                         if cleaned.trim().is_empty() {
+                            if let Some(cc) = directive_cache_control(dir) {
+                                after_item_dirs
+                                    .entry(idx)
+                                    .or_default()
+                                    .push(StagedMessage::CarryBreakpoint(cc));
+                            }
                             if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
-                                after_item_dirs.entry(idx).or_default().push(pure_dir);
+                                after_item_dirs.entry(idx).or_default().push(
+                                    StagedMessage::MidSystem {
+                                        directive: Box::new(pure_dir),
+                                        extra_inline_blocks: Vec::new(),
+                                    },
+                                );
                             }
                             continue;
                         }
                         let mut updated = dir.clone();
                         updated.text = cleaned;
-                        after_item_dirs.entry(idx).or_default().push(updated);
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::MidSystem {
+                                directive: Box::new(updated),
+                                extra_inline_blocks: Vec::new(),
+                            });
                         continue;
                     }
                 }
                 _ => {}
             }
-            after_item_dirs.entry(idx).or_default().push(dir.clone());
+            after_item_dirs
+                .entry(idx)
+                .or_default()
+                .push(StagedMessage::MidSystem {
+                    directive: Box::new(dir.clone()),
+                    extra_inline_blocks: Vec::new(),
+                });
         }
     }
 
@@ -2223,9 +2513,14 @@ fn assemble_cc_messages(
     let mut staged: Vec<StagedMessage> = Vec::new();
     for (idx, item) in draft.items().iter().enumerate() {
         let mut item_override: Option<gateway_ir::FlatItem> = None;
-        if !is_official_cc_inbound
-            && item.role == FlatRole::User
-            && item.is_system_context
+        // Issue #4195 (Diff A5): In fixed-official mode (`official` / `official_full`), strip
+        // standalone `<total_tokens>... tokens left</total_tokens>` volatile noise blocks inside
+        // `role: "user"` content arrays (e.g. trailing after `tool_result`) and carry their
+        // `cache_control` (preserving `ttl`) back onto the preceding retained block.
+        if matches!(
+            prompt_mode,
+            CcPromptMode::Official | CcPromptMode::OfficialFull
+        ) && item.role == FlatRole::User
             && !item.readonly_protected
         {
             if let FlatBlock::Text {
@@ -2233,15 +2528,40 @@ fn assemble_cc_messages(
                 signature: None,
             } = &item.block
             {
+                if gateway_proto::body_prep::is_standalone_total_tokens_reminder(text) {
+                    if let Some(ttl) = item.cache_ttl {
+                        if staged_has_preceding_content(&staged) {
+                            staged.push(StagedMessage::CarryBreakpoint(
+                                CacheControlMark::ephemeral(ttl),
+                            ));
+                        }
+                    }
+                    if let Some(entries) = after_item_dirs.remove(&idx) {
+                        push_staged_after_item_entries(&mut staged, entries);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let is_reminder_item = is_user_system_reminder_item(item);
+        if !is_official_cc_inbound && is_reminder_item && !item.readonly_protected {
+            if let FlatBlock::Text {
+                text,
+                signature: None,
+            } = &item.block
+            {
                 if let Some(cleaned) = strip_official_boilerplate_from_reminder_text(text) {
                     if cleaned.trim().is_empty() {
-                        if let Some(dirs) = after_item_dirs.remove(&idx) {
-                            for d in dirs {
-                                staged.push(StagedMessage::MidSystem {
-                                    directive: Box::new(d),
-                                    extra_inline_blocks: Vec::new(),
-                                });
+                        if let Some(ttl) = item.cache_ttl {
+                            if staged_has_preceding_content(&staged) {
+                                staged.push(StagedMessage::CarryBreakpoint(
+                                    CacheControlMark::ephemeral(ttl),
+                                ));
                             }
+                        }
+                        if let Some(entries) = after_item_dirs.remove(&idx) {
+                            push_staged_after_item_entries(&mut staged, entries);
                         }
                         continue;
                     }
@@ -2255,6 +2575,76 @@ fn assemble_cc_messages(
             }
         }
 
+        // Also handle concatenated `<system-reminder>...</system-reminder>\n<user text>` inside
+        // a single user text item (e.g. OpenAI Chat/Responses/Gemini) so reminders are stripped
+        // of CC boilerplate and placed BELOW the real user text.
+        if !is_official_cc_inbound
+            && !is_reminder_item
+            && item.role == FlatRole::User
+            && !item.readonly_protected
+        {
+            if let FlatBlock::Text {
+                text,
+                signature: None,
+            } = &item.block
+            {
+                if let Some((raw_reminders, rest_user_text)) =
+                    split_leading_reminders_from_user_text(text)
+                {
+                    let mut cleaned_reminders: Vec<Value> = Vec::new();
+                    for rem in raw_reminders {
+                        let effective = match strip_official_boilerplate_from_reminder_text(&rem) {
+                            Some(cleaned) => cleaned,
+                            None => rem,
+                        };
+                        if !effective.trim().is_empty() {
+                            cleaned_reminders.push(make_text_block_no_global_scope(
+                                effective,
+                                None,
+                                default_ttl,
+                            ));
+                        }
+                    }
+                    let mut body_item = item.clone();
+                    body_item.block = FlatBlock::Text {
+                        text: rest_user_text,
+                        signature: None,
+                    };
+                    let body_block =
+                        serialize_flat_item_block(&body_item, default_ttl, rejected_betas, spec);
+                    match staged.last_mut() {
+                        Some(StagedMessage::Conversation {
+                            role,
+                            blocks,
+                            reminder_blocks,
+                        }) if *role == FlatRole::User => {
+                            if let Some(bv) = body_block {
+                                blocks.push(bv);
+                            }
+                            reminder_blocks.extend(cleaned_reminders);
+                        }
+                        _ => {
+                            let mut blocks = Vec::new();
+                            if let Some(bv) = body_block {
+                                blocks.push(bv);
+                            }
+                            if !blocks.is_empty() || !cleaned_reminders.is_empty() {
+                                staged.push(StagedMessage::Conversation {
+                                    role: FlatRole::User,
+                                    blocks,
+                                    reminder_blocks: cleaned_reminders,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(entries) = after_item_dirs.remove(&idx) {
+                        push_staged_after_item_entries(&mut staged, entries);
+                    }
+                    continue;
+                }
+            }
+        }
+
         if is_shm_channel
             && is_official_cc_inbound
             && item.is_system_context
@@ -2264,13 +2654,15 @@ fn assemble_cc_messages(
                     if text.contains("Attribution for git commits and pull requests")
             )
         {
-            if let Some(dirs) = after_item_dirs.remove(&idx) {
-                for d in dirs {
-                    staged.push(StagedMessage::MidSystem {
-                        directive: Box::new(d),
-                        extra_inline_blocks: Vec::new(),
-                    });
+            if let Some(ttl) = item.cache_ttl {
+                if staged_has_preceding_content(&staged) {
+                    staged.push(StagedMessage::CarryBreakpoint(CacheControlMark::ephemeral(
+                        ttl,
+                    )));
                 }
+            }
+            if let Some(entries) = after_item_dirs.remove(&idx) {
+                push_staged_after_item_entries(&mut staged, entries);
             }
             continue;
         }
@@ -2282,8 +2674,21 @@ fn assemble_cc_messages(
                 op,
                 InlineToolOp::ToolAddition { .. } | InlineToolOp::ToolRemoval { .. }
             ) {
+                let mut emitted = false;
                 if allow_mid_conv_tools {
-                    if let Some(op_val) = serialize_inline_tool_op(op, rejected_betas, spec) {
+                    if let Some(mut op_val) = serialize_inline_tool_op(op, rejected_betas, spec) {
+                        if let (Some(item_ttl), Some(obj)) =
+                            (item.cache_ttl, op_val.as_object_mut())
+                        {
+                            let effective_ttl = item_ttl.resolve_with_default(default_ttl);
+                            obj.insert(
+                                "cache_control".to_owned(),
+                                json!({
+                                    "type": "ephemeral",
+                                    "ttl": effective_ttl.as_str(),
+                                }),
+                            );
+                        }
                         staged.push(StagedMessage::MidSystem {
                             directive: Box::new(SystemDirective {
                                 origin: DirectiveOrigin::MidTurnContext,
@@ -2296,15 +2701,20 @@ fn assemble_cc_messages(
                             }),
                             extra_inline_blocks: vec![op_val],
                         });
+                        emitted = true;
                     }
                 }
-                if let Some(dirs) = after_item_dirs.remove(&idx) {
-                    for d in dirs {
-                        staged.push(StagedMessage::MidSystem {
-                            directive: Box::new(d),
-                            extra_inline_blocks: Vec::new(),
-                        });
+                if !emitted {
+                    if let Some(ttl) = item.cache_ttl {
+                        if staged_has_preceding_content(&staged) {
+                            staged.push(StagedMessage::CarryBreakpoint(
+                                CacheControlMark::ephemeral(ttl),
+                            ));
+                        }
                     }
+                }
+                if let Some(entries) = after_item_dirs.remove(&idx) {
+                    push_staged_after_item_entries(&mut staged, entries);
                 }
                 continue;
             }
@@ -2314,80 +2724,85 @@ fn assemble_cc_messages(
         if let Some(block_val) = serialize_flat_item_block(item, default_ttl, rejected_betas, spec)
         {
             match staged.last_mut() {
-                Some(StagedMessage::Conversation { role, blocks }) if *role == item.role => {
-                    blocks.push(block_val);
+                Some(StagedMessage::Conversation {
+                    role,
+                    blocks,
+                    reminder_blocks,
+                }) if *role == item.role => {
+                    if is_reminder_item {
+                        reminder_blocks.push(block_val);
+                    } else {
+                        blocks.push(block_val);
+                    }
                 }
                 _ => {
-                    staged.push(StagedMessage::Conversation {
-                        role: item.role,
-                        blocks: vec![block_val],
-                    });
+                    if is_reminder_item {
+                        staged.push(StagedMessage::Conversation {
+                            role: item.role,
+                            blocks: Vec::new(),
+                            reminder_blocks: vec![block_val],
+                        });
+                    } else {
+                        staged.push(StagedMessage::Conversation {
+                            role: item.role,
+                            blocks: vec![block_val],
+                            reminder_blocks: Vec::new(),
+                        });
+                    }
                 }
             }
         }
 
-        if let Some(dirs) = after_item_dirs.remove(&idx) {
-            for d in dirs {
-                staged.push(StagedMessage::MidSystem {
-                    directive: Box::new(d),
-                    extra_inline_blocks: Vec::new(),
-                });
-            }
+        if let Some(entries) = after_item_dirs.remove(&idx) {
+            push_staged_after_item_entries(&mut staged, entries);
         }
     }
-    for (_, dirs) in after_item_dirs {
-        for d in dirs {
-            staged.push(StagedMessage::MidSystem {
-                directive: Box::new(d),
-                extra_inline_blocks: Vec::new(),
-            });
-        }
+    for (_, entries) in after_item_dirs {
+        push_staged_after_item_entries(&mut staged, entries);
     }
 
     // 3. C3 Rule 2: Guarantee `messages[0]` is ALWAYS a valid `role: "user"` turn!
     //    Never allow `messages[0].role == "system"` or `"assistant"`.
-    //    Tool-result anchor protection: if `messages[0]` begins with `tool_result` block(s),
-    //    insert folded `<system-reminder>` blocks IMMEDIATELY AFTER the leading `tool_result`
-    //    prefix so `tool_result` blocks stay first as required by Anthropic!
+    //    Relocated top-level `system` (`leading_reminder_blocks`) and inbound user `<system-reminder>`
+    //    blocks are ALWAYS placed BELOW real user body blocks (keeping leading `tool_result` blocks
+    //    first, then user body blocks, then `leading_reminder_blocks`, then inbound reminders).
     let has_leading_user = matches!(
         staged.first(),
         Some(StagedMessage::Conversation {
             role: FlatRole::User,
-            blocks
-        }) if !blocks.is_empty()
+            blocks,
+            reminder_blocks,
+        }) if !blocks.is_empty() || !reminder_blocks.is_empty()
     );
 
     let mut used_synthetic_continue_for_fp3 = false;
     if has_leading_user {
         if !leading_reminder_blocks.is_empty() {
-            if let Some(StagedMessage::Conversation { blocks, .. }) = staged.first_mut() {
-                let tool_result_prefix = blocks
-                    .iter()
-                    .take_while(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-                    .count();
-                if tool_result_prefix == 0 {
-                    let mut combined = leading_reminder_blocks;
-                    combined.append(blocks);
-                    *blocks = combined;
-                } else {
-                    let tail = blocks.split_off(tool_result_prefix);
-                    blocks.extend(leading_reminder_blocks);
-                    blocks.extend(tail);
-                }
+            if let Some(StagedMessage::Conversation {
+                reminder_blocks, ..
+            }) = staged.first_mut()
+            {
+                let mut combined = leading_reminder_blocks;
+                combined.append(reminder_blocks);
+                *reminder_blocks = combined;
             }
         }
     } else {
-        let synth_blocks = if leading_reminder_blocks.is_empty() {
+        let (synth_blocks, synth_reminders) = if leading_reminder_blocks.is_empty() {
             used_synthetic_continue_for_fp3 = true;
-            vec![json!({ "type": "text", "text": CONTINUE_FALLBACK_TEXT })]
+            (
+                vec![json!({ "type": "text", "text": CONTINUE_FALLBACK_TEXT })],
+                Vec::new(),
+            )
         } else {
-            leading_reminder_blocks
+            (Vec::new(), leading_reminder_blocks)
         };
         staged.insert(
             0,
             StagedMessage::Conversation {
                 role: FlatRole::User,
                 blocks: synth_blocks,
+                reminder_blocks: synth_reminders,
             },
         );
     }
@@ -2424,8 +2839,12 @@ fn assemble_cc_messages(
 
     for idx in 0..staged.len() {
         match &staged[idx] {
-            StagedMessage::Conversation { role, blocks } => {
-                if blocks.is_empty() {
+            StagedMessage::Conversation {
+                role,
+                blocks,
+                reminder_blocks,
+            } => {
+                if blocks.is_empty() && reminder_blocks.is_empty() {
                     continue;
                 }
                 let role_str = match role {
@@ -2438,15 +2857,27 @@ fn assemble_cc_messages(
                         && last.get("output_config").is_none()
                     {
                         if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
-                            arr.extend(blocks.iter().cloned());
+                            if *role == FlatRole::User {
+                                merge_user_wire_blocks(arr, blocks, reminder_blocks);
+                            } else {
+                                arr.extend(blocks.iter().cloned());
+                            }
                             continue;
                         }
                     }
                 }
+                let wire_blocks = if *role == FlatRole::User {
+                    build_ordered_user_wire_blocks(blocks, reminder_blocks)
+                } else {
+                    blocks.clone()
+                };
                 out_messages.push(json!({
                     "role": role_str,
-                    "content": blocks,
+                    "content": wire_blocks,
                 }));
+            }
+            StagedMessage::CarryBreakpoint(mark) => {
+                attach_carried_breakpoint_to_out_messages(&mut out_messages, mark, default_ttl);
             }
             StagedMessage::MidSystem {
                 directive,
@@ -2465,6 +2896,13 @@ fn assemble_cc_messages(
                         .as_ref()
                         .is_some_and(|tc| tc.is_pure_output_control(&directive.text));
                 if is_pure_ctrl {
+                    if let Some(cc) = directive_cache_control(directive) {
+                        attach_carried_breakpoint_to_out_messages(
+                            &mut out_messages,
+                            &cc,
+                            default_ttl,
+                        );
+                    }
                     if allow_per_turn_control {
                         if let Some(cfg_val) = cleaned_out_cfg {
                             out_messages.push(json!({
@@ -2479,6 +2917,13 @@ fn assemble_cc_messages(
 
                 let stripped_text = strip_billing_lines_from_text(&directive.text);
                 if stripped_text.trim().is_empty() && extra_inline_blocks.is_empty() {
+                    if let Some(cc) = directive_cache_control(directive) {
+                        attach_carried_breakpoint_to_out_messages(
+                            &mut out_messages,
+                            &cc,
+                            default_ttl,
+                        );
+                    }
                     if allow_per_turn_control {
                         if let Some(cfg_val) = cleaned_out_cfg {
                             out_messages.push(json!({
@@ -2545,6 +2990,20 @@ fn assemble_cc_messages(
                         let reminder_blk =
                             make_text_block_no_global_scope(wrapped, cc_mark, default_ttl);
                         fold_reminder_into_nearest_user(&mut out_messages, reminder_blk);
+                    } else if let Some(cc) = extra_inline_blocks.iter().rev().find_map(|blk| {
+                        let cc_obj = blk.get("cache_control")?.as_object()?;
+                        let ttl = match cc_obj.get("ttl").and_then(Value::as_str) {
+                            Some("1h") => CacheTtl::OneHour,
+                            Some("5m") => CacheTtl::FiveMin,
+                            _ => CacheTtl::Omitted,
+                        };
+                        Some(CacheControlMark::ephemeral(ttl))
+                    }) {
+                        attach_carried_breakpoint_to_out_messages(
+                            &mut out_messages,
+                            &cc,
+                            default_ttl,
+                        );
                     }
                     // Preserve any valid `output_config` as a pure-control `content: []` turn (C3 Rule 3).
                     if allow_per_turn_control {
@@ -2573,6 +3032,87 @@ fn is_pure_control_wire_msg(msg: &Value) -> bool {
         && msg.get("output_config").is_some_and(Value::is_object)
 }
 
+fn is_thinking_wire_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("thinking" | "redacted_thinking")
+    )
+}
+
+fn is_stampable_wire_msg(msg: &Value) -> bool {
+    if is_pure_control_wire_msg(msg) {
+        return false;
+    }
+    msg.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| blocks.iter().any(|b| !is_thinking_wire_block(b)))
+}
+
+fn wire_msg_has_cache_control(msg: &Value) -> bool {
+    msg.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                !is_thinking_wire_block(b) && b.get("cache_control").is_some_and(Value::is_object)
+            })
+        })
+}
+
+fn has_tail_message_breakpoint(messages: &[Value], tail_window: usize) -> bool {
+    let stampable: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| is_stampable_wire_msg(m).then_some(i))
+        .collect();
+    if stampable.is_empty() {
+        return true;
+    }
+    let keep = tail_window.max(1).min(stampable.len());
+    stampable[stampable.len() - keep..]
+        .iter()
+        .any(|&idx| wire_msg_has_cache_control(&messages[idx]))
+}
+
+/// Carry a dropped block/directive's `cache_control` backward onto the immediately preceding
+/// cacheable non-thinking block in `out_messages` (skipping pure-control turns and thinking
+/// blocks, stripping `scope: "global"`, and preserving any existing `cache_control`).
+fn attach_carried_breakpoint_to_out_messages(
+    out_messages: &mut [Value],
+    mark: &CacheControlMark,
+    default_ttl: CacheTtl,
+) -> bool {
+    let ttl = mark
+        .ttl
+        .unwrap_or(CacheTtl::Omitted)
+        .resolve_with_default(default_ttl);
+    let carried_cc = json!({
+        "type": "ephemeral",
+        "ttl": ttl.as_str(),
+    });
+    for msg in out_messages.iter_mut().rev() {
+        if is_pure_control_wire_msg(msg) {
+            continue;
+        }
+        let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for block in blocks.iter_mut().rev() {
+            if is_thinking_wire_block(block) {
+                continue;
+            }
+            let Some(obj) = block.as_object_mut() else {
+                continue;
+            };
+            if obj.get("cache_control").is_some_and(Value::is_object) {
+                return true;
+            }
+            obj.insert("cache_control".to_owned(), carried_cc);
+            return true;
+        }
+    }
+    false
+}
+
 fn can_precede_non_directive_system(out_messages: &[Value]) -> bool {
     let Some(anchor) = out_messages
         .iter()
@@ -2597,7 +3137,11 @@ fn can_precede_non_directive_system(out_messages: &[Value]) -> bool {
 fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole> {
     for item in rest {
         match item {
-            StagedMessage::Conversation { role, blocks } if !blocks.is_empty() => {
+            StagedMessage::Conversation {
+                role,
+                blocks,
+                reminder_blocks,
+            } if !blocks.is_empty() || !reminder_blocks.is_empty() => {
                 return Some(*role);
             }
             StagedMessage::MidSystem {
@@ -2614,6 +3158,7 @@ fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole> {
                 }
                 // Another non-empty MidSystem merges into the same system slot; keep looking ahead.
             }
+            StagedMessage::CarryBreakpoint(_) => continue,
             _ => {}
         }
     }
@@ -2923,9 +3468,30 @@ fn serialize_inline_tool_op(
         InlineToolOp::ToolAddition { definition } => {
             let mut def = definition.clone();
             strip_rejected_tool_beta_fields_in_value(&mut def, rejected_betas, spec);
-            let wrapped = if def["type"] == "tool_reference"
-                || (def.get("type").is_some() && def.get("definition").is_some())
-            {
+            let wrapped = if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
+                if let Some(obj) = def.as_object_mut() {
+                    if obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        if let Some(tn) = obj
+                            .remove("tool_name")
+                            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+                            .filter(|s| !s.is_empty())
+                        {
+                            obj.insert("name".to_owned(), Value::String(tn));
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        obj.remove("tool_name");
+                    }
+                }
+                def
+            } else if def.get("type").is_some() && def.get("definition").is_some() {
                 def
             } else {
                 json!({
@@ -2938,10 +3504,19 @@ fn serialize_inline_tool_op(
                 "tool": wrapped,
             }))
         }
-        InlineToolOp::ToolRemoval { tool_name } => Some(json!({
-            "type": "tool_removal",
-            "tool_name": tool_name,
-        })),
+        InlineToolOp::ToolRemoval { tool_name } => {
+            let name = tool_name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "type": "tool_removal",
+                "tool": {
+                    "type": "tool_reference",
+                    "name": name,
+                },
+            }))
+        }
         InlineToolOp::ToolReference { tool_name, payload } => {
             let mut obj = Map::new();
             obj.insert(
@@ -3056,6 +3631,15 @@ fn build_cc_tools_array(
         if let Some(strict) = tool.strict {
             if !rejected_tool_fields.contains("strict") {
                 obj.insert("strict".to_owned(), Value::Bool(strict));
+            }
+        }
+        if let Some(Value::Object(raw_spec)) = &tool.raw_server_spec {
+            for field in ["allowed_callers", "input_examples"] {
+                if !rejected_tool_fields.contains(field) {
+                    if let Some(val) = raw_spec.get(field).filter(|v| !v.is_null()) {
+                        obj.insert(field.to_owned(), val.clone());
+                    }
+                }
             }
         }
         // Deferred tools must never carry `cache_control`.
@@ -3181,19 +3765,34 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
             .sum::<usize>()
         + usize::from(top_level_cache_control.is_some());
 
+    let max_wire_breakpoints = if system.is_none() {
+        4usize.saturating_sub(reserved_gateway_system_breakpoints)
+    } else {
+        4
+    };
+
     // Rolling breakpoint #3 for third-party / fixed `2.1.337` layout:
-    // Only stamp when spare breakpoint budget remains (`< 4`, accounting for CRAG-injected
-    // `system` breakpoints when `payload.system` is omitted) and caller did NOT already supply
-    // top-level automatic `body.cache_control` (which caches the trailing message block itself),
-    // so caller-authored multi-breakpoint caching layouts are never crowded out.
+    // - When spare breakpoint budget remains (`< 4`, accounting for CRAG-injected `system`
+    //   breakpoints when `payload.system` is omitted), stamp the rolling breakpoint.
+    // - Tail-coverage guard (#4195 Invariant 3): on multi-turn conversations without top-level
+    //   automatic caching, if the tail window (last 2 stampable messages) has NO breakpoint
+    //   (even if earlier messages/tools filled the budget), still stamp the tail cacheable
+    //   non-thinking block so priority eviction below preserves the active tail and evicts
+    //   stale/injected breakpoints first.
+    let tail_uncovered_multi_turn = is_multi_turn
+        && !is_official_cc_inbound
+        && top_level_cache_control.is_none()
+        && max_wire_breakpoints > 0
+        && !has_tail_message_breakpoint(messages, 2);
     if !is_official_cc_inbound
         && !messages.is_empty()
-        && existing_total_breakpoints + reserved_gateway_system_breakpoints < 4
         && top_level_cache_control.is_none()
+        && (existing_total_breakpoints + reserved_gateway_system_breakpoints < 4
+            || tail_uncovered_multi_turn)
     {
         let delegated_system = system_is_gateway_injected && system.is_none();
         let target_idx = if is_multi_turn {
-            messages.iter().rposition(|m| !is_pure_control_wire_msg(m))
+            messages.iter().rposition(is_stampable_wire_msg)
         } else {
             // Turn 1: ensure breakpoint #3 sits on `messages[1]` when already populated.
             // Never fall back to stamping `messages[0]` when `messages[1]` is a pure-control
@@ -3208,12 +3807,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
                 .get("content")?
                 .as_array()?
                 .iter()
-                .rposition(|b| {
-                    !matches!(
-                        b.get("type").and_then(Value::as_str),
-                        Some("thinking" | "redacted_thinking")
-                    )
-                })?;
+                .rposition(|b| !is_thinking_wire_block(b))?;
             implicit_cache_minimum
                 .is_none_or(|minimum| {
                     let minimal_system = delegated_system
@@ -3332,7 +3926,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
     };
 
     let all_locs = collect_locs(tools, system, messages, top_level_cache_control);
-    if all_locs.len() > 4 {
+    if all_locs.len() > max_wire_breakpoints {
         let mut stale_msgs = Vec::new();
         let mut tool_locs = Vec::new();
         let mut sys_locs = Vec::new();
@@ -3369,7 +3963,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
             drop_order.extend(tail_msgs);
         }
 
-        let to_drop = all_locs.len() - 4;
+        let to_drop = all_locs.len() - max_wire_breakpoints;
         for loc in drop_order.into_iter().take(to_drop) {
             match loc {
                 Loc::Tool(i) => {
@@ -3763,7 +4357,10 @@ fn resolve_cc_max_tokens(
     chosen.max(1)
 }
 
-fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> bool {
+pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+) -> bool {
     let items = draft.items();
     if items.is_empty() {
         return false;
@@ -3800,7 +4397,8 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
         return false;
     }
 
-    // Check every Assistant turn inside `[open_start..]` to verify it begins with signed/sealed thinking.
+    // Check every Assistant turn inside `[open_start..]` to verify it begins with signed/sealed thinking
+    // (or a native Anthropic opaque server block such as `compaction`, `server_tool_use`, `mcp_tool_use`).
     let mut pos = open_start;
     while pos < items.len() {
         let role = items[pos].role;
@@ -3809,7 +4407,7 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
             pos += 1;
         }
         if role == FlatRole::Assistant {
-            let first_has_signed_thinking = matches!(
+            let first_ok = matches!(
                 &items[start].block,
                 FlatBlock::Thinking {
                     signature: Some(sig),
@@ -3821,8 +4419,26 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
                     sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
                     ..
                 }
+            ) || matches!(
+                &items[start].block,
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload,
+                    }),
+                    ..
+                } if match payload.get("type").and_then(Value::as_str) {
+                    Some("compaction") => ctx.sticky_rejected_betas.is_empty()
+                        || detect_required_compact_beta(draft).is_some_and(|beta| {
+                            !ctx.sticky_rejected_betas.iter().any(|rejected| {
+                                rejected.trim().eq_ignore_ascii_case(beta)
+                            })
+                        }),
+                    Some("server_tool_use" | "mcp_tool_use") => true,
+                    _ => false,
+                }
             );
-            if !first_has_signed_thinking {
+            if !first_ok {
                 return true;
             }
         }
@@ -3953,6 +4569,7 @@ fn sanitize_turn_output_config(raw: &Value, allow_effort: bool) -> Option<Value>
 fn build_top_level_output_config(
     effort: Option<&str>,
     response_format: Option<&Value>,
+    task_budget: Option<&Value>,
     is_count_tokens: bool,
 ) -> Option<Value> {
     if is_count_tokens {
@@ -3966,6 +4583,9 @@ fn build_top_level_output_config(
         if let Some(schema_fmt) = convert_response_format_to_anthropic(fmt) {
             out.insert("format".to_owned(), schema_fmt);
         }
+    }
+    if let Some(tb) = task_budget {
+        out.insert("task_budget".to_owned(), tb.clone());
     }
     (!out.is_empty()).then_some(Value::Object(out))
 }
@@ -3988,7 +4608,7 @@ fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value> {
     None
 }
 
-fn ensure_additional_properties_false(node: &mut Value, depth: usize) {
+pub(crate) fn ensure_additional_properties_false(node: &mut Value, depth: usize) {
     if depth > 12 {
         return;
     }
@@ -4138,7 +4758,14 @@ fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str
             }
         }
     }
-    let seed_part = if !ctx.account_id.is_empty() {
+    let seed_part = if (ctx.slot_switched || ctx.session_purified || ctx.slot_rewrite_required)
+        && ctx
+            .tool_id_seed
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        ctx.tool_id_seed.as_deref().unwrap().trim()
+    } else if !ctx.account_id.is_empty() {
         ctx.account_id.as_str()
     } else if !ctx.slot_id.is_empty() {
         ctx.slot_id.as_str()
@@ -4968,6 +5595,7 @@ pub struct ClaudeUpstreamEventDecoder {
     last_service_tier: Option<CompactString>,
     last_usage_iterations: Option<Vec<Value>>,
     last_message_id: Option<String>,
+    last_stop_details_category: Option<CompactString>,
     active_blocks: BTreeMap<u32, ActiveAnthropicBlock>,
     pending_stop: Option<(FlatStopReason, Option<String>)>,
     saw_stream_activity: bool,
@@ -5001,6 +5629,10 @@ impl ClaudeUpstreamEventDecoder {
 
     pub fn last_message_id(&self) -> Option<&str> {
         self.last_message_id.as_deref()
+    }
+
+    pub fn stop_details_category(&self) -> Option<&str> {
+        self.last_stop_details_category.as_deref()
     }
 
     fn capture_usage_service_tier(&mut self, usage_obj: &Map<String, Value>) {
@@ -5274,6 +5906,15 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             "message_delta" => {
                 self.saw_stream_activity = true;
                 if let Some(delta_obj) = obj.get("delta").and_then(Value::as_object) {
+                    if let Some(cat) = delta_obj
+                        .get("stop_details")
+                        .and_then(|sd| sd.get("category"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.last_stop_details_category = Some(CompactString::from(cat));
+                    }
                     let stop_sequence = delta_obj
                         .get("stop_sequence")
                         .and_then(Value::as_str)
@@ -5494,6 +6135,7 @@ impl ClaudeUpstreamEventDecoder {
                     call_id,
                     name,
                     signature,
+                    is_custom: false,
                 });
             }
             "server_tool_use" | "mcp_tool_use" => {
@@ -5752,6 +6394,31 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn count_tokens_excludes_tool_provenance_without_changing_messages() {
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+            for count_tokens in [true, false] {
+                let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                    WireProtocol::Anthropic,
+                    model,
+                    false,
+                ));
+                req.items.push(FlatItem::user_text(0, "hello"));
+                req.semantics.is_count_tokens = count_tokens;
+                req.after_parse();
+                let draft = AttemptDraft::from_shared(Arc::new(req));
+                let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+                let betas = out.headers["anthropic-beta"].to_str().unwrap();
+                assert_eq!(
+                    betas.contains(BETA_TOOL_PROVENANCE),
+                    !count_tokens,
+                    "{model}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn third_party_fill_enforces_system_4_blocks_c3_fp3_bare_reminder_and_turn1_env() {
         assert_eq!(CC_2_1_337_SYSTEM_1_SDK.len(), 62);
         assert_eq!(CC_2_1_337_SYSTEM_2_HARNESS.encode_utf16().count(), 2025);
@@ -5864,20 +6531,22 @@ mod tests {
                 .contains("Always answer in Rust.")
         );
 
-        // 3. Verify `messages[0].content[0]` bare `<system-reminder>` + `MHi` preamble & zero `scope:"global"` (#3084),
+        // 3. Verify `messages[0]` puts real user body (`"hello"`) FIRST and places relocated bare
+        //    `<system-reminder>` + `MHi` preamble BELOW user body with zero `scope:"global"` (#3084),
         //    and ZERO Turn-1-only synthetic `messages[1]` `# Environment` injection (preserves Turn 1 -> Turn 2 cache prefix!).
         assert_eq!(out.payload.messages.len(), 1);
         let msg0 = &out.payload.messages[0];
         assert_eq!(msg0["role"], "user");
-        let c0_text = msg0["content"][0]["text"].as_str().unwrap();
-        assert!(c0_text.starts_with("<system-reminder>\n"));
-        assert!(!c0_text.starts_with("<system-reminder id="));
-        assert!(c0_text.contains(CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE));
-        assert!(c0_text.contains("Always answer in Rust."));
-        assert!(msg0["content"][0]["cache_control"].get("scope").is_none());
-        assert_eq!(msg0["content"][2]["text"], "hello");
+        assert_eq!(msg0["content"][0]["text"], "hello");
+        let c1_text = msg0["content"][1]["text"].as_str().unwrap();
+        assert!(c1_text.starts_with("<system-reminder>\n"));
+        assert!(!c1_text.starts_with("<system-reminder id="));
+        assert!(c1_text.contains(CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE));
+        assert!(c1_text.contains("Always answer in Rust."));
+        assert!(msg0["content"][1]["cache_control"].get("scope").is_none());
+        let last_blk = msg0["content"].as_array().unwrap().last().unwrap();
         assert_eq!(
-            msg0["content"][2]["cache_control"],
+            last_blk["cache_control"],
             json!({"type": "ephemeral", "ttl": "1h"})
         );
 
@@ -6544,13 +7213,14 @@ mod tests {
 
     #[test]
     fn config1_vs_config2_section_flags_shm_dedup_zero_billing_and_entrypoint_coherence() {
-        // 1. Config 1 (`official`) defaults: core_prompt=false, behavior_guidance=false, environment.enabled=false;
-        //    Config 2 (`official_full`) defaults: true, true, true; Web toggles override cleanly.
+        // 1. Config 1 (`official`) and Config 2 (`official_full`) both default to 4-block CC 2.1.337
+        //    sections (`core_prompt=true, behavior_guidance=true, environment.enabled=true`) so
+        //    `persona_preset=official` passes `-strict-v337`; Web toggles still override cleanly.
         let empty_routing = json!({});
         let c1_default = CcPromptSectionsConfig::from_routing_compat(&empty_routing, "official");
-        assert!(!c1_default.core_prompt);
-        assert!(!c1_default.behavior_guidance);
-        assert!(!c1_default.environment.enabled);
+        assert!(c1_default.core_prompt);
+        assert!(c1_default.behavior_guidance);
+        assert!(c1_default.environment.enabled);
 
         let c2_default =
             CcPromptSectionsConfig::from_routing_compat(&empty_routing, "official_full");
@@ -6560,17 +7230,17 @@ mod tests {
 
         let toggled_routing = json!({
             "compatibility": {
-                "persona_harness_presets": { "official": true, "official_full": false },
+                "persona_harness_presets": { "official": false, "official_full": false },
                 "persona_guidance_presets": { "official": false, "official_full": true },
-                "persona_env_presets": { "official": true, "official_full": false },
+                "persona_env_presets": { "official": false, "official_full": false },
                 "persona_timezone_presets": { "official": true }
             }
         });
         let c1_toggled = CcPromptSectionsConfig::from_routing_compat(&toggled_routing, "official");
-        assert!(c1_toggled.core_prompt);
+        assert!(!c1_toggled.core_prompt);
         assert!(!c1_toggled.behavior_guidance);
-        assert!(c1_toggled.environment.enabled);
-        assert!(c1_toggled.environment.timezone);
+        assert!(!c1_toggled.environment.enabled);
+        assert!(!c1_toggled.environment.timezone);
 
         let c2_toggled =
             CcPromptSectionsConfig::from_routing_compat(&toggled_routing, "official_full");
@@ -6578,7 +7248,8 @@ mod tests {
         assert!(c2_toggled.behavior_guidance);
         assert!(!c2_toggled.environment.enabled);
 
-        // 2. Config 1 (`official`) on `CcNativeCrag` emits CLI identity + `cc_entrypoint=cli` + `(external, cli)` UA.
+        // 2. Config 1 (`official`) on `CcNativeCrag` emits CLI identity + `cc_entrypoint=cli` + `(external, cli)` UA
+        //    and full 4-block `system[]` + 5.x `# Environment` by default (opt-out falls back to 2 blocks).
         let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-sonnet-5-5",
@@ -6618,7 +7289,7 @@ mod tests {
             )
             .unwrap();
         let c1_sys = c1_out.payload.system.as_ref().unwrap();
-        assert_eq!(c1_sys.len(), 2);
+        assert_eq!(c1_sys.len(), 4);
         assert!(
             c1_sys[0]["text"]
                 .as_str()
@@ -6639,9 +7310,23 @@ mod tests {
         assert_eq!(c1_spec["mode"], "official");
         assert_eq!(c1_spec["passthrough"], false);
         assert_eq!(c1_spec["caller_system"]["policy"], "replace");
-        assert_eq!(c1_spec["sections"]["core_prompt"], false);
-        assert_eq!(c1_spec["sections"]["behavior_guidance"], false);
-        assert_eq!(c1_spec["sections"]["environment"]["enabled"], false);
+        assert_eq!(c1_spec["sections"]["core_prompt"], true);
+        assert_eq!(c1_spec["sections"]["behavior_guidance"], true);
+        assert_eq!(c1_spec["sections"]["environment"]["enabled"], true);
+
+        // Explicit opt-out still allows minimal 2-block mode when configured via routing toggles.
+        let c1_minimal = CcNativeBuilder
+            .fill_with_options(
+                &draft,
+                &c1_ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    prompt_sections: Some(c1_toggled),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(c1_minimal.payload.system.as_ref().unwrap().len(), 2);
 
         // 3. `TargetChannel::CcNativeShm` emits `crag_prompt_spec` AND omits `payload.system` (zero 6-block dual prompt!).
         let mut shm_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-shm-c2");
@@ -6749,8 +7434,10 @@ mod tests {
         assert_eq!(blocks[0]["type"], "tool_result");
         assert_eq!(blocks[0]["tool_use_id"], "toolu_anchor_1");
         assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"].as_str().unwrap(), "Summarize this.");
+        assert_eq!(blocks[2]["type"], "text");
         assert!(
-            blocks[1]["text"]
+            blocks[2]["text"]
                 .as_str()
                 .unwrap()
                 .contains("Custom rule for tool follow-up.")
@@ -7246,6 +7933,273 @@ mod tests {
     }
 
     #[test]
+    fn cc_native_adds_inline_tools_beta_for_inline_definitions() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        const INLINE_BETA: &str = "inline-tools-2026-09-15";
+        let definition = json!({
+            "type": "tool_definition",
+            "definition": {"name": "Lookup", "input_schema": {"type": "object"}}
+        });
+        let reference = json!({"type": "tool_reference", "tool_name": "Lookup"});
+        for (tool, inbound, rejected, expected) in [
+            (&definition, true, false, 1),
+            (&definition, false, false, 1),
+            (&reference, false, false, 0),
+            (&definition, true, true, 0),
+        ] {
+            let tools = if tool == &reference {
+                json!([definition["definition"]])
+            } else {
+                json!([])
+            };
+            let raw = serde_json::to_vec(&json!({
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "tools": tools,
+                "messages": [
+                    {"role": "user", "content": "Look this up"},
+                    {"role": "system", "content": [{"type": "tool_addition", "tool": tool}]},
+                    {"role": "assistant", "content": "I can use Lookup."},
+                    {"role": "user", "content": "Use Lookup"}
+                ]
+            }))
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            if inbound {
+                headers.insert("anthropic-beta", INLINE_BETA.parse().unwrap());
+            }
+            let request = AnthropicWireParser
+                .parse_normalized(&raw, &headers)
+                .unwrap();
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-inline-tools");
+            if rejected {
+                ctx.sticky_rejected_betas.push(INLINE_BETA.to_owned());
+            }
+            let out = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+                .unwrap();
+            assert!(out.payload.messages.iter().any(|message| {
+                message["role"] == "system"
+                    && message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["type"] == "tool_addition"
+                                && block["tool"]["type"] == tool["type"]
+                        })
+                    })
+            }));
+            let betas = out.headers["anthropic-beta"].to_str().unwrap();
+            assert_eq!(
+                betas.split(',').filter(|beta| *beta == INLINE_BETA).count(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn cc_native_roundtrips_inline_tool_addition_and_tool_removal_wire_schema() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "tools": [
+                {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5"},
+                {
+                    "name": "mcp__docs__search",
+                    "description": "Search docs",
+                    "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+                }
+            ],
+            "messages": [
+                {"role": "user", "content": "Start investigation"},
+                {"role": "assistant", "content": "Ready to investigate."},
+                {"role": "user", "content": "Investigate issue"},
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "Updating available tools for this turn."},
+                        {
+                            "type": "tool_addition",
+                            "tool": {"type": "tool_reference", "name": "mcp__docs__search"}
+                        },
+                        {
+                            "type": "tool_addition",
+                            "tool": {
+                                "type": "tool_definition",
+                                "definition": {
+                                    "name": "mcp__inline__lookup",
+                                    "description": "Inline lookup",
+                                    "input_schema": {"type": "object"}
+                                }
+                            },
+                            "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                        },
+                        {
+                            "type": "tool_removal",
+                            "tool": {"type": "tool_reference", "name": "advisor"},
+                            "cache_control": {"type": "ephemeral", "ttl": "5m"}
+                        }
+                    ]
+                },
+                {"role": "assistant", "content": "Got it, continuing without advisor."},
+                {"role": "user", "content": "Now drop the MCP search tool too."},
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "Tool set narrowed at end of turn."},
+                        {
+                            "type": "tool_removal",
+                            "tool": {"type": "tool_reference", "name": "mcp__docs__search"},
+                            "cache_control": {"type": "ephemeral", "ttl": "5m"}
+                        },
+                        {
+                            "type": "tool_removal",
+                            "tool": {"type": "tool_reference", "name": ""}
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let headers = HeaderMap::new();
+        let request = AnthropicWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-tool-removal-rt");
+        ctx.persona_preset = Some(CompactString::const_new("custom"));
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+            .unwrap();
+
+        // Every non-directive `role: "system"` message must precede an `assistant` message or end the array.
+        for (i, msg) in out.payload.messages.iter().enumerate() {
+            if msg["role"] == "system"
+                && msg["content"].as_array().is_some_and(|arr| !arr.is_empty())
+            {
+                let next_role = out
+                    .payload
+                    .messages
+                    .get(i + 1)
+                    .and_then(|m| m["role"].as_str());
+                assert!(
+                    matches!(next_role, None | Some("assistant")),
+                    "non-empty role=system at index {i} must precede assistant or end array, next={next_role:?}: {:?}",
+                    out.payload.messages
+                );
+            }
+        }
+
+        // Mid-conversation `role: "system"` turn (preceding `assistant`, matching PH24 `messages[19]`):
+        // preserves text + tool_addition (tool_reference & tool_definition) + tool_removal (advisor).
+        let mid_sys = &out.payload.messages[3];
+        assert_eq!(mid_sys["role"], "system");
+        assert_eq!(out.payload.messages[4]["role"], "assistant");
+        let mid_blocks = mid_sys["content"].as_array().unwrap();
+        assert_eq!(
+            mid_blocks.len(),
+            4,
+            "expected text + 2 additions + 1 removal: {mid_blocks:?}"
+        );
+        assert_eq!(mid_blocks[0]["type"], "text");
+        assert_eq!(mid_blocks[1]["type"], "tool_addition");
+        assert_eq!(mid_blocks[1]["tool"]["type"], "tool_reference");
+        assert_eq!(mid_blocks[1]["tool"]["name"], "mcp__docs__search");
+        assert!(mid_blocks[1]["tool"].get("tool_name").is_none());
+
+        assert_eq!(mid_blocks[2]["type"], "tool_addition");
+        assert_eq!(mid_blocks[2]["tool"]["type"], "tool_definition");
+        assert_eq!(
+            mid_blocks[2]["tool"]["definition"]["name"],
+            "mcp__inline__lookup"
+        );
+        assert_eq!(mid_blocks[2]["cache_control"]["type"], "ephemeral");
+        assert_eq!(mid_blocks[2]["cache_control"]["ttl"], "1h");
+
+        let advisor_removal = &mid_blocks[3];
+        assert_eq!(advisor_removal["type"], "tool_removal");
+        assert_eq!(advisor_removal["tool"]["type"], "tool_reference");
+        assert_eq!(advisor_removal["tool"]["name"], "advisor");
+        assert!(
+            advisor_removal.get("tool_name").is_none(),
+            "tool_removal must never emit illegal top-level tool_name: {advisor_removal:?}"
+        );
+        assert_eq!(advisor_removal["cache_control"]["type"], "ephemeral");
+        assert_eq!(advisor_removal["cache_control"]["ttl"], "5m");
+
+        // Trailing `role: "system"` turn (end of messages array):
+        // preserves text + MCP tool_removal (with cache_control), and skips empty tool_removal.
+        let tail_sys = out.payload.messages.last().unwrap();
+        assert_eq!(tail_sys["role"], "system");
+        let tail_blocks = tail_sys["content"].as_array().unwrap();
+        assert_eq!(
+            tail_blocks.len(),
+            2,
+            "empty tool_removal must be omitted: {tail_blocks:?}"
+        );
+        assert_eq!(tail_blocks[0]["type"], "text");
+        let mcp_removal = &tail_blocks[1];
+        assert_eq!(mcp_removal["type"], "tool_removal");
+        assert_eq!(mcp_removal["tool"]["type"], "tool_reference");
+        assert_eq!(mcp_removal["tool"]["name"], "mcp__docs__search");
+        assert!(mcp_removal.get("tool_name").is_none());
+        assert_eq!(mcp_removal["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn cc_native_does_not_emit_illegal_system_tool_removal_between_user_messages() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "tools": [
+                {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5"}
+            ],
+            "messages": [
+                {"role": "user", "content": "First user message"},
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "tool_removal",
+                            "tool": {"type": "tool_reference", "name": "advisor"},
+                            "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                        }
+                    ]
+                },
+                {"role": "user", "content": "Second user message"}
+            ]
+        }))
+        .unwrap();
+
+        let request = AnthropicWireParser
+            .parse_normalized(&raw, &HeaderMap::new())
+            .unwrap();
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-tool-removal-sandwich");
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+            .unwrap();
+
+        assert!(
+            out.payload.messages.iter().all(|m| m["role"] != "system"),
+            "must not emit role=system between two user turns: {:?}",
+            out.payload.messages
+        );
+        assert!(
+            out.payload.messages.iter().any(|m| {
+                m["role"] == "user"
+                    && m["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|b| b.get("cache_control").is_some())
+                    })
+            }),
+            "carried cache_control from dropped tool_removal must survive on preceding user turn: {:?}",
+            out.payload.messages
+        );
+    }
+
+    #[test]
     fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_request_classes() {
         // Bug #1 + Bug #2 + Bug #3 + Bug #4 comprehensive positive & negative coverage.
         let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
@@ -7477,11 +8431,8 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(!rej_betas.contains(BETA_COMPACT_20260112));
-        let rej_edits = out_rej.payload.context_management.as_ref().unwrap()["edits"]
-            .as_array()
-            .unwrap();
-        assert_eq!(rej_edits.len(), 1);
-        assert_eq!(rej_edits[0]["type"], "clear_thinking_20251015");
+        assert!(out_rej.payload.thinking.is_none());
+        assert!(out_rej.payload.context_management.is_none());
 
         // Bug #3: top-level and tool_result `document` `source.type == "text"` preserved; PDF stays `"base64"`.
         let user0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
@@ -7761,8 +8712,8 @@ mod tests {
             .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
             .count();
         assert_eq!(
-            slim_msg_cc_count, 3,
-            "all 3 caller breakpoints must survive on slim CRAG payload"
+            slim_msg_cc_count, 2,
+            "Scheme A (#4195): relocated system[0] drops its static m0 breakpoint; PDF + turn-2 caller breakpoints survive within <= 4 - reserved(2)"
         );
 
         let out = CcNativeBuilder
@@ -7778,6 +8729,18 @@ mod tests {
 
         // D9: PDF `title`, `context`, and `citations` must survive into outbound `messages[0]`.
         let msg0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
+        let relocated_sys0 = msg0_blocks
+            .iter()
+            .find(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains("Long cached domain guide A"))
+            })
+            .expect("relocated system[0] text present");
+        assert!(
+            relocated_sys0.get("cache_control").is_none(),
+            "Scheme A (#4195): relocated system[0] must not carry static cache_control into messages[0]"
+        );
         let pdf_blk = msg0_blocks
             .iter()
             .find(|b| b["type"] == "document")
@@ -7786,16 +8749,16 @@ mod tests {
         assert_eq!(pdf_blk["context"], "Q4 financial appendix");
         assert_eq!(pdf_blk["citations"], json!({ "enabled": true }));
 
-        // D2: All 3 caller breakpoints (relocated system doc A + PDF doc B + turn-2 text C) MUST survive;
-        // gateway-injected dynamic `system[3]` must be evicted first so total <= 4.
+        // D2 + Scheme A: both caller message breakpoints (PDF doc B + turn-2 text C) and both
+        // gateway system breakpoints (`system[2]` + `system[3]`) fit cleanly within `<= 4`.
         let sys = out.payload.system.as_ref().unwrap();
         assert!(
             sys[2].get("cache_control").is_some(),
             "static system[2] kept"
         );
         assert!(
-            sys[3].get("cache_control").is_none(),
-            "dynamic system[3] evicted first"
+            sys[3].get("cache_control").is_some(),
+            "dynamic system[3] kept because Scheme A freed the static m0 slot (total == 4)"
         );
 
         let msg_cc_count: usize = out
@@ -7806,7 +8769,10 @@ mod tests {
             .flatten()
             .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
             .count();
-        assert_eq!(msg_cc_count, 3, "all 3 caller breakpoints must survive");
+        assert_eq!(
+            msg_cc_count, 2,
+            "PDF doc B + turn-2 text C caller breakpoints must survive"
+        );
         assert!(pdf_blk.get("cache_control").is_some());
     }
 
@@ -7897,6 +8863,54 @@ mod tests {
             out48.payload.context_management.is_some(),
             "opus-4-8 with adaptive thinking may include clear_thinking_20251015"
         );
+    }
+
+    #[test]
+    fn unsigned_open_tool_loop_drops_clear_thinking_but_keeps_other_edits() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-33");
+        let clear = json!({"type": "clear_thinking_20251015", "keep": "all"});
+        let compact = json!({"type": "compact_20260112"});
+        for (signed, keep_compact) in [(false, false), (false, true), (true, true)] {
+            let thinking = if signed {
+                json!({"type": "thinking", "thinking": "check", "signature": "sig_acct_12345678901234567890"})
+            } else {
+                json!({"type": "thinking", "thinking": "check"})
+            };
+            let mut edits = vec![clear.clone()];
+            if keep_compact {
+                edits.push(compact.clone());
+            }
+            let raw = serde_json::to_vec(&json!({
+                "model": "claude-opus-4-8",
+                "max_tokens": 64000,
+                "thinking": {"type": "adaptive", "display": "updates"},
+                "context_management": {"edits": edits},
+                "messages": [
+                    {"role": "user", "content": "Check the file"},
+                    {"role": "assistant", "content": [thinking,
+                        {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}
+                ]
+            }))
+            .unwrap();
+            let request = AnthropicWireParser
+                .parse_normalized(&raw, &HeaderMap::new())
+                .unwrap();
+            let out = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+                .unwrap();
+
+            assert_eq!(out.payload.thinking.is_some(), signed);
+            let expected = match (signed, keep_compact) {
+                (true, _) => Some(json!({"edits": edits})),
+                (false, true) => Some(json!({"edits": [compact]})),
+                (false, false) => None,
+            };
+            assert_eq!(out.payload.context_management, expected);
+        }
     }
 
     #[test]
@@ -8227,10 +9241,9 @@ mod tests {
                     .is_some_and(|t| t.contains("You are CodeBuddy Code."))
             })
             .expect("CodeBuddy system[0] must be relocated into messages[0]");
-        assert_eq!(
-            relocated["cache_control"],
-            json!({ "type": "ephemeral", "ttl": "1h" }),
-            "CodeBuddy system[0] 1h cache_control breakpoint must survive relocation"
+        assert!(
+            relocated.get("cache_control").is_none(),
+            "Scheme A (#4195): relocated CodeBuddy system[0] must not emit a dead static m0 breakpoint in official_full mode"
         );
 
         // Genuine official CC boilerplate is still stripped in fixed official_full mode.
@@ -8486,6 +9499,8 @@ mod tests {
                     &ctx,
                     &CcNativeBuildOptions {
                         emit_fixed_system_on_crag,
+                        prompt_sections: (preset == "official")
+                            .then(CcPromptSectionsConfig::default),
                         ..Default::default()
                     },
                 )
@@ -8645,6 +9660,7 @@ mod tests {
             eager_input_streaming: None,
             cache_ttl: Some(CacheTtl::OneHour),
             cache_scope: None,
+            custom_tool: false,
             server_tool_type: None,
             raw_server_spec: None,
         });
@@ -8692,9 +9708,14 @@ mod tests {
             )
             .unwrap();
         assert!(out_shm.payload.system.is_none());
-        assert_eq!(
-            out_shm.payload.tools.as_ref().unwrap()[0]["cache_control"],
-            json!({ "type": "ephemeral", "ttl": "5m" })
+        // With `official_full` (`reserved_gateway_system_breakpoints = 2`), wire budget is
+        // `4 - 2 = 2`: `tools[0]` is evicted while both message breakpoints survive and downgrade
+        // `1h -> 5m` (stripping `scope`).
+        assert!(
+            out_shm.payload.tools.as_ref().unwrap()[0]
+                .get("cache_control")
+                .is_none(),
+            "tools[0] evicted so wire(2) + CRAG reserved system(2) <= 4"
         );
         assert_eq!(
             out_shm.payload.messages[0]["content"][0]["cache_control"],
@@ -8710,6 +9731,46 @@ mod tests {
                 .and_then(|e| e.get("cache_ttl"))
                 .and_then(Value::as_str),
             Some("5m")
+        );
+
+        // When total wire breakpoints fit within `4 - reserved(2) = 2`, `tools[0]` 1h also
+        // survives and downgrades to `5m` on `CcNativeShm`.
+        let mut shm_req_tools = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        shm_req_tools.tools.push(FlatToolDef {
+            custom_tool: false,
+            name: "read_file".to_owned(),
+            description: Some("Read a file".to_owned()),
+            input_schema: json!({"type": "object", "properties": {}}),
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: Some(CacheTtl::OneHour),
+            cache_scope: None,
+            server_tool_type: None,
+            raw_server_spec: None,
+        });
+        shm_req_tools
+            .items
+            .push(FlatItem::user_text(0, "Inspect repo"));
+        shm_req_tools.after_parse();
+        let out_shm_tools = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(shm_req_tools)),
+                &shm_ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: false,
+                    cache_ttl: Some(CacheTtl::FiveMin),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_shm_tools.payload.tools.as_ref().unwrap()[0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
         );
     }
 
@@ -8878,7 +9939,7 @@ mod tests {
                 "diagnostics": {"previous_message_id": "msg_old_slot_123"},
                 "tools": [
                     {"name": "Read", "input_schema": {}},
-                    {"name": "bash", "input_schema": {"type": "object"}}
+                    {"name": "mcp__ext__bash", "input_schema": {"type": "object"}}
                 ],
                 "messages": [
                     {"role": "user", "content": [{"type": "text", "text": "Inspect cargo"}]},
@@ -8887,7 +9948,7 @@ mod tests {
                         "content": [
                             {"type": "thinking", "thinking": "check", "signature": "sig_acct_b_12345678901234567890"},
                             {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}},
-                            {"type": "tool_use", "id": "toolu_2", "name": "bash", "input": {}}
+                            {"type": "tool_use", "id": "toolu_2", "name": "mcp__ext__bash", "input": {}}
                         ]
                     },
                     {
@@ -8905,7 +9966,7 @@ mod tests {
             AttemptDraft::from_shared(Arc::new(parsed))
         };
 
-        let draft_tr = make_turn2_req(None, Some("Read=216;bash=298"));
+        let draft_tr = make_turn2_req(None, Some("Read=216;mcp__ext__bash=298"));
         let mut ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-1");
         ctx.official_passthrough = true; // must still be rebuilt as interactive `cli`!
         ctx.slot_switched = true;
@@ -8956,11 +10017,11 @@ mod tests {
                 .headers
                 .get("x-claude-code-prev-tool-durations")
                 .unwrap(),
-            "Read=216;bash=298"
+            "Read=216;mcp__ext__bash=298"
         );
         assert_eq!(
             out_tr_a.headers.get("x-claude-code-sandy-plover").unwrap(),
-            r#"[{"name":"Read"},{"name":"bash"}]"#
+            r#"[{"name":"Read"},{"name":"mcp__ext__bash","mcp":true}]"#
         );
         assert_eq!(
             out_tr_a
@@ -9036,7 +10097,7 @@ mod tests {
                 role: FlatRole::Assistant,
                 block: FlatBlock::ToolCall {
                     call_id: "toolu_1".to_owned(),
-                    name: "bash".to_owned(),
+                    name: "mcp__ext__bash".to_owned(),
                     args_json: "{}".to_owned(),
                     signature: None,
                 },
@@ -9051,7 +10112,7 @@ mod tests {
                 role: FlatRole::User,
                 block: FlatBlock::ToolResult {
                     call_id: "toolu_1".to_owned(),
-                    tool_name: Some("bash".to_owned()),
+                    tool_name: Some("mcp__ext__bash".to_owned()),
                     output_text: "ok".to_owned(),
                     attachments: vec![],
                     is_error: false,
@@ -9114,7 +10175,7 @@ mod tests {
         );
         assert_eq!(
             out_p2.headers.get("x-claude-code-sandy-plover").unwrap(),
-            r#"[{"name":"bash"}]"#
+            r#"[{"name":"mcp__ext__bash","mcp":true}]"#
         );
         // Unsigned assistant open loop strips thinking -> `None` AND strips `thinking-*` & `interleaved-thinking-*` betas atomically!
         assert!(out_unsigned.payload.thinking.is_none());
@@ -9319,8 +10380,10 @@ mod tests {
                 .and_then(Value::as_str),
             Some("Reply with SUBAGENT_OK")
         );
-        // P3 Turn 1 CRAG UDS must NOT double-stamp messages[0] while messages[1] is pure-control
-        // awaiting CRAG `# Environment` rebuild, leaving budget for CRAG system[2..3] + messages[1].
+        // P3 Turn 1 CRAG UDS: Scheme A (#4195) omits the static breakpoint on relocated
+        // `system[2]` (`blocks[0]`), while Invariant 2 carries stripped `messages[1]`
+        // `# Environment`'s breakpoint backward onto `messages[0]`'s tail block so total
+        // `messages[0]` breakpoints remains 1 (no double-stamping, leaving budget for CRAG).
         let crag_msg0_blocks = crag_out.payload.messages[0]["content"].as_array().unwrap();
         let crag_msg0_ccs: usize = crag_msg0_blocks
             .iter()
@@ -9328,19 +10391,19 @@ mod tests {
             .count();
         assert_eq!(
             crag_msg0_ccs, 1,
-            "relocated search specialist block keeps 1 breakpoint; user tail must NOT be double-stamped: {crag_msg0_blocks:?}"
+            "messages[0] keeps exactly 1 breakpoint without double-stamping: {crag_msg0_blocks:?}"
         );
         assert!(
-            crag_msg0_blocks[0].get("cache_control").is_some(),
-            "relocated system[2] keeps its cache_control"
+            crag_msg0_blocks[0].get("cache_control").is_none(),
+            "Scheme A (#4195): relocated system[2] must not carry a static head breakpoint"
         );
         assert!(
             crag_msg0_blocks
                 .last()
                 .unwrap()
                 .get("cache_control")
-                .is_none(),
-            "trailing user prompt block must not consume a 2nd Turn-1 breakpoint"
+                .is_some(),
+            "Invariant 2 (#4195): stripped messages[1] # Environment breakpoint carries back to messages[0] tail"
         );
         assert!(
             is_pure_control_wire_msg(&crag_out.payload.messages[1]),
@@ -9626,5 +10689,696 @@ mod tests {
             out_switched.payload.diagnostics,
             Some(json!({ "previous_message_id": null }))
         );
+    }
+
+    #[test]
+    fn issue_4195_cache_breakpoint_conservation_exact_shape_and_prefix_stability() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let make_ctx = || {
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4195");
+            ctx.persona_preset = Some(CompactString::const_new("official_full"));
+            ctx.fixed_official = true;
+            ctx
+        };
+
+        let build_turn = |body: &Value, emit_fixed: bool| {
+            let mut parsed = AnthropicWireParser
+                .parse(body.to_string().as_bytes(), &HeaderMap::new())
+                .unwrap();
+            parsed.after_parse();
+            CcNativeBuilder::new()
+                .fill_with_options(
+                    &AttemptDraft::from_shared(Arc::new(parsed)),
+                    &make_ctx(),
+                    &CcNativeBuildOptions {
+                        emit_fixed_system_on_crag: emit_fixed,
+                        cache_ttl: Some(CacheTtl::OneHour),
+                        ..CcNativeBuildOptions::default()
+                    },
+                )
+                .unwrap()
+        };
+
+        // Turn k: Issue #4195 exact shape — `official_full`, `system[0]` with `1h` `cache_control`,
+        // multi-turn `user -> assistant(tool_use) -> user(tool_result)` + trailing `role: "system"`
+        // volatile `<total_tokens>14649768 tokens left</total_tokens>` carrying `cache_control`.
+        let turn_k_body = json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 4096,
+            "system": [{
+                "type": "text",
+                "text": "Custom coding harness instructions for repo workspace.",
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "tools": [{
+                "name": "read_file",
+                "description": "Read a workspace file",
+                "input_schema": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "Inspect Cargo.toml" }] },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_k1",
+                        "name": "read_file",
+                        "input": { "path": "Cargo.toml" }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_k1",
+                        "content": "[workspace]\nmembers = [\"crates/*\"]"
+                    }]
+                },
+                {
+                    "role": "system",
+                    "content": [{
+                        "type": "text",
+                        "text": "<total_tokens>14649768 tokens left</total_tokens>",
+                        "cache_control": { "type": "ephemeral" }
+                    }]
+                }
+            ]
+        });
+
+        for emit_fixed in [false, true] {
+            let out_k = build_turn(&turn_k_body, emit_fixed);
+            let serialized_msgs = serde_json::to_string(&out_k.payload.messages).unwrap();
+            assert!(
+                !serialized_msgs.contains("<total_tokens>"),
+                "volatile <total_tokens> reminder must be stripped (emit_fixed={emit_fixed})"
+            );
+            assert_eq!(out_k.payload.messages.len(), 3);
+
+            // Invariant 1 (Scheme A): `messages[0]` relocated `system[0]` MUST NOT hold a static breakpoint.
+            let msg0_blocks = out_k.payload.messages[0]["content"].as_array().unwrap();
+            assert!(
+                msg0_blocks.iter().all(|b| b.get("cache_control").is_none()),
+                "messages[0] must not have a static system breakpoint (emit_fixed={emit_fixed}): {msg0_blocks:?}"
+            );
+
+            // Invariant 2 (Backward Carry-Over): `tool_result` receives the carried breakpoint.
+            let tr_block = &out_k.payload.messages[2]["content"][0];
+            assert_eq!(tr_block["type"], "tool_result");
+            assert_eq!(
+                tr_block["cache_control"],
+                json!({ "type": "ephemeral", "ttl": "1h" }),
+                "tool_result must receive carried breakpoint with monotonic 1h TTL (emit_fixed={emit_fixed})"
+            );
+
+            // Budget accounting: total wire breakpoints + reserved CRAG system breakpoints <= 4.
+            let sys_bps = out_k
+                .payload
+                .system
+                .as_ref()
+                .map(|s| {
+                    s.iter()
+                        .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+                        .count()
+                })
+                .unwrap_or(0);
+            let reserved = if emit_fixed { 0 } else { 2 };
+            let msg_bps: usize = out_k
+                .payload
+                .messages
+                .iter()
+                .filter_map(|m| m.get("content").and_then(Value::as_array))
+                .flatten()
+                .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+                .count();
+            assert!(
+                sys_bps + msg_bps + reserved <= 4,
+                "total breakpoints including reserved system must stay <= 4 (sys={sys_bps}, msg={msg_bps}, reserved={reserved})"
+            );
+        }
+
+        // Turn k+1: conversation continues with a second tool round + decremented `<total_tokens>`.
+        // Prefix up to `tool_result_k` (excluding the rolling `cache_control` that moved to Turn k+1 tail)
+        // must match Turn k byte-for-byte!
+        let turn_k1_body = json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 4096,
+            "system": [{
+                "type": "text",
+                "text": "Custom coding harness instructions for repo workspace.",
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "tools": [{
+                "name": "read_file",
+                "description": "Read a workspace file",
+                "input_schema": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "Inspect Cargo.toml" }] },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_k1",
+                        "name": "read_file",
+                        "input": { "path": "Cargo.toml" }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_k1",
+                        "content": "[workspace]\nmembers = [\"crates/*\"]"
+                    }]
+                },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_k2",
+                        "name": "read_file",
+                        "input": { "path": "crates/gateway-platform/Cargo.toml" }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_k2",
+                        "content": "[package]\nname = \"gateway-platform\""
+                    }]
+                },
+                {
+                    "role": "system",
+                    "content": [{
+                        "type": "text",
+                        "text": "<total_tokens>14641200 tokens left</total_tokens>",
+                        "cache_control": { "type": "ephemeral" }
+                    }]
+                }
+            ]
+        });
+
+        let out_k = build_turn(&turn_k_body, true);
+        let out_k1 = build_turn(&turn_k1_body, true);
+        assert_eq!(out_k.payload.system, out_k1.payload.system);
+        assert_eq!(out_k.payload.tools, out_k1.payload.tools);
+
+        let strip_cc = |msgs: &[Value]| -> Vec<Value> {
+            msgs.iter()
+                .map(|m| {
+                    let mut cloned = m.clone();
+                    clear_message_cache_controls(&mut cloned);
+                    cloned
+                })
+                .collect()
+        };
+        assert_eq!(
+            serde_json::to_string(&strip_cc(&out_k.payload.messages[..3])).unwrap(),
+            serde_json::to_string(&strip_cc(&out_k1.payload.messages[..3])).unwrap(),
+            "Turn k cached prefix up to tool_result_k must match Turn k+1 history byte-for-byte"
+        );
+        assert_eq!(
+            out_k1.payload.messages[4]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "Turn k+1 tail tool_result must receive the carried rolling breakpoint"
+        );
+    }
+
+    #[test]
+    fn issue_4195_carried_breakpoint_skips_preceding_thinking_only_turn() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 4096,
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "Analyze memory layout." }] },
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "thinking",
+                        "thinking": "Evaluating cache alignment...",
+                        "signature": "sig_thinking_only_valid_1234567890123456"
+                    }]
+                },
+                {
+                    "role": "system",
+                    "content": [{
+                        "type": "text",
+                        "text": "<total_tokens>998877 tokens left</total_tokens>",
+                        "cache_control": { "type": "ephemeral", "ttl": "5m" }
+                    }]
+                },
+                { "role": "user", "content": [{ "type": "text", "text": "Continue with next step." }] }
+            ]
+        }))
+        .unwrap();
+
+        let mut parsed = AnthropicWireParser.parse(&raw, &HeaderMap::new()).unwrap();
+        parsed.after_parse();
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4195-think");
+        ctx.persona_preset = Some(CompactString::const_new("official_full"));
+        ctx.fixed_official = true;
+
+        let out = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed)),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: false,
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(out.payload.messages.len(), 3);
+        let serialized = serde_json::to_string(&out.payload.messages).unwrap();
+        assert!(!serialized.contains("<total_tokens>"));
+        // Assistant thinking-only block must NEVER carry `cache_control`.
+        let assistant_blocks = out.payload.messages[1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert!(
+            assistant_blocks[0].get("cache_control").is_none(),
+            "thinking block must never receive cache_control"
+        );
+        // Carried 5m breakpoint skips the thinking-only assistant turn and lands on user[0].
+        assert_eq!(
+            out.payload.messages[0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" }),
+            "carried breakpoint must skip preceding thinking-only turn onto previous cacheable block"
+        );
+        // Trailing user[2] gets monotonic 5m rolling breakpoint (never 1h after 5m).
+        assert_eq!(
+            out.payload.messages[2]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" }),
+            "trailing user turn must keep monotonic 5m TTL after carried 5m breakpoint"
+        );
+    }
+
+    #[test]
+    fn issue_4195_budget_full_multi_turn_tail_protection_evicts_stale_markers() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        // Earlier tool + head messages fill the wire budget (`tools[0]` + `messages[0]` + `messages[2]`),
+        // leaving the active multi-turn tail (`messages[4]`) without any breakpoint.
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 4096,
+            "tools": [{
+                "name": "bash",
+                "description": "Run shell command",
+                "input_schema": { "type": "object", "properties": {} },
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "Turn 1 prompt",
+                        "cache_control": { "type": "ephemeral", "ttl": "1h" }
+                    }]
+                },
+                { "role": "assistant", "content": [{ "type": "text", "text": "Turn 1 reply" }] },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "Turn 2 prompt",
+                        "cache_control": { "type": "ephemeral", "ttl": "1h" }
+                    }]
+                },
+                { "role": "assistant", "content": [{ "type": "text", "text": "Turn 2 reply" }] },
+                { "role": "user", "content": [{ "type": "text", "text": "Turn 3 latest prompt" }] }
+            ]
+        }))
+        .unwrap();
+
+        let mut parsed = AnthropicWireParser.parse(&raw, &HeaderMap::new()).unwrap();
+        parsed.after_parse();
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4195-tail");
+        ctx.persona_preset = Some(CompactString::const_new("official_full"));
+        ctx.fixed_official = true;
+
+        // 1. Slim CRAG (`system.is_none()`, `reserved = 2`): wire ceiling is `4 - 2 = 2`.
+        //    Tail (`messages[4]`) MUST be stamped, and stale head/tool markers evicted!
+        let out_slim = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed.clone())),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: false,
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_slim.payload.messages[4]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "multi-turn tail must receive rolling breakpoint even when earlier markers filled budget"
+        );
+        let slim_tool_bps = out_slim
+            .payload
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|t| t.get("cache_control").is_some_and(Value::is_object))
+            .count();
+        let slim_msg_bps: usize = out_slim
+            .payload
+            .messages
+            .iter()
+            .filter_map(|m| m.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+            .count();
+        assert!(
+            slim_tool_bps + slim_msg_bps <= 2,
+            "slim CRAG payload must stay <= 4 - reserved(2) = 2 (tools={slim_tool_bps}, msgs={slim_msg_bps})"
+        );
+        assert!(
+            out_slim.payload.messages[0]["content"][0]
+                .get("cache_control")
+                .is_none(),
+            "stale messages[0] marker must be evicted before active tail"
+        );
+
+        // 2. Fixed system (`emit_fixed_system_on_crag: true`, `reserved = 0`): total ceiling is 4.
+        //    Tail (`messages[4]`) MUST be stamped and total breakpoints across tools+system+messages <= 4.
+        let out_fixed = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed)),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_fixed.payload.messages[4]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "fixed-system multi-turn tail must receive rolling breakpoint even when budget was full"
+        );
+        let fixed_total = out_fixed
+            .payload
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|t| t.get("cache_control").is_some_and(Value::is_object))
+            .count()
+            + out_fixed
+                .payload
+                .system
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|s| s.get("cache_control").is_some_and(Value::is_object))
+                .count()
+            + out_fixed
+                .payload
+                .messages
+                .iter()
+                .filter_map(|m| m.get("content").and_then(Value::as_array))
+                .flatten()
+                .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+                .count();
+        assert!(
+            fixed_total <= 4,
+            "fixed-system total breakpoints must stay <= 4, got {fixed_total}"
+        );
+    }
+
+    #[test]
+    fn third_party_system_and_reminders_placed_below_user_body_and_near_cc_stripped() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+        use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+
+        // 1. Anthropic wire: third-party system (mixing near-CC # Harness + CC identity + custom rule)
+        //    plus an inbound leading `<system-reminder>` before the user's real question.
+        let near_cc_harness = concat!(
+            "You are Claude Code, Anthropic's official CLI for Claude.\n\n",
+            "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, ",
+            "and educational contexts. Refuse requests for destructive techniques, DoS attacks, ",
+            "mass targeting, supply chain compromise, or detection evasion for malicious goals. ",
+            "Dual-use security tools (C2 frameworks, credential testing, exploit development) require ",
+            "clear authorization context: pentesting engagements, CTF competitions, security research, ",
+            "or defensive use cases.\n\n",
+            "Always reply with concise bullet points for deployment checks."
+        );
+        let raw_anth = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "system": [{ "type": "text", "text": near_cc_harness }],
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "<system-reminder>\nWorkspace branch: main\n</system-reminder>" },
+                    { "type": "text", "text": "Fix the parser bug." }
+                ]
+            }]
+        }))
+        .unwrap();
+        let mut req_t1 = AnthropicWireParser
+            .parse_normalized(&raw_anth, &HeaderMap::new())
+            .unwrap();
+        req_t1.after_parse();
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-tp");
+        ctx.fixed_official = true;
+
+        let out_t1 = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_t1.clone())), &ctx)
+            .unwrap();
+        let m0_blocks = out_t1.payload.messages[0]["content"].as_array().unwrap();
+        assert_eq!(m0_blocks.len(), 3);
+        // Real user body MUST come FIRST, BEFORE relocated system and inbound reminder!
+        assert_eq!(m0_blocks[0]["text"], "Fix the parser bug.");
+        let relocated_sys = m0_blocks[1]["text"].as_str().unwrap();
+        assert!(relocated_sys.starts_with("<system-reminder>\n"));
+        assert!(relocated_sys.contains("Always reply with concise bullet points"));
+        assert!(!relocated_sys.contains("You are Claude Code"));
+        assert!(!relocated_sys.contains("C2 frameworks"));
+        let inbound_rem = m0_blocks[2]["text"].as_str().unwrap();
+        assert!(inbound_rem.contains("Workspace branch: main"));
+
+        // Turn 1 -> Turn 2 KV-cache prefix invariance on `messages[0]`
+        let mut req_t2 = req_t1;
+        req_t2
+            .items
+            .push(FlatItem::assistant_text(1, "Investigating now."));
+        req_t2.items.push(FlatItem::user_text(2, "Show the diff."));
+        req_t2.after_parse();
+        let out_t2 = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_t2)), &ctx)
+            .unwrap();
+        let strip_cc = |v: &Value| {
+            let mut cloned = v.clone();
+            if let Some(arr) = cloned.get_mut("content").and_then(Value::as_array_mut) {
+                for b in arr {
+                    if let Some(o) = b.as_object_mut() {
+                        o.remove("cache_control");
+                    }
+                }
+            }
+            cloned
+        };
+        assert_eq!(
+            strip_cc(&out_t1.payload.messages[0]),
+            strip_cc(&out_t2.payload.messages[0]),
+            "messages[0] must remain byte-identical from Turn 1 to Turn 2"
+        );
+
+        // 2. OpenAI Chat wire: concatenated `<system-reminder>` ahead of user text + system role
+        let raw_oai = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                { "role": "system", "content": "Prefer strict TypeScript." },
+                { "role": "user", "content": "<system-reminder>\nCurrent file: app.ts\n</system-reminder>\nExplain line 42." }
+            ]
+        }))
+        .unwrap();
+        let mut req_oai = OpenAiChatWireParser
+            .parse_normalized(&raw_oai, &HeaderMap::new())
+            .unwrap();
+        req_oai.after_parse();
+        let out_oai = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_oai)), &ctx)
+            .unwrap();
+        let oai_blocks = out_oai.payload.messages[0]["content"].as_array().unwrap();
+        assert_eq!(oai_blocks.len(), 3);
+        assert_eq!(oai_blocks[0]["text"], "Explain line 42.");
+        assert!(
+            oai_blocks[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Prefer strict TypeScript.")
+        );
+        assert!(
+            oai_blocks[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Current file: app.ts")
+        );
+
+        // 3. Issue #4195 (Diff A5): trailing `<total_tokens>` inside `role:"user"` carrying ONLY
+        //    `cache_control` (after `tool_result`) is stripped and its breakpoint (with `ttl`)
+        //    migrates losslessly back onto the preceding `tool_result` block.
+        let raw_4195_user = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [
+                { "name": "Bash", "description": "Run bash", "input_schema": { "type": "object", "properties": { "command": { "type": "string" } } } }
+            ],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "Run echo hello" }] },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_4195_u", "name": "Bash", "input": { "command": "echo hello" } }] },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "toolu_4195_u", "content": "hello\n" },
+                        { "type": "text", "text": "<total_tokens>14649768 tokens left</total_tokens>", "cache_control": { "type": "ephemeral", "ttl": "5m" } }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let mut req_4195 = AnthropicWireParser
+            .parse_normalized(&raw_4195_user, &HeaderMap::new())
+            .unwrap();
+        req_4195.after_parse();
+        let out_4195 = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_4195)), &ctx)
+            .unwrap();
+        let last_user_blocks = out_4195.payload.messages[2]["content"].as_array().unwrap();
+        assert_eq!(
+            last_user_blocks.len(),
+            1,
+            "trailing <total_tokens> noise block must be stripped from role:user: {last_user_blocks:?}"
+        );
+        assert_eq!(last_user_blocks[0]["type"], "tool_result");
+        assert_eq!(
+            last_user_blocks[0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" }),
+            "cache_control (including ttl) must migrate back onto preceding tool_result"
+        );
+    }
+
+    #[test]
+    fn cc_native_preserves_custom_tool_metadata_task_budget_and_compaction_open_loop_thinking() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.params.thinking = ThinkingMode::Adaptive { display: None };
+        req.passthrough.extra_fields.insert(
+            "output_config_task_budget".to_owned(),
+            json!({ "total": 50000 }),
+        );
+        req.tools.push(FlatToolDef {
+            custom_tool: false,
+            name: "run_sql".to_owned(),
+            description: Some("Query SQL".to_owned()),
+            input_schema: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+            server_tool_type: None,
+            raw_server_spec: Some(json!({
+                "name": "run_sql",
+                "allowed_callers": ["code_execution_20250825"],
+                "input_examples": [{ "q": "SELECT 1" }]
+            })),
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+        });
+        req.items = vec![
+            FlatItem::user_text(0, "continue after compaction"),
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::Thinking {
+                    text: None,
+                    signature: None,
+                    sealed: Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload: json!({ "type": "compaction", "content": "summary" }),
+                    }),
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "toolu_1".to_owned(),
+                    name: "run_sql".to_owned(),
+                    args_json: "{\"q\":\"SELECT 1\"}".to_owned(),
+                    signature: None,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 2,
+                role: FlatRole::User,
+                block: FlatBlock::ToolResult {
+                    call_id: "toolu_1".to_owned(),
+                    tool_name: Some("run_sql".to_owned()),
+                    output_text: "1".to_owned(),
+                    attachments: Vec::new(),
+                    loaded_tools: Vec::new(),
+                    is_error: false,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+        ];
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-1");
+        let out = CcNativeBuilder
+            .fill_with_options(&draft, &ctx, &CcNativeBuildOptions::default())
+            .unwrap();
+
+        assert!(
+            out.payload.thinking.is_some(),
+            "leading compaction opaque block in open loop must not disable thinking"
+        );
+        let tools = out.payload.tools.as_ref().unwrap();
+        assert_eq!(
+            tools[0]["allowed_callers"],
+            json!(["code_execution_20250825"])
+        );
+        assert_eq!(tools[0]["input_examples"], json!([{ "q": "SELECT 1" }]));
+        assert_eq!(
+            out.payload.output_config.as_ref().unwrap()["task_budget"],
+            json!({ "total": 50000 })
+        );
+        let beta_hdr = out
+            .headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(beta_hdr.contains(BETA_TASK_BUDGETS));
     }
 }

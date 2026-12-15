@@ -42,7 +42,12 @@ import { hostProxyUrlForVm, slotHost } from './slot-host.mjs'
 import { checkCragLicense } from './crag-license.mjs'
 import { syncSlotSeedFiles } from './slot-seed.mjs'
 import { withCragRuntimeAdmission } from './slot-runtime-admission.mjs'
-import { destroySlotDesktop, followSlotDesktop, stopSlotDesktop } from './slot-desktop.mjs'
+import {
+  destroySlotDesktop,
+  followSlotDesktop,
+  removeMigratedDesktopProfile,
+  stopSlotDesktop,
+} from './slot-desktop.mjs'
 
 export { runtimeKind, isHostRuntime, isHostCodexSlot, usesHostCodexRuntime }
 
@@ -117,7 +122,7 @@ export async function stopSlot(vm, opts = {}) {
     }
   }
   if (vm?.desktop?.enabled === true) await quietDesktop(vm, stopSlotDesktop)
-  return slotHost(vm).stop(vm)
+  return slotHost(vm).stop(vm, opts)
 }
 
 /** Destroy the slot container. Used only by explicit reset / delete. */
@@ -125,6 +130,12 @@ export async function destroySlot(vm, opts) {
   if (isCodexVm(vm)) {
     await (opts?.ops?.stopCodexKernel || stopCodexKernel)(vm.id)
     if (isHostRuntime(vm)) {
+      // Same best-effort contract as the docker path below: an unreachable
+      // engine or a still-mounted profile volume must not fail the teardown
+      // (`removeVolume` throws on anything but 204/404).
+      if (vm.runtime?.migrated_from === 'docker' && vm.runtime.desktop_profile) {
+        await quietDesktop(vm, opts?.ops?.removeMigratedDesktopProfile || removeMigratedDesktopProfile)
+      }
       const runtime = {
         ...(vm.runtime || {}),
         type: RUNTIME_HOST,

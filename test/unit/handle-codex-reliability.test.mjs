@@ -167,6 +167,39 @@ test('Codex Responses removes incompatible IDs from inline message history', asy
   assert.deepEqual(input[4], { ...assistant, id: legacyId })
 })
 
+test('Codex drops incompatible function item IDs before the first hop without changing call pairs', async (t) => {
+  const call = { type: 'function_call', name: 'lookup', arguments: '{}', call_id: 'call_lookup' }
+  const result = { type: 'function_call_output', call_id: call.call_id, output: 'Found' }
+  const input = [
+    ...Array.from({ length: 380 }, () => ({ type: 'message', role: 'user', content: 'Next' })),
+    { ...call, id: 'item_0123456789abcdef01234567' },
+    { ...result, id: 'call_lookup' },
+    { ...call, id: 'fcValid', call_id: 'call_other' },
+    { ...result, id: 'fco_keep', call_id: 'call_other' },
+    { type: 'item_reference', id: 'fcValid' },
+    { type: 'custom_tool_call', id: 'ctc_keep', call_id: 'call_custom', name: 'patch', input: 'text' },
+    { type: 'custom_tool_call_output', call_id: 'call_custom', output: 'ok' },
+  ]
+  const original = structuredClone(input)
+  const sent = []
+  const fx = fixture(t, {
+    body: { input, store: false },
+    hop: async ({ envelope }) => {
+      sent.push(envelope.body.input)
+      if (envelope.body.input[380].id) {
+        return { ok: false, status: 400, body: { error: { code: 'invalid_id_prefix', param: 'input[380].id' } } }
+      }
+      return { ok: true, status: 200, body: response }
+    },
+  })
+
+  await handleCodexProtocol(fx.args)
+
+  assert.equal(fx.res.statusCode, 200)
+  assert.deepEqual(sent, [[...original.slice(0, 380), call, result, ...original.slice(382)]])
+  assert.deepEqual(input, original)
+})
+
 test('Codex omits nonempty reasoning content on the first hop when replaying Responses history', async (t) => {
   const summary = [{ type: 'summary_text', text: 'Earlier step' }]
   const encrypted = { type: 'reasoning', encrypted_content: 'opaque', summary }

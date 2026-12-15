@@ -117,6 +117,7 @@ const ALLOWED_TOP_KEYS: &[&str] = &[
     "tools",
     "toolConfig",
     "generationConfig",
+    "response_format",
     "safetySettings",
     "cachedContent",
 ];
@@ -154,6 +155,12 @@ pub struct GeminiNativePayload {
     pub tool_config: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_config: Option<Value>,
+    /// Canonical OpenAI-style `response_format` (`json_object` / `json_schema`) emitted ONLY on
+    /// `TargetChannel::GeminiCrag` so `craggemini` compiles structured-output constraints into
+    /// Layer ② `static_system` (`_meta.antigravity.systemPrompt.append`) across all inbound
+    /// protocols (Gemini `generationConfig`, OpenAI Chat, OpenAI Responses, Anthropic).
+    #[serde(rename = "response_format", skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_settings: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -288,6 +295,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
         ctx: &SlotContext,
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
         let is_crag = ctx.channel == TargetChannel::GeminiCrag;
+        let preserve_signatures = is_crag && draft.preserve_thinking_signatures;
         let raw_model = ctx
             .model_override
             .as_deref()
@@ -341,8 +349,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
             }
         }
 
-        let system_instruction = (!sys_parts.is_empty()).then(|| json!({ "parts": sys_parts }));
-
         // 2. Pre-index `call_id -> wire_tool_name` across all `ToolCall` items for `functionResponse`
         let wire_tool_name_limit = if is_crag {
             gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN
@@ -361,6 +367,26 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 }
             }
         }
+
+        let is_responses_compact_route = draft
+            .passthrough()
+            .extra_fields
+            .get("is_responses_compact_route")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let body_is_compact = draft
+            .passthrough()
+            .extra_fields
+            .get("body_is_compact")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_compact = is_responses_compact_route
+            || draft
+                .passthrough()
+                .extra_fields
+                .get("is_compact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
         // 3. Convert `items[]` into strictly alternating `"user"` / `"model"` `contents[]`
         let mut raw_turns: Vec<(String, Vec<Value>)> = Vec::new();
@@ -389,7 +415,11 @@ impl PlatformBuilder for GeminiNativeBuilder {
 
             match &item.block {
                 FlatBlock::Text { text, signature } => {
-                    let valid_sig = valid_gemini_signature_str(signature.as_ref(), ctx);
+                    let valid_sig = if is_compact {
+                        None
+                    } else {
+                        valid_gemini_signature_str(signature.as_ref(), ctx, preserve_signatures)
+                    };
                     if !text.is_empty() || valid_sig.is_some() {
                         let mut part = Map::new();
                         part.insert("text".to_owned(), Value::String(text.clone()));
@@ -449,7 +479,18 @@ impl PlatformBuilder for GeminiNativeBuilder {
                             continue;
                         }
                     }
-                    let valid_sig = valid_gemini_signature_str(signature.as_ref(), ctx);
+                    if is_compact {
+                        // Drop historical thinking blocks during compaction to save context tokens
+                        // and avoid thought-signature / thinking-order validation errors.
+                        if let Some(reminders) = mid_turn_reminders.remove(&idx) {
+                            for rem in reminders {
+                                push_part(&mut raw_turns, "user", json!({ "text": rem }));
+                            }
+                        }
+                        continue;
+                    }
+                    let valid_sig =
+                        valid_gemini_signature_str(signature.as_ref(), ctx, preserve_signatures);
                     let drop_unverified_thought =
                         ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
                     if drop_unverified_thought && valid_sig.is_none() {
@@ -497,8 +538,14 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                         let mut part = Map::new();
                         part.insert("functionCall".to_owned(), Value::Object(fc));
-                        if let Some(sig) = valid_gemini_signature_str(signature.as_ref(), ctx) {
-                            part.insert("thoughtSignature".to_owned(), Value::String(sig));
+                        if !is_compact {
+                            if let Some(sig) = valid_gemini_signature_str(
+                                signature.as_ref(),
+                                ctx,
+                                preserve_signatures,
+                            ) {
+                                part.insert("thoughtSignature".to_owned(), Value::String(sig));
+                            }
                         }
                         push_part(&mut raw_turns, "model", Value::Object(part));
                     }
@@ -533,7 +580,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     let response_obj = build_function_response_object(
                         output_text,
                         *is_error,
-                        !attachments.is_empty(),
+                        !is_compact && !attachments.is_empty(),
                     );
                     let mut fr = Map::new();
                     fr.insert("name".to_owned(), Value::String(resolved_name));
@@ -555,15 +602,31 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }),
                     );
 
-                    // Sibling media parts in the same `user` turn
-                    for media in attachments {
-                        if let Some(mpart) = media_to_gemini_part(media, is_crag) {
-                            push_part(&mut raw_turns, "user", mpart);
+                    // Sibling media parts in the same `user` turn (downgraded on compact)
+                    if is_compact {
+                        if !attachments.is_empty() {
+                            push_part(
+                                &mut raw_turns,
+                                "user",
+                                json!({ "text": "[omitted inline media during context compaction]" }),
+                            );
+                        }
+                    } else {
+                        for media in attachments {
+                            if let Some(mpart) = media_to_gemini_part(media, is_crag) {
+                                push_part(&mut raw_turns, "user", mpart);
+                            }
                         }
                     }
                 }
                 FlatBlock::Media(media) => {
-                    if let Some(mpart) = media_to_gemini_part(media, is_crag) {
+                    if is_compact {
+                        push_part(
+                            &mut raw_turns,
+                            wire_role,
+                            json!({ "text": "[omitted inline media during context compaction]" }),
+                        );
+                    } else if let Some(mpart) = media_to_gemini_part(media, is_crag) {
                         push_part(&mut raw_turns, wire_role, mpart);
                     }
                 }
@@ -607,26 +670,6 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 ),
             );
         }
-
-        let is_responses_compact_route = draft
-            .passthrough()
-            .extra_fields
-            .get("is_responses_compact_route")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let body_is_compact = draft
-            .passthrough()
-            .extra_fields
-            .get("body_is_compact")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let is_compact = is_responses_compact_route
-            || draft
-                .passthrough()
-                .extra_fields
-                .get("is_compact")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
 
         if is_responses_compact_route && !body_is_compact {
             push_part(
@@ -679,9 +722,25 @@ impl PlatformBuilder for GeminiNativeBuilder {
             (built_tools, built_tc)
         };
 
-        // 5. GenerationConfig & Model-Generation Thinking Mapping (2.5 vs 3.x/4.x)
-        let generation_config =
-            build_gemini_generation_config(draft, &base_model, implied_effort.as_deref(), is_crag);
+        // 5. GenerationConfig, Structured Output Forwarding & Model-Generation Thinking Mapping
+        let BuiltGeminiGenerationConfig {
+            generation_config,
+            response_format,
+            enum_directive,
+        } = build_gemini_generation_config(
+            draft,
+            &base_model,
+            implied_effort.as_deref(),
+            is_crag,
+            is_compact,
+        )?;
+        if let Some(enum_dir) = enum_directive {
+            sys_parts.push(filter_allowed_keys(
+                json!({ "text": enum_dir }),
+                ALLOWED_PART_KEYS,
+            ));
+        }
+        let system_instruction = (!sys_parts.is_empty()).then(|| json!({ "parts": sys_parts }));
 
         let safety_settings = if is_crag {
             None
@@ -689,7 +748,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
             draft.passthrough().gemini_safety_settings.clone()
         };
 
-        let cached_content = if is_crag {
+        let cached_content = if is_crag || ctx.slot_switched || ctx.session_purified {
             None
         } else {
             draft
@@ -701,13 +760,14 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 .map(ToOwned::to_owned)
         };
 
-        let payload = GeminiNativePayload {
+        let mut payload = GeminiNativePayload {
             model: Some(base_model.clone()),
             system_instruction,
             contents,
             tools,
             tool_config,
             generation_config,
+            response_format,
             safety_settings,
             cached_content,
         };
@@ -726,9 +786,17 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 AcpPromptOverflowPolicy::Truncate => max_turn_bytes,
             };
             if checked_bytes > effective_limit {
-                return Err(BuildError::InvalidDraft(format!(
-                    "Gemini ACP prompt text bytes ({checked_bytes}) exceed limit ({effective_limit}, policy={overflow_policy:?})"
-                )));
+                if is_compact {
+                    trim_compact_gemini_payload_to_fit(
+                        &mut payload,
+                        effective_limit,
+                        overflow_policy,
+                    );
+                } else {
+                    return Err(BuildError::InvalidDraft(format!(
+                        "Gemini ACP prompt text bytes ({checked_bytes}) exceed limit ({effective_limit}, policy={overflow_policy:?})"
+                    )));
+                }
             }
         }
 
@@ -1049,8 +1117,7 @@ pub(crate) fn is_non_thinking_gemini_model(model: &str) -> bool {
     let lower_model = model.trim().to_ascii_lowercase();
     lower_model.contains("-image")
         || lower_model.contains("imagen")
-        || lower_model == "nano-banana-2"
-        || lower_model.starts_with("nano-banana-")
+        || lower_model.contains("nano-banana")
         || lower_model.starts_with("gemini-1")
         || (lower_model.starts_with("gemini-2.0") && !lower_model.contains("thinking"))
 }
@@ -1114,16 +1181,31 @@ fn gemini_wire_func_name_with_limit(raw: &str, max_len: usize) -> String {
     gateway_proto::wire::gemini::make_gemini_wire_tool_name(raw, max_len, None)
 }
 
-fn valid_gemini_signature_str(sig: Option<&VendorSignature>, ctx: &SlotContext) -> Option<String> {
-    let s = sig?;
-    if !s.matches_account(VendorProto::Gemini, &ctx.account_id) {
+fn valid_gemini_signature_str(
+    sig: Option<&VendorSignature>,
+    ctx: &SlotContext,
+    preserve: bool,
+) -> Option<String> {
+    let signature = sig?;
+    let trimmed = signature.raw_signature.trim();
+    if signature.proto != VendorProto::Gemini
+        || trimmed.is_empty()
+        || gateway_proto::wire::gemini::is_forged_gemini_thought_signature(trimmed)
+        || gateway_proto::wire::gemini::is_mock_thought_signature(trimmed)
+    {
+        return None;
+    }
+    if preserve {
+        return Some(signature.raw_signature.clone());
+    }
+    if !signature.matches_account(VendorProto::Gemini, &ctx.account_id) {
         return None;
     }
     let require_known_owner =
         ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
     if require_known_owner {
         let target_acct = ctx.account_id.trim();
-        let owner = s
+        let owner = signature
             .origin_account_id
             .as_deref()
             .map(str::trim)
@@ -1131,10 +1213,6 @@ fn valid_gemini_signature_str(sig: Option<&VendorSignature>, ctx: &SlotContext) 
         if target_acct.is_empty() || owner != Some(target_acct) {
             return None;
         }
-    }
-    let trimmed = s.raw_signature.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE) {
-        return None;
     }
     Some(trimmed.to_owned())
 }
@@ -1358,7 +1436,7 @@ fn filter_allowed_keys(val: Value, allowed: &[&str]) -> Value {
     Value::Object(out)
 }
 
-fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) -> Value {
+pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) -> Value {
     if depth > 24 {
         return json!({ "type": "object" });
     }
@@ -1527,6 +1605,10 @@ fn build_gemini_tools(
 
     for tool in draft.tools() {
         if let Some(srv_type) = tool.server_tool_type.as_deref() {
+            if srv_type.eq_ignore_ascii_case("image_generation") {
+                // Mapped to `generationConfig.responseModalities` / `imageConfig` in `build_gemini_generation_config`.
+                continue;
+            }
             if srv_type.contains("web_search") || srv_type.contains("google_search") {
                 if !has_google_search_tool(&extra_google_tools) {
                     extra_google_tools.push(json!({ "googleSearch": {} }));
@@ -1626,12 +1708,191 @@ fn build_gemini_tool_config(
     }
 }
 
+enum ResolvedGeminiResponseFormat {
+    JsonObject,
+    JsonSchema {
+        name: Option<String>,
+        description: Option<String>,
+        schema: Value,
+    },
+    Enum {
+        values: Vec<String>,
+    },
+}
+
+fn parse_gemini_mime_response_format(
+    mime: &str,
+    raw_json_schema: Option<&Value>,
+    raw_openapi_schema: Option<&Value>,
+) -> Result<Option<ResolvedGeminiResponseFormat>, BuildError> {
+    let mime_lower = mime.trim().to_ascii_lowercase();
+    if mime_lower.starts_with("application/json") {
+        let schema_opt = if let Some(js) = raw_json_schema.filter(|v| !v.is_null()) {
+            if !js.is_object() {
+                return Err(BuildError::InvalidDraft(
+                    "generationConfig.responseJsonSchema must be a JSON object".to_owned(),
+                ));
+            }
+            Some(gateway_proto::wire::gemini::lower_openapi_schema_types(js))
+        } else if let Some(os) = raw_openapi_schema.filter(|v| !v.is_null()) {
+            if !os.is_object() {
+                return Err(BuildError::InvalidDraft(
+                    "generationConfig.responseSchema must be a JSON object".to_owned(),
+                ));
+            }
+            Some(gateway_proto::wire::gemini::lower_openapi_schema_types(os))
+        } else {
+            None
+        };
+        Ok(Some(match schema_opt {
+            Some(schema) => ResolvedGeminiResponseFormat::JsonSchema {
+                name: None,
+                description: None,
+                schema,
+            },
+            None => ResolvedGeminiResponseFormat::JsonObject,
+        }))
+    } else if mime_lower == "text/x.enum" {
+        let schema_obj = raw_json_schema
+            .filter(|v| !v.is_null())
+            .or_else(|| raw_openapi_schema.filter(|v| !v.is_null()))
+            .and_then(Value::as_object);
+        let values: Vec<String> = schema_obj
+            .and_then(|s| s.get("enum"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if values.is_empty() {
+            return Err(BuildError::InvalidDraft(
+                "generationConfig.responseMimeType text/x.enum requires non-empty string enum values in responseSchema".to_owned(),
+            ));
+        }
+        Ok(Some(ResolvedGeminiResponseFormat::Enum { values }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn resolve_gemini_response_format(
+    draft: &AttemptDraft,
+    normalized_gc: &Map<String, Value>,
+) -> Result<Option<ResolvedGeminiResponseFormat>, BuildError> {
+    if let Some(rf) = draft
+        .params()
+        .response_format
+        .as_ref()
+        .and_then(Value::as_object)
+    {
+        if let Some(ty) = rf.get("type").and_then(Value::as_str).map(str::trim) {
+            match ty.to_ascii_lowercase().as_str() {
+                "text" => return Ok(None),
+                "json_object" => return Ok(Some(ResolvedGeminiResponseFormat::JsonObject)),
+                "json_schema" => {
+                    let inner = rf
+                        .get("json_schema")
+                        .and_then(Value::as_object)
+                        .unwrap_or(rf);
+                    let raw_schema =
+                        inner
+                            .get("schema")
+                            .filter(|v| !v.is_null())
+                            .ok_or_else(|| {
+                                BuildError::InvalidDraft(
+                                    "response_format json_schema requires a 'schema' object"
+                                        .to_owned(),
+                                )
+                            })?;
+                    if !raw_schema.is_object() {
+                        return Err(BuildError::InvalidDraft(
+                            "response_format json_schema.schema must be a JSON object".to_owned(),
+                        ));
+                    }
+                    let schema =
+                        gateway_proto::wire::gemini::lower_openapi_schema_types(raw_schema);
+                    let name = inner
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let description = inner
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    return Ok(Some(ResolvedGeminiResponseFormat::JsonSchema {
+                        name,
+                        description,
+                        schema,
+                    }));
+                }
+                "enum" => {
+                    let values: Vec<String> = rf
+                        .get("values")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if values.is_empty() {
+                        return Err(BuildError::InvalidDraft(
+                            "response_format enum requires non-empty string values".to_owned(),
+                        ));
+                    }
+                    return Ok(Some(ResolvedGeminiResponseFormat::Enum { values }));
+                }
+                _ => {}
+            }
+        }
+        // Backwards compatibility if a caller populated legacy `{ mime_type, schema }`.
+        if let Some(mime) = rf
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return parse_gemini_mime_response_format(mime, None, rf.get("schema"));
+        }
+    }
+
+    if let Some(mime) = normalized_gc
+        .get("responseMimeType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return parse_gemini_mime_response_format(
+            mime,
+            normalized_gc.get("responseJsonSchema"),
+            normalized_gc.get("responseSchema"),
+        );
+    }
+
+    Ok(None)
+}
+
+struct BuiltGeminiGenerationConfig {
+    generation_config: Option<Value>,
+    response_format: Option<Value>,
+    enum_directive: Option<String>,
+}
+
 fn build_gemini_generation_config(
     draft: &AttemptDraft,
     base_model: &str,
     implied_effort: Option<&str>,
     is_crag: bool,
-) -> Option<Value> {
+    is_compact: bool,
+) -> Result<BuiltGeminiGenerationConfig, BuildError> {
     let mut cfg = draft
         .passthrough()
         .gemini_generation_config
@@ -1681,6 +1942,84 @@ fn build_gemini_generation_config(
         }
     }
 
+    let resolved_rf = if is_crag && is_compact {
+        cfg.remove("responseMimeType");
+        cfg.remove("responseSchema");
+        cfg.remove("responseJsonSchema");
+        None
+    } else {
+        resolve_gemini_response_format(draft, &cfg)?
+    };
+    let mut crag_response_format: Option<Value> = None;
+    let mut crag_enum_directive: Option<String> = None;
+    if let Some(rf) = resolved_rf {
+        if is_crag {
+            match rf {
+                ResolvedGeminiResponseFormat::JsonObject => {
+                    crag_response_format = Some(json!({ "type": "json_object" }));
+                }
+                ResolvedGeminiResponseFormat::JsonSchema {
+                    name,
+                    description,
+                    schema,
+                } => {
+                    let mut inner = Map::new();
+                    if let Some(n) = name {
+                        inner.insert("name".to_owned(), Value::String(n));
+                    }
+                    if let Some(d) = description {
+                        inner.insert("description".to_owned(), Value::String(d));
+                    }
+                    inner.insert("schema".to_owned(), schema);
+                    crag_response_format = Some(json!({
+                        "type": "json_schema",
+                        "json_schema": Value::Object(inner),
+                    }));
+                }
+                ResolvedGeminiResponseFormat::Enum { values } => {
+                    crag_enum_directive = Some(format!(
+                        "Respond with exactly one of the following values, without quotes, Markdown code fences or any other text:\n{}",
+                        values.join("\n")
+                    ));
+                    // Strip enum MIME/schema from `generationConfig` on CRAGGemini so upgraded
+                    // kernels that also parse `generationConfig.responseMimeType == "text/x.enum"`
+                    // do not append a duplicate enum directive into Layer ② `static_system`.
+                    cfg.remove("responseMimeType");
+                    cfg.remove("responseSchema");
+                    cfg.remove("responseJsonSchema");
+                }
+            }
+        } else if !cfg.contains_key("responseMimeType") {
+            match rf {
+                ResolvedGeminiResponseFormat::JsonObject => {
+                    cfg.insert(
+                        "responseMimeType".to_owned(),
+                        Value::String("application/json".to_owned()),
+                    );
+                }
+                ResolvedGeminiResponseFormat::JsonSchema { schema, .. } => {
+                    cfg.insert(
+                        "responseMimeType".to_owned(),
+                        Value::String("application/json".to_owned()),
+                    );
+                    cfg.insert("responseJsonSchema".to_owned(), schema);
+                }
+                ResolvedGeminiResponseFormat::Enum { values } => {
+                    cfg.insert(
+                        "responseMimeType".to_owned(),
+                        Value::String("text/x.enum".to_owned()),
+                    );
+                    cfg.insert(
+                        "responseSchema".to_owned(),
+                        json!({ "type": "STRING", "enum": values }),
+                    );
+                }
+            }
+        }
+    }
+
+    apply_openai_image_generation_tool_to_config(draft, &mut cfg);
+
     if is_crag {
         sanitize_crag_image_generation_fields(&mut cfg);
     }
@@ -1691,10 +2030,13 @@ fn build_gemini_generation_config(
     let lower_model = base_model.to_ascii_lowercase();
     let is_non_thinking_model = is_non_thinking_gemini_model(&lower_model);
 
-    if !is_non_thinking_model {
+    if !(is_non_thinking_model || (is_crag && is_compact)) {
         let is_google_gemini = lower_model.starts_with("gemini-");
         let is_gen3_or_newer =
             lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4");
+        let is_partner_crag = is_crag && !is_google_gemini;
+        let use_thinking_level = is_gen3_or_newer || is_partner_crag;
+        let supports_xhigh = lower_model.starts_with("gemini-4") || is_partner_crag;
         let is_flash = lower_model.contains("flash");
         let effort_hint = params
             .effort
@@ -1706,49 +2048,72 @@ fn build_gemini_generation_config(
             &params.thinking,
             effort_hint,
             is_google_gemini,
-            is_gen3_or_newer,
+            use_thinking_level,
+            is_partner_crag,
+            supports_xhigh,
             is_flash,
         ) {
             cfg.insert("thinkingConfig".to_owned(), thinking_cfg);
         }
     }
 
-    (!cfg.is_empty()).then_some(Value::Object(cfg))
+    Ok(BuiltGeminiGenerationConfig {
+        generation_config: (!cfg.is_empty()).then_some(Value::Object(cfg)),
+        response_format: crag_response_format,
+        enum_directive: crag_enum_directive,
+    })
 }
 
 fn resolve_thinking_config(
     mode: &ThinkingMode,
     effort_hint: Option<&str>,
     is_google_gemini: bool,
-    is_gen3_or_newer: bool,
+    use_thinking_level: bool,
+    allow_none_level: bool,
+    supports_xhigh: bool,
     is_flash: bool,
 ) -> Option<Value> {
-    if is_gen3_or_newer {
-        // Gemini 3.x / 4.x uses `thinkingLevel` (never `thinkingBudget`).
+    if use_thinking_level {
+        // Gemini 3.x / 4.x and non-Google partner models on CRAGGemini use `thinkingLevel`
+        // (never `thinkingBudget`, which partner models ignore).
         // Semantic `auto` (missing or invalid thinking param) defaults to `"medium"` (`DEFAULT_GEMINI_EFFORT`).
+        let disabled_level = if allow_none_level { "none" } else { "low" };
         match mode {
             ThinkingMode::Disabled => Some(json!({
-                "thinkingLevel": "low",
+                "thinkingLevel": disabled_level,
                 "includeThoughts": false
             })),
-            ThinkingMode::Level { level } => {
-                Some(gemini3_thinking_config_for_effort(level, is_flash, true))
-            }
+            ThinkingMode::Level { level } => Some(gemini3_thinking_config_for_effort(
+                level,
+                is_flash,
+                supports_xhigh,
+                allow_none_level,
+                true,
+            )),
             ThinkingMode::Enabled {
                 budget_tokens,
                 display,
             } => {
                 if budget_tokens == &Some(0) {
-                    return Some(json!({ "thinkingLevel": "low", "includeThoughts": false }));
+                    return Some(json!({
+                        "thinkingLevel": disabled_level,
+                        "includeThoughts": false
+                    }));
                 }
                 let inc = display.as_deref() != Some("omitted");
                 match budget_tokens {
                     Some(b) => Some(json!({
-                        "thinkingLevel": gemini3_level_from_budget(*b, is_flash),
+                        "thinkingLevel": gemini3_level_from_budget(*b, is_flash, supports_xhigh),
                         "includeThoughts": inc
                     })),
                     None => match effort_hint {
-                        Some(eff) => Some(gemini3_thinking_config_for_effort(eff, is_flash, inc)),
+                        Some(eff) => Some(gemini3_thinking_config_for_effort(
+                            eff,
+                            is_flash,
+                            supports_xhigh,
+                            allow_none_level,
+                            inc,
+                        )),
                         None => Some(json!({
                             "thinkingLevel": "medium",
                             "includeThoughts": inc
@@ -1759,7 +2124,13 @@ fn resolve_thinking_config(
             ThinkingMode::Adaptive { display } => {
                 let inc = display.as_deref() != Some("omitted");
                 match effort_hint {
-                    Some(eff) => Some(gemini3_thinking_config_for_effort(eff, is_flash, inc)),
+                    Some(eff) => Some(gemini3_thinking_config_for_effort(
+                        eff,
+                        is_flash,
+                        supports_xhigh,
+                        allow_none_level,
+                        inc,
+                    )),
                     None => Some(json!({
                         "thinkingLevel": "medium",
                         "includeThoughts": inc
@@ -1767,7 +2138,13 @@ fn resolve_thinking_config(
                 }
             }
             ThinkingMode::Unspecified => match effort_hint {
-                Some(eff) => Some(gemini3_thinking_config_for_effort(eff, is_flash, true)),
+                Some(eff) => Some(gemini3_thinking_config_for_effort(
+                    eff,
+                    is_flash,
+                    supports_xhigh,
+                    allow_none_level,
+                    true,
+                )),
                 None if is_google_gemini => Some(json!({
                     "thinkingLevel": "medium",
                     "includeThoughts": true
@@ -1828,22 +2205,30 @@ fn resolve_thinking_config(
     }
 }
 
-fn gemini3_level_from_budget(budget: u32, is_flash: bool) -> &'static str {
+fn gemini3_level_from_budget(budget: u32, is_flash: bool, supports_xhigh: bool) -> &'static str {
     if budget <= 1_024 {
         if is_flash { "minimal" } else { "low" }
     } else if budget <= 4_096 {
         "low"
     } else if budget <= 8_192 {
         "medium"
+    } else if supports_xhigh && budget > 24_576 {
+        "xhigh"
     } else {
         "high"
     }
 }
 
-fn gemini3_thinking_config_for_effort(raw: &str, is_flash: bool, include_thoughts: bool) -> Value {
+fn gemini3_thinking_config_for_effort(
+    raw: &str,
+    is_flash: bool,
+    supports_xhigh: bool,
+    allow_none_level: bool,
+    include_thoughts: bool,
+) -> Value {
     match classify_gemini_effort(raw) {
         GeminiEffortSignal::Disabled => json!({
-            "thinkingLevel": "low",
+            "thinkingLevel": if allow_none_level { "none" } else { "low" },
             "includeThoughts": false
         }),
         GeminiEffortSignal::Auto => json!({
@@ -1851,11 +2236,11 @@ fn gemini3_thinking_config_for_effort(raw: &str, is_flash: bool, include_thought
             "includeThoughts": include_thoughts
         }),
         GeminiEffortSignal::Level(lvl) => json!({
-            "thinkingLevel": normalize_gemini3_level(lvl, is_flash),
+            "thinkingLevel": normalize_gemini3_level(lvl, is_flash, supports_xhigh),
             "includeThoughts": include_thoughts
         }),
         GeminiEffortSignal::Budget(b) => json!({
-            "thinkingLevel": gemini3_level_from_budget(b, is_flash),
+            "thinkingLevel": gemini3_level_from_budget(b, is_flash, supports_xhigh),
             "includeThoughts": include_thoughts
         }),
     }
@@ -1885,7 +2270,7 @@ fn gemini25_thinking_config_for_effort(raw: &str, include_thoughts: bool) -> Val
     }
 }
 
-fn normalize_gemini3_level(raw: &str, is_flash: bool) -> &'static str {
+fn normalize_gemini3_level(raw: &str, is_flash: bool, supports_xhigh: bool) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "minimal" | "min" => {
             if is_flash {
@@ -1896,7 +2281,14 @@ fn normalize_gemini3_level(raw: &str, is_flash: bool) -> &'static str {
         }
         "low" => "low",
         "medium" | "med" | "auto" | "adaptive" => "medium",
-        "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" | "high" => "high",
+        "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" => {
+            if supports_xhigh {
+                "xhigh"
+            } else {
+                "high"
+            }
+        }
+        "high" => "high",
         _ => "medium",
     }
 }
@@ -1910,6 +2302,65 @@ fn effort_to_gemini25_budget(raw: &str) -> u32 {
         "high" => 16_384,
         "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" => 24_576,
         _ => 8_192,
+    }
+}
+
+fn image_config_from_openai_size_quality(
+    size: Option<&str>,
+    quality: Option<&str>,
+) -> Option<Map<String, Value>> {
+    let mut cfg = Map::new();
+    if let Some(raw_size) = size.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw_size.to_ascii_lowercase();
+        let ratio = match lower.as_str() {
+            "1024x1024" | "512x512" | "1:1" => Some("1:1"),
+            "1536x1024" | "3:2" => Some("3:2"),
+            "1024x1536" | "2:3" => Some("2:3"),
+            "1792x1024" | "16:9" => Some("16:9"),
+            "1024x1792" | "9:16" => Some("9:16"),
+            _ if VALID_CRAG_ASPECT_RATIOS.contains(&raw_size) => Some(raw_size),
+            _ => None,
+        };
+        if let Some(r) = ratio {
+            cfg.insert("aspectRatio".to_owned(), Value::String(r.to_owned()));
+        }
+    }
+    if let Some(raw_quality) = quality.map(str::trim).filter(|s| !s.is_empty()) {
+        let img_size = match raw_quality.to_ascii_lowercase().as_str() {
+            "low" | "1k" => Some("1K"),
+            "medium" | "standard" | "2k" => Some("2K"),
+            "high" | "hd" | "4k" => Some("4K"),
+            _ => None,
+        };
+        if let Some(sz) = img_size {
+            cfg.insert("imageSize".to_owned(), Value::String(sz.to_owned()));
+        }
+    }
+    (!cfg.is_empty()).then_some(cfg)
+}
+
+fn apply_openai_image_generation_tool_to_config(
+    draft: &AttemptDraft,
+    cfg: &mut Map<String, Value>,
+) {
+    let Some(ig_tool) = draft.tools().iter().find(|t| {
+        t.server_tool_type
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("image_generation"))
+    }) else {
+        return;
+    };
+    if !cfg.contains_key("responseModalities") && !cfg.contains_key("response_modalities") {
+        cfg.insert("responseModalities".to_owned(), json!(["TEXT", "IMAGE"]));
+    }
+    if !cfg.contains_key("imageConfig") && !cfg.contains_key("image_config") {
+        if let Some(spec) = ig_tool.raw_server_spec.as_ref().and_then(Value::as_object) {
+            let size = spec.get("size").and_then(Value::as_str);
+            let quality = spec.get("quality").and_then(Value::as_str);
+            if let Some(img_cfg) = image_config_from_openai_size_quality(size, quality) {
+                cfg.insert("imageConfig".to_owned(), Value::Object(img_cfg));
+            }
+        }
     }
 }
 
@@ -2194,6 +2645,189 @@ fn measure_acp_prompt_text_bytes(payload: &GeminiNativePayload) -> usize {
     total
 }
 
+fn floor_char_boundary_utf8(s: &str, idx: usize) -> usize {
+    let mut end = idx.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn ceil_char_boundary_utf8(s: &str, idx: usize) -> usize {
+    let mut start = idx.min(s.len());
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+fn truncate_utf8_keep_head_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let worst_marker = format!(
+        "\n[... omitted {} bytes during compaction ...]\n",
+        text.len()
+    );
+    if max_bytes <= worst_marker.len() {
+        return text[..floor_char_boundary_utf8(text, max_bytes)].to_owned();
+    }
+    let budget = max_bytes - worst_marker.len();
+    let head_budget = (budget * 2) / 5;
+    let tail_budget = budget - head_budget;
+    let head_end = floor_char_boundary_utf8(text, head_budget);
+    let tail_start =
+        ceil_char_boundary_utf8(text, text.len().saturating_sub(tail_budget)).max(head_end);
+    let omitted = tail_start.saturating_sub(head_end);
+    let marker = format!("\n[... omitted {omitted} bytes during compaction ...]\n");
+    let mut out = String::with_capacity(head_end + marker.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&text[tail_start..]);
+    debug_assert!(out.len() <= max_bytes);
+    out
+}
+
+fn trim_compact_gemini_payload_to_fit(
+    payload: &mut GeminiNativePayload,
+    effective_limit: usize,
+    overflow_policy: AcpPromptOverflowPolicy,
+) {
+    let exceeds = |p: &GeminiNativePayload| -> bool {
+        let max_turn = measure_max_user_turn_text_bytes(p);
+        let total = measure_acp_prompt_text_bytes(p);
+        match overflow_policy {
+            AcpPromptOverflowPolicy::Reject => total.max(max_turn) > effective_limit,
+            AcpPromptOverflowPolicy::Truncate => max_turn > effective_limit,
+        }
+    };
+
+    // 1. Shed oversized system instruction text parts first (> 8 KiB)
+    if exceeds(payload) {
+        if let Some(sys) = payload.system_instruction.as_mut() {
+            if let Some(parts) = sys.get_mut("parts").and_then(Value::as_array_mut) {
+                for p in parts.iter_mut() {
+                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                        if t.len() > 8_192 {
+                            p["text"] = Value::String(truncate_utf8_keep_head_tail(t, 8_192));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Drop older middle turns while keeping opening turn (index 0) and trailing compact turn(s)
+    if exceeds(payload) && payload.contents.len() > 2 {
+        let mut dropped_any = false;
+        while exceeds(payload) && payload.contents.len() > 2 {
+            payload.contents.remove(1);
+            dropped_any = true;
+        }
+        if dropped_any {
+            if let Some(first_parts) = payload
+                .contents
+                .first_mut()
+                .and_then(|c| c.get_mut("parts"))
+                .and_then(Value::as_array_mut)
+            {
+                first_parts.push(json!({
+                    "text": "[... older middle conversation turns omitted during compaction ...]"
+                }));
+            }
+        }
+    }
+
+    // 3. Ensure every individual user turn fits `effective_limit` via UTF-8 head+tail trimming
+    for turn in &mut payload.contents {
+        let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let text_indices: Vec<usize> = parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                (p.get("thought").and_then(Value::as_bool) != Some(true)
+                    && p.get("text").and_then(Value::as_str).is_some())
+                .then_some(i)
+            })
+            .collect();
+        if text_indices.is_empty() {
+            continue;
+        }
+        let sep_bytes = text_indices.len().saturating_sub(1);
+        let turn_text_bytes: usize = text_indices
+            .iter()
+            .map(|&i| parts[i]["text"].as_str().map_or(0, str::len))
+            .sum::<usize>()
+            + sep_bytes;
+        if turn_text_bytes > effective_limit {
+            let per_part_cap = effective_limit
+                .saturating_sub(sep_bytes)
+                .checked_div(text_indices.len())
+                .unwrap_or(0);
+            for &i in &text_indices {
+                if let Some(t) = parts[i].get("text").and_then(Value::as_str) {
+                    if t.len() > per_part_cap {
+                        parts[i]["text"] =
+                            Value::String(truncate_utf8_keep_head_tail(t, per_part_cap));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Final total-bytes guard for `Reject` policy (including system_instruction + functionResponse)
+    for _ in 0..3 {
+        if !exceeds(payload) {
+            break;
+        }
+        let total = measure_acp_prompt_text_bytes(payload);
+        if total <= effective_limit {
+            break;
+        }
+        let ratio = ((effective_limit as f64 / total as f64) * 0.80).clamp(0.10, 0.85);
+        if let Some(sys) = payload.system_instruction.as_mut() {
+            if let Some(parts) = sys.get_mut("parts").and_then(Value::as_array_mut) {
+                for p in parts.iter_mut() {
+                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                        let cap = ((t.len() as f64 * ratio) as usize).max(128).min(t.len());
+                        if t.len() > cap {
+                            p["text"] = Value::String(truncate_utf8_keep_head_tail(t, cap));
+                        }
+                    }
+                }
+            }
+        }
+        for turn in &mut payload.contents {
+            let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for p in parts.iter_mut() {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    let cap = ((t.len() as f64 * ratio) as usize).max(128).min(t.len());
+                    if t.len() > cap {
+                        p["text"] = Value::String(truncate_utf8_keep_head_tail(t, cap));
+                    }
+                } else if let Some(fr) = p.get("functionResponse") {
+                    let serialized = fr.to_string();
+                    let cap = ((serialized.len() as f64 * ratio) as usize)
+                        .max(128)
+                        .min(serialized.len());
+                    if serialized.len() > cap {
+                        *p = json!({
+                            "text": truncate_utf8_keep_head_tail(&serialized, cap)
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Upstream Event Decoder (`GeminiUpstreamEventDecoder`)
 // ============================================================================
@@ -2240,6 +2874,7 @@ pub struct GeminiUpstreamEventDecoder {
     cum_candidates_tokens: u64,
     cum_thoughts_tokens: u64,
     cum_cached_tokens: u64,
+    cum_cache_creation_tokens: u64,
     cum_total_tokens: u64,
     provider_result_meta: GeminiProviderResultMeta,
     observed_tool_calls: Vec<GeminiObservedToolCall>,
@@ -2516,12 +3151,10 @@ impl GeminiUpstreamEventDecoder {
             if let Some(obj) = chunk.as_object() {
                 self.merge_provider_result_object(obj);
             }
-            if let Some(usage_obj) = chunk
-                .get("usageMetadata")
-                .or_else(|| chunk.get("usage"))
-                .and_then(Value::as_object)
-            {
+            if let Some(usage_obj) = chunk.get("usageMetadata").and_then(Value::as_object) {
                 self.emit_normalized_usage(usage_obj, out);
+            } else if let Some(usage_obj) = chunk.get("usage").and_then(Value::as_object) {
+                self.emit_provider_result_usage(usage_obj, out);
             }
             return Ok(());
         }
@@ -2684,6 +3317,27 @@ impl GeminiUpstreamEventDecoder {
             self.active_thinking_idx = None;
             self.active_text_idx = None;
 
+            let sig = sig.or_else(|| {
+                fc.get("thoughtSignature")
+                    .or_else(|| fc.get("thought_signature"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE)
+                            && !gateway_proto::wire::gemini::is_mock_thought_signature(s)
+                    })
+                    .map(|s| {
+                        if let Some(ref acct) = self.origin_account_id {
+                            gateway_proto::wire::gemini::record_gemini_signature_owner(
+                                s,
+                                acct.as_str(),
+                            );
+                        }
+                        VendorSignature::new(VendorProto::Gemini, self.origin_account_id.clone(), s)
+                    })
+            });
+
             let raw_name = fc
                 .get("name")
                 .and_then(Value::as_str)
@@ -2738,6 +3392,7 @@ impl GeminiUpstreamEventDecoder {
                 call_id: call_id.clone(),
                 name: clean_name,
                 signature: sig,
+                is_custom: false,
             });
             out.push(FlatStreamEvent::ToolCallArgsDelta {
                 index: idx,
@@ -2878,11 +3533,11 @@ impl GeminiUpstreamEventDecoder {
                 .unwrap_or(0)
         };
 
-        let prompt = read_u64(&["promptTokenCount", "input_tokens"]);
-        let candidates = read_u64(&["candidatesTokenCount", "output_tokens"]);
+        let prompt = read_u64(&["promptTokenCount"]);
+        let candidates = read_u64(&["candidatesTokenCount"]);
         let thoughts = read_u64(&["thoughtsTokenCount", "reasoning_tokens", "thinking_tokens"]);
-        let cached = read_u64(&["cachedContentTokenCount", "cache_read_input_tokens"]);
-        let total = read_u64(&["totalTokenCount", "total_tokens"]);
+        let cached = read_u64(&["cachedContentTokenCount"]);
+        let total = read_u64(&["totalTokenCount"]);
 
         if prompt > 0 {
             self.cum_prompt_tokens = self.cum_prompt_tokens.max(prompt);
@@ -2900,6 +3555,65 @@ impl GeminiUpstreamEventDecoder {
             self.cum_total_tokens = self.cum_total_tokens.max(total);
         }
 
+        self.emit_cumulative_usage(out);
+    }
+
+    /// Normalizes CRAGGemini `event: kin_provider_result` `usage` payloads into the decoder's
+    /// cumulative Gemini coordinates without double-counting thinking tokens or double-subtracting
+    /// cached input tokens:
+    /// - `input_tokens` is UNCACHED input (`promptTokenCount - cachedContentTokenCount`)
+    /// - `output_tokens` is TOTAL output INCLUDING thoughts (`candidatesTokenCount + thoughtsTokenCount`)
+    /// - `thinking_tokens` / `reasoning_tokens` is the thinking subset already included in `output_tokens`
+    fn emit_provider_result_usage(
+        &mut self,
+        usage_obj: &Map<String, Value>,
+        out: &mut Vec<FlatStreamEvent>,
+    ) {
+        if usage_obj.contains_key("promptTokenCount")
+            || usage_obj.contains_key("candidatesTokenCount")
+        {
+            self.emit_normalized_usage(usage_obj, out);
+            return;
+        }
+
+        let read_u64 = |keys: &[&str]| -> u64 {
+            keys.iter()
+                .find_map(|k| usage_obj.get(*k).and_then(Value::as_u64))
+                .unwrap_or(0)
+        };
+
+        let input_uncached = read_u64(&["input_tokens"]);
+        let cached = read_u64(&["cache_read_input_tokens", "cachedContentTokenCount"]);
+        let cache_creation = read_u64(&["cache_creation_input_tokens"]);
+        let output_total = read_u64(&["output_tokens"]);
+        let thoughts = read_u64(&["thinking_tokens", "reasoning_tokens", "thoughtsTokenCount"]);
+        let total = read_u64(&["total_tokens", "totalTokenCount"]);
+
+        let prompt_incl_cache = input_uncached.saturating_add(cached);
+        if prompt_incl_cache > 0 {
+            self.cum_prompt_tokens = self.cum_prompt_tokens.max(prompt_incl_cache);
+        }
+        if cached > 0 {
+            self.cum_cached_tokens = self.cum_cached_tokens.max(cached);
+        }
+        if cache_creation > 0 {
+            self.cum_cache_creation_tokens = self.cum_cache_creation_tokens.max(cache_creation);
+        }
+        if thoughts > 0 {
+            self.cum_thoughts_tokens = self.cum_thoughts_tokens.max(thoughts);
+        }
+        let candidates = output_total.saturating_sub(self.cum_thoughts_tokens);
+        if candidates > 0 {
+            self.cum_candidates_tokens = self.cum_candidates_tokens.max(candidates);
+        }
+        if total > 0 {
+            self.cum_total_tokens = self.cum_total_tokens.max(total);
+        }
+
+        self.emit_cumulative_usage(out);
+    }
+
+    fn emit_cumulative_usage(&self, out: &mut Vec<FlatStreamEvent>) {
         let output_tokens = self.cum_candidates_tokens + self.cum_thoughts_tokens;
         let prompt_raw = if self.cum_prompt_tokens > 0 {
             self.cum_prompt_tokens
@@ -2916,7 +3630,8 @@ impl GeminiUpstreamEventDecoder {
             input_tokens: Some(input_tokens),
             output_tokens: Some(output_tokens),
             cache_read_input_tokens: (effective_cached > 0).then_some(effective_cached),
-            cache_creation_input_tokens: None,
+            cache_creation_input_tokens: (self.cum_cache_creation_tokens > 0)
+                .then_some(self.cum_cache_creation_tokens),
             cache_creation_5m_tokens: None,
             cache_creation_1h_tokens: None,
             reasoning_tokens: (self.cum_thoughts_tokens > 0).then_some(self.cum_thoughts_tokens),
@@ -3521,6 +4236,46 @@ mod tests {
                 && gem_sse.contains("\"candidatesTokenCount\":25")
                 && gem_sse.contains("\"thoughtsTokenCount\":15"),
             "GeminiStreamEncoder must encode trailing Gemini usageMetadata: {gem_sse}"
+        );
+
+        // 4. Zero-thought pure-text Gemini response carrying `thoughtSignature` decoded through
+        //    `GeminiUpstreamEventDecoder` -> `AnthropicStreamEncoder` must end with `text` and NOT
+        //    append a trailing empty `thinking` block (#4159).
+        let mut zt_dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-2")),
+            "gemini-3-pro",
+        );
+        let mut zt_events = Vec::new();
+        zt_dec
+            .decode_chunk(
+                None,
+                r#"{"responseId":"resp_zt_4159","modelVersion":"gemini-3-pro","candidates":[{"content":{"role":"model","parts":[{"text":"44","thoughtSignature":"CiQBIx_real_gemini_zero_thought_sig_4159"}]},"finishReason":"STOP"}]}"#,
+                &mut zt_events,
+            )
+            .unwrap();
+        zt_dec.finish(&mut zt_events).unwrap();
+        assert!(
+            zt_events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::TextSignature { .. })),
+            "GeminiUpstreamEventDecoder must emit TextSignature for zero-thought signed text part"
+        );
+        let mut zt_anth_enc = AnthropicStreamEncoder::new();
+        let mut zt_anth_out = BytesMut::new();
+        for ev in zt_events {
+            zt_anth_enc.encode(ev, &mut zt_anth_out).unwrap();
+        }
+        zt_anth_enc.finish(&mut zt_anth_out).unwrap();
+        let zt_anth_sse = std::str::from_utf8(&zt_anth_out).unwrap();
+        assert!(
+            zt_anth_sse.contains("\"type\":\"text_delta\",\"text\":\"44\"")
+                || zt_anth_sse.contains("\"text\":\"44\",\"type\":\"text_delta\""),
+            "Anthropic SSE must contain text_delta 44: {zt_anth_sse}"
+        );
+        assert!(
+            !zt_anth_sse.contains("\"type\":\"thinking\"")
+                && !zt_anth_sse.contains("\"type\":\"signature_delta\""),
+            "Zero-thought pure-text Gemini->Anthropic SSE must not append a trailing empty thinking block: {zt_anth_sse}"
         );
     }
 
@@ -5229,5 +5984,615 @@ mod tests {
                 .is_none(),
             "non-thinking model must omit thinkingConfig"
         );
+    }
+
+    #[test]
+    fn gemini_crag_forwards_structured_outputs_across_all_protocols() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+        use gateway_proto::wire::gemini::GeminiWireParser;
+        use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let headers = HeaderMap::new();
+        let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-crag-schema");
+        let direct_ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Gemini),
+            "slot-direct-schema",
+        );
+
+        // 1. Exact customer Gemini request with `responseMimeType` + OpenAPI uppercase `responseSchema`
+        let gemini_req_bytes = serde_json::to_vec(&json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{ "text": "给出 3 个常见 HTTP 状态码（200、429、503）的简短中文含义和是否应重试。" }]
+                }
+            ],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "items": {
+                            "type": "ARRAY",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "code": { "type": "INTEGER" },
+                                    "meaning": { "type": "STRING" },
+                                    "retryable": { "type": "BOOLEAN" }
+                                },
+                                "required": ["code", "meaning", "retryable"]
+                            }
+                        }
+                    },
+                    "required": ["items"]
+                },
+                "thinkingConfig": {
+                    "includeThoughts": true,
+                    "thinkingLevel": "HIGH"
+                }
+            }
+        }))
+        .unwrap();
+        let mut gem_req = GeminiWireParser::default()
+            .parse_normalized(&gemini_req_bytes, &headers)
+            .unwrap();
+        gem_req.facts.requested_model = "gemini-4-neon".to_owned();
+        gem_req.after_parse();
+        let gem_draft = AttemptDraft::from_shared(Arc::new(gem_req));
+
+        let crag_out = GeminiNativeBuilder::default()
+            .fill(&gem_draft, &crag_ctx)
+            .unwrap();
+        let crag_body = &crag_out.transport_envelope.as_ref().unwrap()["body"];
+        let rf = &crag_body["response_format"];
+        assert_eq!(rf["type"], "json_schema");
+        assert_eq!(rf["json_schema"]["schema"]["type"], "object");
+        assert_eq!(
+            rf["json_schema"]["schema"]["properties"]["items"]["type"],
+            "array"
+        );
+        assert_eq!(
+            rf["json_schema"]["schema"]["properties"]["items"]["items"]["properties"]["code"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            crag_body["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "high", "includeThoughts": true })
+        );
+
+        // Direct Gemini API must NOT emit non-Gemini top-level `response_format`
+        let direct_out = GeminiNativeBuilder::default()
+            .fill(&gem_draft, &direct_ctx)
+            .unwrap();
+        assert!(direct_out.payload.response_format.is_none());
+        assert_eq!(
+            direct_out.payload.generation_config.as_ref().unwrap()["responseMimeType"],
+            "application/json"
+        );
+
+        // 2. OpenAI Chat, OpenAI Responses, and Anthropic structured outputs -> GeminiCrag & GeminiDirect
+        let cross_cases = [
+            (
+                "openai-chat-schema",
+                OpenAiChatWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-neon",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "response_format": {
+                                "type": "json_schema",
+                                "json_schema": {
+                                    "name": "status_list",
+                                    "description": "HTTP codes",
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": { "code": { "type": "integer" } },
+                                        "required": ["code"]
+                                    }
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "openai-responses-schema",
+                OpenAiResponsesWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-neon",
+                            "input": "hi",
+                            "text": {
+                                "format": {
+                                    "type": "json_schema",
+                                    "name": "status_list",
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": { "code": { "type": "integer" } },
+                                        "required": ["code"]
+                                    }
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "anthropic-output-config",
+                AnthropicWireParser
+                    .parse_normalized(
+                        &serde_json::to_vec(&json!({
+                            "model": "gemini-4-neon",
+                            "max_tokens": 256,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "output_config": {
+                                "format": {
+                                    "type": "json_schema",
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": { "code": { "type": "integer" } },
+                                        "required": ["code"]
+                                    }
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                        &headers,
+                    )
+                    .unwrap(),
+            ),
+        ];
+        for (label, req) in cross_cases {
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let c_out = GeminiNativeBuilder::default()
+                .fill(&draft, &crag_ctx)
+                .unwrap();
+            let c_rf = &c_out.transport_envelope.as_ref().unwrap()["body"]["response_format"];
+            assert_eq!(
+                c_rf["type"], "json_schema",
+                "{label} must emit top-level response_format on GeminiCrag"
+            );
+            assert_eq!(
+                c_rf["json_schema"]["schema"]["properties"]["code"]["type"], "integer",
+                "{label} must preserve schema on GeminiCrag"
+            );
+
+            let d_out = GeminiNativeBuilder::default()
+                .fill(&draft, &direct_ctx)
+                .unwrap();
+            assert!(
+                d_out.payload.response_format.is_none(),
+                "{label} must not emit top-level response_format on GeminiDirect"
+            );
+            let d_gc = d_out.payload.generation_config.as_ref().unwrap();
+            assert_eq!(d_gc["responseMimeType"], "application/json", "{label}");
+            assert_eq!(
+                d_gc["responseJsonSchema"]["properties"]["code"]["type"], "integer",
+                "{label}"
+            );
+        }
+
+        // 3. Gemini `text/x.enum` -> injected into systemInstruction and stripped from generationConfig on CRAG
+        let enum_bytes = serde_json::to_vec(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "classify"}]}],
+            "generationConfig": {
+                "responseMimeType": "text/x.enum",
+                "responseSchema": { "type": "STRING", "enum": ["OK", "RETRY", "FAIL"] }
+            }
+        }))
+        .unwrap();
+        let mut enum_req = GeminiWireParser::default()
+            .parse_normalized(&enum_bytes, &headers)
+            .unwrap();
+        enum_req.facts.requested_model = "gemini-4-neon".to_owned();
+        enum_req.after_parse();
+        let enum_out = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(enum_req)), &crag_ctx)
+            .unwrap();
+        let enum_body = &enum_out.transport_envelope.as_ref().unwrap()["body"];
+        assert!(enum_body.get("response_format").is_none());
+        let sys_text = enum_body["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(sys_text.contains("OK\nRETRY\nFAIL"));
+        assert!(
+            enum_body["generationConfig"]
+                .get("responseMimeType")
+                .is_none(),
+            "enum responseMimeType must be stripped on CRAG to avoid duplicate injection"
+        );
+    }
+
+    #[test]
+    fn kin_provider_result_usage_does_not_double_count_thoughts_or_cached_input() {
+        use bytes::BytesMut;
+        use gateway_proto::wire::ClientStreamEncoder;
+        use gateway_proto::wire::gemini::GeminiStreamEncoder;
+
+        // 1. Exact customer Case A: usageMetadata (4646 / 34 / 226) + kin_provider_result
+        //    (input_tokens=4646 uncached, output_tokens=260 total incl. 226 thoughts).
+        let mut dec_a = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut events_a = Vec::new();
+        dec_a
+            .decode_chunk(
+                None,
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"thinking...","thought":true},{"text":"{\"items\":[]}"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4646,"cachedContentTokenCount":0,"candidatesTokenCount":34,"thoughtsTokenCount":226,"totalTokenCount":4906}}"#,
+                &mut events_a,
+            )
+            .unwrap();
+        dec_a
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"cs_a1","usage":{"input_tokens":4646,"output_tokens":260,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"thinking_tokens":226}}"#,
+                &mut events_a,
+            )
+            .unwrap();
+        dec_a.finish(&mut events_a).unwrap();
+
+        let last_usage_a = events_a
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .expect("expected Usage event");
+        assert_eq!(last_usage_a.input_tokens, Some(4646));
+        assert_eq!(
+            last_usage_a.output_tokens,
+            Some(260),
+            "output_tokens must remain 260 (34 visible + 226 thoughts), NOT 486"
+        );
+        assert_eq!(last_usage_a.reasoning_tokens, Some(226));
+
+        // Verify downstream Gemini JSON `usageMetadata` matches native Google accounting!
+        let mut enc_a = GeminiStreamEncoder::new(true);
+        let mut sse_a = BytesMut::new();
+        for ev in &events_a {
+            enc_a.encode(ev.clone(), &mut sse_a).unwrap();
+        }
+        enc_a.finish(&mut sse_a).unwrap();
+        let sse_text_a = std::str::from_utf8(&sse_a).unwrap();
+        let last_usage_meta_a: Value = sse_text_a
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter_map(|v| v.get("usageMetadata").cloned())
+            .next_back()
+            .expect("expected encoded Gemini usageMetadata");
+        assert_eq!(last_usage_meta_a["promptTokenCount"], 4646);
+        assert_eq!(
+            last_usage_meta_a["candidatesTokenCount"], 34,
+            "candidatesTokenCount must exclude thoughtsTokenCount (34, NOT 260)"
+        );
+        assert_eq!(last_usage_meta_a["thoughtsTokenCount"], 226);
+        assert_eq!(
+            last_usage_meta_a["totalTokenCount"], 4906,
+            "totalTokenCount must be 4646 + 34 + 226 = 4906, NOT 5132"
+        );
+
+        // 2. Exact customer Case B: 4921 prompt, 30 visible, 92 thoughts -> total 5043 (NOT 5135)
+        let mut dec_b = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut events_b = Vec::new();
+        dec_b
+            .decode_chunk(
+                None,
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"总 QPS：547"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4921,"candidatesTokenCount":30,"thoughtsTokenCount":92,"totalTokenCount":5043}}"#,
+                &mut events_b,
+            )
+            .unwrap();
+        dec_b
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"cs_b1","usage":{"input_tokens":4921,"output_tokens":122,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"thinking_tokens":92}}"#,
+                &mut events_b,
+            )
+            .unwrap();
+        dec_b.finish(&mut events_b).unwrap();
+        let last_usage_b = events_b
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(last_usage_b.input_tokens, Some(4921));
+        assert_eq!(last_usage_b.output_tokens, Some(122));
+        assert_eq!(last_usage_b.reasoning_tokens, Some(92));
+
+        // 3. Standalone `kin_provider_result` with cached input: `input_tokens` is ALREADY uncached,
+        //    so `cache_read_input_tokens` must NOT be subtracted a second time.
+        let mut dec_c = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut events_c = Vec::new();
+        dec_c
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"cs_c1","usage":{"input_tokens":1646,"output_tokens":260,"cache_read_input_tokens":3000,"cache_creation_input_tokens":0,"thinking_tokens":226}}"#,
+                &mut events_c,
+            )
+            .unwrap();
+        let last_usage_c = events_c
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            last_usage_c.input_tokens,
+            Some(1646),
+            "uncached input_tokens must remain 1646, NOT saturate to 0"
+        );
+        assert_eq!(last_usage_c.cache_read_input_tokens, Some(3000));
+        assert_eq!(last_usage_c.output_tokens, Some(260));
+        assert_eq!(last_usage_c.reasoning_tokens, Some(226));
+
+        // 4. Sparse `kin_provider_result` omitting `thinking_tokens` + trailing all-zero `local_tool_drain`
+        let mut dec_d = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut events_d = Vec::new();
+        dec_d
+            .decode_chunk(
+                None,
+                r#"{"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":400,"candidatesTokenCount":34,"thoughtsTokenCount":226,"totalTokenCount":1260}}"#,
+                &mut events_d,
+            )
+            .unwrap();
+        dec_d
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"cs_d1","usage":{"input_tokens":600,"output_tokens":260,"cache_read_input_tokens":400}}"#,
+                &mut events_d,
+            )
+            .unwrap();
+        dec_d
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"cs_d1","local_tool_drain":true,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0}}"#,
+                &mut events_d,
+            )
+            .unwrap();
+        let last_usage_d = events_d
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(last_usage_d.input_tokens, Some(600));
+        assert_eq!(last_usage_d.cache_read_input_tokens, Some(400));
+        assert_eq!(last_usage_d.output_tokens, Some(260));
+        assert_eq!(last_usage_d.reasoning_tokens, Some(226));
+    }
+
+    #[test]
+    fn compact_builder_strips_thinking_media_and_thinking_config_and_trims_oversized_acp_payload_utf8()
+     {
+        let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-3.1-pro",
+            true,
+        ));
+        flat.directives.push(SystemDirective::custom_leading(
+            "You are a helpful AI assistant tasked with summarizing conversations.".to_owned(),
+        ));
+        flat.items.push(FlatItem::user_text(
+            0,
+            "目标：修复认证与重试模块 🚀".to_owned(),
+        ));
+        flat.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("long internal thought that should be stripped".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    None,
+                    "sig_should_strip",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        flat.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::Media(FlatMedia {
+                kind: MediaKind::Image,
+                media_type: CompactString::const_new("image/png"),
+                source: MediaSource::Base64 {
+                    data: "iVBORw0KGgoAAAANSUhEUg==".to_owned(),
+                },
+                detail: None,
+                filename: None,
+                context: None,
+                citations: None,
+            }),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        flat.items.push(FlatItem::user_text(
+            3,
+            format!(
+                "中段超长历史：{}\nProvide a detailed but concise summary of our conversation above.",
+                "中文日志🔥".repeat(18_000)
+            ),
+        ));
+        flat.passthrough
+            .extra_fields
+            .insert("is_compact".to_owned(), json!(true));
+        flat.passthrough
+            .extra_fields
+            .insert("prompt_overflow_policy".to_owned(), json!("reject"));
+        flat.passthrough
+            .extra_fields
+            .insert("max_acp_prompt_text_bytes".to_owned(), json!(16_000));
+        flat.after_parse();
+
+        let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-compact");
+        let out = GeminiNativeBuilder::with_max_acp_prompt_text_bytes(16_000)
+            .fill(&AttemptDraft::from_shared(Arc::new(flat)), &crag_ctx)
+            .expect(
+                "compact builder must trim oversized payload instead of returning InvalidDraft",
+            );
+
+        let body_json = serde_json::to_value(&out.payload).unwrap();
+        let body_str = body_json.to_string();
+        assert!(
+            !body_str.contains("long internal thought"),
+            "historical thinking must be stripped on compact"
+        );
+        assert!(
+            !body_str.contains("sig_should_strip"),
+            "thoughtSignature must be stripped on compact"
+        );
+        assert!(
+            !body_str.contains("inlineData"),
+            "historical media must be downgraded to placeholder text on compact"
+        );
+        assert!(
+            body_json["generationConfig"]
+                .get("thinkingConfig")
+                .is_none(),
+            "compact must not inject default thinkingConfig: {:?}",
+            body_json["generationConfig"]
+        );
+        assert!(
+            measure_acp_prompt_text_bytes(&out.payload) <= 16_000,
+            "trimmed compact payload must stay within effective ACP limit"
+        );
+        assert!(body_str.contains("目标：修复认证与重试模块"));
+        assert!(body_str.contains("Provide a detailed but concise summary"));
+    }
+
+    #[test]
+    fn gemini_native_maps_openai_image_generation_tool_and_treats_nano_banana_3_as_non_thinking() {
+        assert!(is_non_thinking_gemini_model("gemini-nano-banana-3"));
+        assert!(is_non_thinking_gemini_model("nano-banana-3"));
+
+        let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gemini-4-hydrogen",
+            true,
+        ));
+        flat.items
+            .push(FlatItem::user_text(0, "Draw a red circle".to_owned()));
+        flat.tools.push(gateway_ir::FlatToolDef {
+            custom_tool: false,
+            name: "image_generation".to_owned(),
+            description: None,
+            input_schema: Value::Null,
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+            server_tool_type: Some(CompactString::const_new("image_generation")),
+            raw_server_spec: Some(json!({
+                "type": "image_generation",
+                "size": "1792x1024",
+                "quality": "high"
+            })),
+        });
+        flat.after_parse();
+
+        let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-img");
+        let out = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(flat)), &crag_ctx)
+            .expect("builder must map image_generation tool into generationConfig");
+        let body = serde_json::to_value(&out.payload).unwrap();
+        assert_eq!(
+            body["generationConfig"]["responseModalities"],
+            json!(["TEXT", "IMAGE"])
+        );
+        assert_eq!(
+            body["generationConfig"]["imageConfig"]["aspectRatio"],
+            "16:9"
+        );
+        assert_eq!(body["generationConfig"]["imageConfig"]["imageSize"], "4K");
+        if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+            assert!(
+                !tools
+                    .iter()
+                    .any(|t| t.to_string().contains("image_generation")),
+                "image_generation tool must not leak into Gemini tools[]: {tools:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn partner_crag_models_emit_thinking_level_and_gemini4_preserves_xhigh() {
+        let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-1");
+
+        // 1. anti-claude-* with explicit effort="high" emits thinkingLevel (never thinkingBudget)
+        let mut flat_high = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "anti-claude-sonnet-4-6",
+            false,
+        ));
+        flat_high.params.thinking = ThinkingMode::Adaptive { display: None };
+        flat_high.params.effort = Some(CompactString::const_new("high"));
+        flat_high.items.push(FlatItem::user_text(0, "hi"));
+        flat_high.after_parse();
+        let out_high = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(flat_high)), &crag_ctx)
+            .unwrap();
+        let tc_high =
+            &serde_json::to_value(&out_high.payload).unwrap()["generationConfig"]["thinkingConfig"];
+        assert_eq!(tc_high["thinkingLevel"], "high");
+        assert!(tc_high.get("thinkingBudget").is_none());
+
+        // 2. anti-claude-* with thinking=disabled emits thinkingLevel="none", includeThoughts=false
+        let mut flat_off = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "anti-claude-opus-4-6",
+            false,
+        ));
+        flat_off.params.thinking = ThinkingMode::Disabled;
+        flat_off.items.push(FlatItem::user_text(0, "hi"));
+        flat_off.after_parse();
+        let out_off = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(flat_off)), &crag_ctx)
+            .unwrap();
+        let tc_off =
+            &serde_json::to_value(&out_off.payload).unwrap()["generationConfig"]["thinkingConfig"];
+        assert_eq!(tc_off["thinkingLevel"], "none");
+        assert_eq!(tc_off["includeThoughts"], false);
+        assert!(tc_off.get("thinkingBudget").is_none());
+
+        // 3. gemini-4-neon preserves xhigh instead of clamping to high
+        let mut flat_g4 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gemini-4-neon",
+            false,
+        ));
+        flat_g4.params.thinking = ThinkingMode::Level {
+            level: CompactString::const_new("xhigh"),
+        };
+        flat_g4.items.push(FlatItem::user_text(0, "hi"));
+        flat_g4.after_parse();
+        let out_g4 = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(flat_g4)), &crag_ctx)
+            .unwrap();
+        let tc_g4 =
+            &serde_json::to_value(&out_g4.payload).unwrap()["generationConfig"]["thinkingConfig"];
+        assert_eq!(tc_g4["thinkingLevel"], "xhigh");
+        assert_eq!(tc_g4["includeThoughts"], true);
     }
 }

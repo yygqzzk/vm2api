@@ -62,7 +62,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 3;
+pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 16;
+pub const DEFAULT_MAX_ACCOUNTS_PER_REQUEST: usize = 4;
 pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
 pub const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 3_600_000;
 pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
@@ -184,7 +185,7 @@ pub struct GatewayStreamResponse {
 /// Failover & streaming orchestration configuration (aligned 1:1 with `failover-runner.mjs`).
 #[derive(Clone, Debug)]
 pub struct FailoverConfig {
-    /// Hard-capped at `MAX_ACCOUNTS_PER_REQUEST_CAP` (3).
+    /// Capped at `MAX_ACCOUNTS_PER_REQUEST_CAP` (16; default 4).
     pub max_accounts_per_request: usize,
     pub max_account_switches: usize,
     pub max_total_attempts: usize,
@@ -202,6 +203,7 @@ pub struct FailoverConfig {
     pub provider_result_v2: bool,
     pub tls_mode: UpstreamTlsMode,
     pub keep_session_home: bool,
+    pub signature_repair: bool,
     pub home_slot_busy_retry_ms: u64,
     pub home_slot_busy_max_wait_ms: u64,
 }
@@ -209,7 +211,7 @@ pub struct FailoverConfig {
 impl Default for FailoverConfig {
     fn default() -> Self {
         Self {
-            max_accounts_per_request: MAX_ACCOUNTS_PER_REQUEST_CAP,
+            max_accounts_per_request: DEFAULT_MAX_ACCOUNTS_PER_REQUEST,
             max_account_switches: 3,
             max_total_attempts: 12,
             max_same_account_retries: 1,
@@ -226,6 +228,7 @@ impl Default for FailoverConfig {
             provider_result_v2: true,
             tls_mode: UpstreamTlsMode::Default,
             keep_session_home: false,
+            signature_repair: false,
             home_slot_busy_retry_ms: 2_000,
             home_slot_busy_max_wait_ms: 0,
         }
@@ -263,14 +266,20 @@ impl FailoverConfig {
         let Some(fo) = routing.get("failover").and_then(|v| v.as_object()) else {
             return out;
         };
+        let switches_present = fo.get("max_account_switches").and_then(json_nonneg_u64);
+        if let Some(n) = switches_present {
+            out.max_account_switches = usize::try_from(n).unwrap_or(usize::MAX);
+        }
         if let Some(n) = fo
             .get("max_accounts_per_request")
             .and_then(json_positive_u64)
         {
             out.max_accounts_per_request = (n as usize).clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP);
-        }
-        if let Some(n) = fo.get("max_account_switches").and_then(json_nonneg_u64) {
-            out.max_account_switches = usize::try_from(n).unwrap_or(usize::MAX);
+        } else if switches_present.is_some() {
+            out.max_accounts_per_request = out
+                .max_account_switches
+                .saturating_add(1)
+                .clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP);
         }
         if let Some(n) = fo.get("max_total_attempts").and_then(json_positive_u64) {
             out.max_total_attempts = usize::try_from(n).unwrap_or(usize::MAX).max(1);
@@ -312,6 +321,12 @@ impl FailoverConfig {
         }
         if let Some(b) = fo.get("keep_session_home").and_then(|v| v.as_bool()) {
             out.keep_session_home = b;
+        }
+        if let Some(enabled) = fo
+            .get("signature_repair")
+            .and_then(serde_json::Value::as_bool)
+        {
+            out.signature_repair = enabled;
         }
         if let Some(n) = fo.get("home_slot_busy_retry_ms").and_then(json_nonneg_u64) {
             out.home_slot_busy_retry_ms = n;
@@ -815,6 +830,7 @@ impl FailoverRunner {
             client_ip: ctx.client_ip.clone(),
             headers: flat_headers.clone(),
             messages_tail_text,
+            refusal_text: gateway_risk::refusal_user_text(&req.body_json),
             is_auto_mode_classifier: gateway_proto::inbound::is_verified_auto_mode_classifier(
                 &req.body_json,
                 ctx.official_verdict.as_ref().is_some_and(|v| v.official),
@@ -910,8 +926,16 @@ impl FailoverRunner {
         let account_cap = eff_cfg.effective_account_cap();
         let max_total_attempts = eff_cfg.max_total_attempts.max(1);
 
-        let base_acquire =
-            self.build_acquire_request(&ctx, &req, jev_downgrade_pool_id.clone(), 1, vec![]);
+        let base_acquire = self.build_acquire_request_with_context(
+            &ctx,
+            &req,
+            jev_downgrade_pool_id.clone(),
+            1,
+            vec![],
+            &[],
+            &self.fleet_store.routing().raw,
+            deadline,
+        );
         let keep_home_eligible = eff_cfg.keep_session_home
             && !base_acquire.is_admin_diagnostic
             && !base_acquire.is_ephemeral_probe
@@ -1904,6 +1928,8 @@ impl FailoverRunner {
                     non_empty(&req.session_id),
                     Some(&routing_snap.raw),
                 );
+                let keepalive_ms =
+                    gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
                 drop(routing_snap);
                 let pump_meta = PumpMetadata {
                     request_id: ctx.request_id.clone(),
@@ -1969,6 +1995,7 @@ impl FailoverRunner {
                         processor,
                         tx_watch,
                         upstream_body,
+                        keepalive_ms,
                         pump_meta,
                     )
                     .await;
@@ -2248,6 +2275,9 @@ impl FailoverRunner {
         exclude_nodes: Vec<NodeKey>,
     ) -> AcquireRequest {
         let routing_snap = self.fleet_store.routing();
+        let eff_cfg = self.config.resolve_with_routing(&routing_snap.raw);
+        let deadline =
+            Instant::now() + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
         self.build_acquire_request_with_context(
             ctx,
             req,
@@ -2256,6 +2286,7 @@ impl FailoverRunner {
             exclude_nodes,
             &[],
             &routing_snap.raw,
+            deadline,
         )
     }
 
@@ -2269,6 +2300,7 @@ impl FailoverRunner {
         mut exclude_nodes: Vec<NodeKey>,
         attempt_model_gated: &[NodeKey],
         routing_raw: &serde_json::Value,
+        deadline: Instant,
     ) -> AcquireRequest {
         let (pool_binding_mode, default_pool_id, allowed_pool_ids) = ctx
             .api_key
@@ -2386,6 +2418,24 @@ impl FailoverRunner {
             is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
             model_group: None,
             bypass_model_group_quota: false,
+            // This legacy entry hard-excludes every failed node through `exclude_nodes` (a strict
+            // superset of `execute_unified`'s transient set), so no node is left to re-try only
+            // after a recovery wait: the transient set is empty by construction.
+            transient_tried_nodes: Vec::new(),
+            // Same rule as `execute_unified` for the Claude family: trailing tool results are only
+            // extracted for Gemini there, so a turn is a tool continuation only when it carries a
+            // stateful `previous_response_id`.
+            is_tool_continuation: req
+                .body_json
+                .get("previous_response_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()),
+            max_wait_ms: Some(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            ),
         }
     }
 
@@ -2875,7 +2925,16 @@ impl FailoverRunner {
         // `keep_session_home`: a request with an existing session pin retries its home node
         // (waiting on zero-execution slot-busy or stopping 529 `session_home_slot_busy`),
         // and never switches cross-account.
-        if home_node_key.is_some_and(|hk| hk == node_key) {
+        if home_node_key.is_some_and(|hk| hk == node_key)
+            && !matches!(
+                failure.error_class,
+                ErrorClass::PermanentBan
+                    | ErrorClass::AuthError
+                    | ErrorClass::QuotaExhausted
+                    | ErrorClass::RateLimit429
+            )
+            && failure.error_signature.as_deref() != Some("model_not_found")
+        {
             if is_zero_execution_slot_busy(failure.error_class, failure.error_signature.as_deref())
             {
                 let max_wait = eff_cfg.home_slot_busy_max_wait_ms;
@@ -2986,6 +3045,7 @@ impl FailoverRunner {
             next_exclude.clone(),
             attempt_model_gated,
             &routing_raw,
+            deadline,
         );
 
         match guard.switch_to(failure, next_acquire).await {
@@ -3022,6 +3082,7 @@ impl FailoverRunner {
                         excluded_nodes.clone(),
                         attempt_model_gated,
                         &routing_raw,
+                        deadline,
                     );
                     if let Ok(reacquired) = self.engine.acquire(reacquire_req).await {
                         let new_guard = LeaseGuard::with_node(
@@ -3516,8 +3577,10 @@ async fn run_committed_stream_pump(
     mut processor: SseStreamProcessor,
     tx_watch: mpsc::Sender<Bytes>,
     mut upstream_body: UpstreamBody,
+    keepalive_ms: u64,
     meta: PumpMetadata,
 ) {
+    let mut keepalive = crate::unified::StreamKeepalive::new(keepalive_ms);
     let mut downstream_aborted = false;
     let mut stream_err: Option<UpstreamStreamError> = None;
     let mut lease_heartbeat = tokio::time::interval(
@@ -3527,43 +3590,48 @@ async fn run_committed_stream_pump(
     let _ = lease_heartbeat.tick().await;
 
     loop {
-        tokio::select! {
-            biased;
-            _ = tx_watch.closed() => {
-                downstream_aborted = true;
+        let next = keepalive
+            .wait_for_chunk(
+                upstream_body.next_chunk(),
+                &tx_watch,
+                &mut lease_heartbeat,
+                || {
+                    let _ = engine.heartbeat(HeartbeatRequest {
+                        controller_epoch: CompactString::default(),
+                        lease_ids: vec![guard.lease_id().clone()],
+                    });
+                },
+                crate::unified::KeepaliveTarget::Raw(
+                    &mut processor,
+                    "anthropic.messages",
+                    meta.user_agent.as_deref().unwrap_or_default(),
+                ),
+            )
+            .await;
+        let Ok(next) = next else {
+            downstream_aborted = true;
+            break;
+        };
+        match next {
+            Some(Ok(chunk)) => match keepalive.push_raw(&mut processor, &chunk).await {
+                Ok(()) => {}
+                Err(ProtoError::DownstreamClosed) => {
+                    downstream_aborted = true;
+                    break;
+                }
+                Err(err) => {
+                    stream_err = Some(UpstreamStreamError::new(
+                        crate::error::UpstreamTransportKind::Protocol,
+                        err.to_string(),
+                    ));
+                    break;
+                }
+            },
+            Some(Err(err)) => {
+                stream_err = Some(err);
                 break;
             }
-            _ = lease_heartbeat.tick() => {
-                let _ = engine.heartbeat(HeartbeatRequest {
-                    controller_epoch: CompactString::default(),
-                    lease_ids: vec![guard.lease_id().clone()],
-                });
-            }
-            next = upstream_body.next_chunk() => {
-                match next {
-                    Some(Ok(chunk)) => {
-                        match processor.push_chunk(&chunk).await {
-                            Ok(()) => {}
-                            Err(ProtoError::DownstreamClosed) => {
-                                downstream_aborted = true;
-                                break;
-                            }
-                            Err(err) => {
-                                stream_err = Some(UpstreamStreamError::new(
-                                    crate::error::UpstreamTransportKind::Protocol,
-                                    err.to_string(),
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                    Some(Err(err)) => {
-                        stream_err = Some(err);
-                        break;
-                    }
-                    None => break,
-                }
-            }
+            None => break,
         }
     }
 
@@ -4577,17 +4645,20 @@ mod keep_session_home_tests {
     fn failover_config_parses_keep_session_home_and_slot_busy_settings() {
         let base = FailoverConfig::default();
         assert!(!base.keep_session_home);
+        assert!(!base.signature_repair);
         assert_eq!(base.home_slot_busy_retry_ms, 2_000);
         assert_eq!(base.home_slot_busy_max_wait_ms, 0);
 
         let resolved = base.resolve_with_routing(&serde_json::json!({
             "failover": {
                 "keep_session_home": true,
+                "signature_repair": true,
                 "home_slot_busy_retry_ms": 250,
                 "home_slot_busy_max_wait_ms": 4500
             }
         }));
         assert!(resolved.keep_session_home);
+        assert!(resolved.signature_repair);
         assert_eq!(resolved.home_slot_busy_retry_ms, 250);
         assert_eq!(resolved.home_slot_busy_max_wait_ms, 4500);
     }
@@ -4757,6 +4828,7 @@ mod keep_session_home_tests {
                 is_fable_model: false,
                 model_group: None,
                 bypass_model_group_quota: false,
+                ..Default::default()
             })
             .await
             .unwrap();
