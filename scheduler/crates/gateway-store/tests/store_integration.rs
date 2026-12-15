@@ -1778,6 +1778,10 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         resolve_db_driver_from_lookup(make_lookup(&[("DB_DRIVER", "pg")])).unwrap(),
         DbBackend::Postgres
     );
+    assert_eq!(
+        resolve_db_driver_from_lookup(make_lookup(&[("VM2API_DB_DRIVER", "auto")])).unwrap(),
+        DbBackend::Postgres
+    );
     let sqlite_err =
         resolve_db_driver_from_lookup(make_lookup(&[("VM2API_DB_DRIVER", "sqlite")])).unwrap_err();
     assert!(

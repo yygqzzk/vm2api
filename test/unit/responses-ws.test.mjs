@@ -1045,7 +1045,7 @@ test('decodeResponseInterrupt and accepted frame helpers mirror CPR envelope fie
   })
 })
 
-test('real handleProtocol: WebSocket replay omits incompatible message and function IDs and preserves call_id', async () => {
+test('real handleProtocol: WebSocket replay omits incompatible message and tool IDs and preserves call_id', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-message-id-'))
   writeGptVm(root, 'vm-gpt-a')
   const assistant = {
@@ -1055,9 +1055,12 @@ test('real handleProtocol: WebSocket replay omits incompatible message and funct
   }
   const call = { type: 'function_call', name: 'lookup', arguments: '{}', call_id: 'call_lookup' }
   const result = { type: 'function_call_output', call_id: call.call_id, output: 'Found' }
+  const custom = { type: 'custom_tool_call', call_id: 'call_patch', name: 'apply_patch', input: 'patch' }
+  const customResult = { type: 'custom_tool_call_output', call_id: custom.call_id, output: 'ok' }
   const output = [
     { ...assistant, id: 'item_previous' },
     { ...call, id: 'item_call' },
+    { ...custom, id: 'item_custom' },
   ]
   const sent = []
   const live = await listenWithHandleProtocol(root, {
@@ -1096,14 +1099,14 @@ test('real handleProtocol: WebSocket replay omits incompatible message and funct
         type: 'response.create',
         model: 'gpt-5.4',
         previous_response_id: completed.response.id,
-        input: [{ ...result, id: 'item_result' }],
+        input: [{ ...result, id: 'item_result' }, { ...customResult, id: 'item_custom_result' }],
         store: false,
       }),
     )
     const continued = await followUp
     assert.equal(continued.type, 'response.completed', continued.error?.code)
     assert.equal(sent.length, 2)
-    assert.deepEqual(sent[1].body.input.slice(1), [assistant, call, result])
+    assert.deepEqual(sent[1].body.input.slice(1), [assistant, call, custom, result, customResult])
     assert.deepEqual(sent[1].options.ws_replay, { previous_response_id: completed.response.id })
   } finally {
     opened?.ws?.close()

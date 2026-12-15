@@ -374,7 +374,8 @@ where
 {
     if let Some(raw) = first_non_empty(&get, &["VM2API_DB_DRIVER", "DB_DRIVER"]) {
         match raw.to_ascii_lowercase().as_str() {
-            "postgres" | "postgresql" | "pg" => return Ok(DbBackend::Postgres),
+            // Older Compose files default to "auto". PostgreSQL is the sole runtime backend.
+            "auto" | "postgres" | "postgresql" | "pg" => return Ok(DbBackend::Postgres),
             "sqlite" | "sqlite3" => {
                 return Err(StoreError::Config(SQLITE_REMOVED_ERROR.to_string()));
             }

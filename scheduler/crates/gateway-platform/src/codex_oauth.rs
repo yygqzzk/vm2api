@@ -4062,13 +4062,14 @@ mod tests {
                 { "type": "message", "role": "user", "content": "Execute JS and read Cargo.toml" },
                 {
                     "type": "custom_tool_call",
-                    "id": "ctc_1",
+                    "id": "item_legacy_custom",
                     "call_id": "call_exec_1",
                     "name": "exec",
                     "input": "console.log(6 * 7)\n"
                 },
                 {
                     "type": "custom_tool_call_output",
+                    "id": "ctco_legacy_output",
                     "call_id": "call_exec_1",
                     "output": "42\n"
                 },
