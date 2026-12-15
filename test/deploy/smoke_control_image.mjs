@@ -32,7 +32,14 @@ fs.writeFileSync(
 )
 const docker = (args) =>
   execFileSync('docker', args, { encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe'] })
-const healthScript = `const r=await fetch('http://127.0.0.1:8787/healthz');if(!r.ok)process.exit(1)`
+// The Rust gateway answers /healthz before its hosted Node panel starts listening.
+const healthScript = `
+  for (const path of ['/healthz', '/cc']) {
+    const response = await fetch('http://127.0.0.1:8787' + path, { signal: AbortSignal.timeout(3000) })
+    if (!response.ok) process.exit(1)
+    await response.body?.cancel()
+  }
+`
 try {
   docker(['network', 'create', '--internal', network])
   docker([
@@ -72,7 +79,7 @@ try {
     if (docker(['inspect', '--format', '{{.State.Running}}', name]).trim() !== 'true') break
     await delay(500)
   }
-  assert.ok(ready, 'isolated control-plane image must become healthy')
+  assert.ok(ready, 'isolated gateway and panel must both become ready')
   const probe = `
     import assert from 'node:assert/strict';
     import fs from 'node:fs';
