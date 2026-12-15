@@ -887,7 +887,7 @@ test('bare 429s apply bounded short cooldown without releasing sessions and reac
   // When all 4 accounts answer bare 429, max_accounts_per_request=3 stops at 3 accounts total.
   const allScheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
   const allSeen = []
-  const stopped = await new FailoverRunner({ scheduler: allScheduler }).run({
+  const stopped = await new FailoverRunner({ scheduler: allScheduler, config: { max_accounts_per_request: 3 } }).run({
     requestId: 'req-bare-all4',
     model: 'claude-sonnet-test',
     callAttempt: ({ candidate: selected }) => {
@@ -1024,7 +1024,7 @@ test('max_accounts_per_request caps distinct attempted accounts even on 0-execut
   assert.equal(res1.account_cap, 1)
   assert.equal(s1.selectCalls, 1)
 
-  // Default max_accounts_per_request=3 with max_account_switches=3 must stop at 3 distinct accounts (never 1+3=4).
+  // Explicit max_accounts_per_request=3 with max_account_switches=3 must stop at 3 distinct accounts (never 1+3=4).
   const s3 = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
   const seen3 = []
   const res3 = await new FailoverRunner({
@@ -2356,7 +2356,7 @@ test('a hop that failed with a kernel-named cause ends with that cause, not inco
   assert.deepEqual(scheduler.cooldowns, [], 'no account is penalised for it')
 })
 
-test('the default account cap stops before the fourth VM even when later VMs are healthy', async () => {
+test('the default account cap stops before the healthy fifth VM', async () => {
   const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4), candidate(5)])
   const seen = []
   const result = await new FailoverRunner({
@@ -2378,16 +2378,28 @@ test('the default account cap stops before the fourth VM even when later VMs are
     },
   })
   assert.equal(result.status, 529)
-  assert.equal(result.vmId, 'vm-03')
-  assert.equal(result.account_cap, 3)
-  assert.deepEqual(seen, ['vm-01', 'vm-02', 'vm-03'])
+  assert.equal(result.vmId, 'vm-04')
+  assert.equal(result.account_cap, 4)
+  assert.deepEqual(seen, ['vm-01', 'vm-02', 'vm-03', 'vm-04'])
 })
 
-test('Web account caps reload live and legacy unlimited values cannot bypass the three-account ceiling', async () => {
-  for (const cap of [1, 2, 3, 0, 50, 'invalid']) {
-    const scheduler = new Scheduler(Array.from({ length: 6 }, (_, i) => candidate(i + 1)))
+test('Web account caps reload live, fall back to the switch budget and never exceed 16', async () => {
+  for (const [cap, switches, expected] of [
+    [1, 3, 1],
+    [2, 3, 2],
+    [3, 3, 3],
+    [0, 3, 4],
+    [50, 16, 16],
+    ['invalid', 5, 6],
+  ]) {
+    const scheduler = new Scheduler(Array.from({ length: expected + 1 }, (_, i) => candidate(i + 1)))
     const runner = new FailoverRunner({ scheduler, config: { max_accounts_per_request: 1 } })
-    runner.reloadConfig({ max_accounts_per_request: cap, same_account_retry_delay_ms: 0 })
+    runner.reloadConfig({
+      max_accounts_per_request: cap,
+      max_account_switches: switches,
+      max_total_attempts: 17,
+      same_account_retry_delay_ms: 0,
+    })
     const seen = []
     const result = await runner.run({
       model: 'claude-sonnet-test',
@@ -2396,10 +2408,9 @@ test('Web account caps reload live and legacy unlimited values cannot bypass the
         return { ok: false, status: 529, body: { error: { message: 'Overloaded' } } }
       },
     })
-    const expected = cap === 1 || cap === 2 ? cap : 3
     assert.equal(seen.length, expected, String(cap))
     assert.equal(result.account_cap, expected)
-    assert.equal(scheduler.selectCalls, expected, 'do not acquire a fourth account just to reject it')
+    assert.equal(scheduler.selectCalls, expected, 'do not acquire an extra account just to reject it')
   }
 })
 

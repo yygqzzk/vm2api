@@ -16,13 +16,17 @@ import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
 import { CLAUDE_CODE_SPEC_VERSION, formatSpecStrippedHeader } from './claude-code-spec.mjs'
 import { getCapabilities, validateBetweenToolsThinking, validateToolChoice } from './model-policy.mjs'
 import { ToolResultPruneCache, dshPruneScope, toolResultPruneCacheBytes } from './tool-result-prune-cache.mjs'
+import { withBodyRefusalAudit } from './intercept-stats.mjs'
 import {
+  assistantBodyRefusalAudit,
   isContentPolicyErrorCode,
   isUpstreamRefusal,
   isUpstreamSessionBlockReason,
+  inboundRefusalDeviceId,
   refusalAuditIdentity,
   refusalPreview,
   refusalSessionId,
+  requestTrustsInboundDevice,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
@@ -265,6 +269,7 @@ import {
   applyCacheTtlToUsage,
   cacheTtlFromRouting,
   cacheBreakpointsFromRoutingFile,
+  ensureRollingMessageTailBreakpoint,
   pinConversationCacheTtl,
   repairCacheBreakpoints,
   resolveCacheTtl,
@@ -885,18 +890,27 @@ export function createHandleProtocol(deps) {
       }
     }
     const details = result?.explain || result?.body?.error?.details || {}
-    const policyRefusal = Boolean(!opaqueCrag429 && logBag.risk_upstream_reason)
+    const effectiveRiskReason = !opaqueCrag429
+      ? logBag.risk_upstream_reason || logBag.risk_upstream_400_reason || ''
+      : ''
+    const policyRefusal = Boolean(effectiveRiskReason)
+    const provider = logBag.protocol?.startsWith('openai.')
+      ? 'OpenAI'
+      : logBag.protocol === 'google.gemini'
+        ? ''
+        : 'Anthropic'
     const mapped = policyRefusal
       ? upstreamRiskClientError(
-          logBag.risk_upstream_reason,
+          effectiveRiskReason,
           logBag.risk_request_id,
           logBag._riskPolicy || null,
           logBag._riskPunishment,
+          { expiresAt: logBag._riskExpiresAt || '', provider },
         )
       : strictPassthrough
-        ? passthroughUpstreamError(result?.status || 503, result?.body, result?.headers || {})
+        ? passthroughUpstreamError(result?.status || 503, result?.body, result?.headers || {}, { provider })
         : rewritePoolErrorForClient(
-            mapUpstreamError(result?.status || 503, result?.body, result?.headers || {}),
+            mapUpstreamError(result?.status || 503, result?.body, result?.headers || {}, { provider }),
             result?.body,
           )
     if (mapped.body.error.code === ErrorCode.POOL_OVERLOADED && result?.poolReason === 'subagent_limit') {
@@ -983,6 +997,21 @@ export function createHandleProtocol(deps) {
 
   function acceptAssistantHop(result) {
     return finalizeAssembledAssistantHop(result)
+  }
+
+  function hasVerifiedBodyAuditSource(result) {
+    if (result.via !== 'rust-kernel-stream' || result.status !== 200 || result.upstreamStatus !== 200) return false
+    if (!(result.attemptCount > 0) || result.upstreamExecutions === 0 || result.transportError) return false
+    const provider = result.providerResult
+    if (provider?.http_status !== 200 || provider.stop_reason !== 'end_turn') return false
+    if (provider.public_status != null && provider.public_status !== 200) return false
+    return (
+      provider.provider_complete !== false &&
+      provider.delivery_complete !== false &&
+      provider.response_valid !== false &&
+      !provider.error &&
+      !provider.delivery_error
+    )
   }
 
   function applyGateDecisionToLogBag(decision, logBag, { mandatoryOnly = false } = {}) {
@@ -1586,11 +1615,21 @@ export function createHandleProtocol(deps) {
     logBag.requested_model = inbound?.model || effectiveRouteModel || null
     logBag.stream = protocol === 'google.gemini' ? effectiveRouteStream : isClientStream(inbound, req.headers)
     logBag.has_tools = Array.isArray(inbound?.tools) && inbound.tools.length > 0
-    const auditIdentity = refusalAuditIdentity({ inbound, headers: req.headers, principal: riskPrincipal(req) })
+    const auditIdentity = refusalAuditIdentity({
+      inbound,
+      headers: req.headers,
+      principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
+    })
     logBag.session_id = sessionIdForLog(
       auditIdentity.sessionId || extractCallerSession({ inbound, headers: req.headers }),
     )
-    logBag.inbound_device_id = sessionIdForLog(auditIdentity.deviceId)
+    // Logs keep the raw inbound device even for a relay key; only risk identity drops it.
+    logBag.inbound_device_id = sessionIdForLog(
+      auditIdentity.deviceTrusted === false
+        ? inboundRefusalDeviceId({ inbound, headers: req.headers })
+        : auditIdentity.deviceId,
+    )
     const inboundReasoningEffort = reasoningEffortOf(inbound)
     logBag.reasoning_effort = inboundReasoningEffort
     emitRequestPhase(logCtx.request_id, {
@@ -2658,6 +2697,7 @@ export function createHandleProtocol(deps) {
         requestLog,
         lifecycleTracker: deps.lifecycleTracker || null,
         slotRegistry: deps.slotRegistry || null,
+        attemptsRepo: deps.getAttemptsRepo?.() || null,
       }
       // Pre-dispatch JEV has already run before slot admission (zero Phase-3 inversion).
       if (protocol === 'anthropic.messages') {
@@ -3323,8 +3363,16 @@ export function createHandleProtocol(deps) {
         }
       }
       if (!apiOfficialPassthrough && !requestContext && !apiGemini) {
+        const apiCacheLimit = Number(getRouting()?.compatibility?.cache_control_limit) || 4
+        if (!attemptPreserveCaller) {
+          attemptBody = ensureRollingMessageTailBreakpoint(attemptBody, {
+            ttl: requestedCacheTtl,
+            limit: apiCacheLimit,
+            requireMultiTurn: true,
+          })
+        }
         attemptBody = repairCacheBreakpoints(attemptBody, {
-          limit: Number(getRouting()?.compatibility?.cache_control_limit) || 4,
+          limit: apiCacheLimit,
           fallbackTtl: requestedCacheTtl,
           fillMissing: !attemptPreserveCaller,
         })
@@ -5690,6 +5738,14 @@ export function createHandleProtocol(deps) {
             }
           }
         }
+      } else if (
+        res.statusCode === 200 &&
+        logBag.final_state === 'verified' &&
+        logBag.stop_reason === 'end_turn' &&
+        !logBag.risk_upstream_reason &&
+        hasVerifiedBodyAuditSource(result)
+      ) {
+        logBag.intercept = withBodyRefusalAudit(logBag.intercept, assistantBodyRefusalAudit(result.body))
       }
       return res.end()
     }
@@ -5843,6 +5899,7 @@ export function createHandleProtocol(deps) {
       body,
       headers: req.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     })
     const searchRiskState = await resolveHandleRiskState()
     if (
@@ -6234,6 +6291,7 @@ export function createHandleProtocol(deps) {
         body,
         headers: req.headers,
         principal: riskPrincipal(req),
+        trustDevice: requestTrustsInboundDevice(req),
       })
       const imagesRiskState = await resolveHandleRiskState()
       if (
@@ -6327,6 +6385,7 @@ export function createHandleProtocol(deps) {
       body,
       headers: req.headers,
       principal: riskPrincipal(req),
+      trustDevice: requestTrustsInboundDevice(req),
     })
     const imagesRiskState = await resolveHandleRiskState()
     if (

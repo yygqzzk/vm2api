@@ -1,22 +1,33 @@
 # 版本与构建
 
+> [!IMPORTANT]
+> `yygqzzk/vm2api` 从 `main` 发布镜像。请按 [fork CI](fork/REPO.md#ci) 和 [fork 部署指南](fork/DEPLOY.md) 构建、切换或回滚。下文的 `dev` → `main` 发版、官方 tag 和一键升级流程只适用于作者仓库 `dofastted/vm2api`。
+
 git 里只有源码。`bin/`、`web/dist`、`share/crag`、`share/os` 与 `share/wrap-cli` 里的 ELF / glibc / 客体系统资产都不进 git：
 
-- `web/dist`、Rust 控制面二进制（`kin-scheduler` 与可选实验 `kin-gateway`，Rust 1.86.0）以及 Go 过渡辅助二进制 `kin-api-kernel`、`kin-redact`（默认关闭）由源码编译（镜像构建内或本机；不随 `deploy/payload.json` 或 Release 附件分发）。Go 基础设施 `worker/`（`kin-worker`、`kin-egress`、`kin-slot-gate`）在 amd64 由 `deploy/payload.json` 分发，ARM64 控制面镜像另从源码编译 ARM64/amd64 `kin-worker`、`kin-egress` 与 amd64 `kin-slot-gate`。早期 Legacy 实验 `protofront/`（`kin-proto-front`）已从仓库移除。
-- 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包（`5.0.0`）、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。CRAGGemini 载荷不再公开分发，仅通过 `--gemini-payload-source DIR` 使用本地签名载荷；`deploy/payload.json` 仅保留其验签公钥摘要 `geminiPublicKeyPin`。
+- `web/dist`、Rust 控制面二进制（`kin-scheduler` 与可选实验 `kin-gateway`，Rust 1.98.0）以及 Go 过渡辅助二进制 `kin-api-kernel`、`kin-redact`（默认关闭）由源码编译（镜像构建内或本机；不随 `deploy/payload.json` 或 Release 附件分发）。Go 基础设施 `worker/`（`kin-worker`、`kin-egress`、`kin-slot-gate`）在 amd64 由 `deploy/payload.json` 分发，ARM64 控制面镜像另从源码编译 ARM64/amd64 `kin-worker`、`kin-egress` 与 amd64 `kin-slot-gate`。早期 Legacy 实验 `protofront/`（`kin-proto-front`）已从仓库移除。
+- 来源可核验的 linux amd64 kernel / helper、`cli-node`、完整签名加密 CRAG 包、glibc shim 与 `crag-debian13`（`1.1.0`）客体资产由 [`deploy/payload.json`](../deploy/payload.json) 按大小和 SHA-256 钉住。清单的 `release` 指向已公开、不可变的 payload Release（可为独立 prerelease），不是必须自指应用版本；`npm run fetch:payload`（默认含 OS 资产，传 `--skip-os` 可跳过 409 MiB `share/os/crag-debian13`，传 `--crag-debian13` 仅拉取 OS 资产）与镜像构建使用同一份清单，校验失败即停止。来源与完整性校验不等于生产运行验收。CRAGGemini 载荷不再公开分发，仅通过 `--gemini-payload-source DIR` 使用本地签名载荷；`deploy/payload.json` 仅保留其验签公钥摘要 `geminiPublicKeyPin`。
 
 ## 完整应用交付
 
-发版流程（`dev` → `main` → tag）见 [DEVELOPMENT.md](DEVELOPMENT.md#发版)。发版必须先取得最新 `origin/main` 和最新应用正式版。正式版 tag 若包含尚未进入 `main` 的提交，先保留历史地合并，不能从旧本地分支或单一组件分支覆盖云端已发布功能。当前 v1.5 基线（`VERSION=1.5.006`）在 [`deploy/payload.json`](../deploy/payload.json) 中固定了 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`）、Codex kernel `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）及 `crag-debian13` `1.1.0`（`payload-2026.11.28-crag-debian13-1.1.0`）。
+发版流程（`dev` → `main` → tag）见 [DEVELOPMENT.md](DEVELOPMENT.md#发版)。发版必须先取得最新 `origin/main` 和最新应用正式版。正式版 tag 若包含尚未进入 `main` 的提交，先保留历史地合并，不能从旧本地分支或单一组件分支覆盖云端已发布功能。历史示例（`VERSION=1.5.006`）在 [`deploy/payload.json`](../deploy/payload.json) 中固定了 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`）、Codex kernel `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）及 `crag-debian13` `1.1.0`（`payload-2026.11.28-crag-debian13-1.1.0`）。
 
 1. 对照最新应用正式版与候选提交的 `deploy/payload.json`。清单不变就复用已发布的 payload，不新建二进制发行版；只在更换组件时重新固定实际变更的资产。不从未提交的本地 `bin/` 取出厂文件。
 2. 更换组件时，将完整资产集发布到新的不可变 payload prerelease，保持非 Latest。逐项更新变更成员的大小与 SHA-256，其余保留旧 pin。`--pin` 只用于已完整核验的独立 staging；用 `--check` 校验，`--stage <目录>` 导出发布附件。
-3. CRAG 在独立供应仓构建。vm2api 不检出或编译 CRAG 源码，只消费公开的 `payload-YYYY.MM.DD-crag-X.Y.Z` Release：签名加密的 `crag-v2-licensed-amd64.tar.gz` 含原生 CRAG、原版 Claude Code（`2.1.321`）和校验材料。`release` 固定出厂 wrapper/helper 下载源，`crag_release` 固定面板默认拉取的 CRAG 版本（当前 `5.0.0`）。
+3. CRAG 在独立供应仓构建。vm2api 不检出或编译 CRAG 源码，只消费公开的 `payload-YYYY.MM.DD-crag-X.Y.Z` Release：签名加密的 `crag-v2-licensed-amd64.tar.gz` 含原生 CRAG、原版 Claude Code 和校验材料。`release` 固定出厂 wrapper/helper 下载源，`crag_release` 固定面板默认拉取的 CRAG 版本。
 4. 如有二进制变更，提交新清单及构建来源。应用 `VERSION` / `CHANGELOG.md` 单独做版本提交；按改动范围验证，并遵守分支必过检查后合并。日常 CI 自动择项；全量回归（`full=true`）与独立 ARM 烟测（`arm64=true`）仅按需启用。tag 只指向包含版本提交的云端合并结果，不移动已有 tag，也不引用尚不可下载的 payload。
 5. `release` 工作流必须完成全部 amd64 payload 资产、ARM64 helper、amd64/arm64 控制面镜像及多架构 manifest。必要时在同一不可变 tag 上手动触发 `gh workflow run release.yml --ref v<VERSION>`。不等待 CI 检查不等于省略发布构建。
 6. 核对完整附件、`payload.json`、`SHA256SUMS`、构建来源与两种镜像架构，再确认正式版与 Latest。发布与部署是独立操作：未部署、未重启不得记为生产验收；槽内已有选择/缓存仍需另行排空并通过内核安装流程激活，不能用出厂文件证明运行中 CLI 已更新。
 
-v1.5 基线全量 payload 纳入 Codex kernel `0.4.10`、`cli-node`、CRAG `5.0.0`（内嵌 Claude `2.1.321`）与 `crag-debian13` `1.1.0`，不混入本地并行工作区产物。
+核对当前构建时，读取目标提交的 [VERSION](../VERSION) 和 [deploy/payload.json](../deploy/payload.json)。其中 `release` 指定默认载荷来源，单个文件可另行指定 `release`。
+
+## Codex 共享内核独立维护
+
+管理员可在「内核管理」检查、安装或回退本机 Linux x64 共享内核。检查时读取上游 main 的 `src/lib/admin/codex-kernel-updates.json`，目录尚未发布（404）时使用随包清单。维护者验证目标组合后，按控制器 VERSION、随包二进制 SHA-256、平台和 ABI 添加条目。无需修改应用代码。下载只使用本仓库 Release 的 `kin-codex-kernel`，安装时重新核对目录、大小、摘要，并在独立 Unix socket 上验证健康状态与 ABI 2 多账号能力。
+
+候选文件保存在数据目录的 `codex-kernels/`。验证失败不改变当前选择。切换和回退在没有其他在途请求时按需生效，持续繁忙时可能需要等待。运行异常可离线回退上一版，再回到随包版。控制器版本或随包摘要变化时自动使用随包版。蓝绿交接期间暂停维护。逐槽模式、远端槽镜像和自定义路径继续使用原配置。
+
+推理 UA 为 auto 时由实际运行内核决定。独立升级不会修改手填 UA、模型目录、价格或账号权限。需要配套控制面变更时仍须升级完整应用。
 
 ## Codex 组件版本与历史资产
 
@@ -34,7 +45,7 @@ Codex kernel `0.4.10` 是组件版本（对应 `payload-2026.11.29-codex-kernel-
 
 ## 打一个 Release
 
-仓库要有 `contents: write`。流程在 `.github/workflows/release.yml`。
+本节仅适用于作者仓库。下方命令以历史版本为例，已有 tag 保持原指向。发布需要 `contents: write`，流程见 `.github/workflows/release.yml`。
 
 ```bash
 git tag -a v1.5.006 -m "vm2api v1.5.006"
@@ -59,7 +70,7 @@ git push origin v1.5.006
 
 没有 tag、只点 workflow_dispatch 时，产物进 artifact，不会建 Release。
 
-控制面镜像（amd64 `Dockerfile` 与 `deploy/Dockerfile.arm64-control`）是多阶段构建：在镜像里编 `web/dist`、Go 过渡辅助（`kin-api-kernel`、`kin-redact`）与 Rust 控制面（`kin-scheduler` / `kin-gateway`，Rust 1.86.0），amd64 payload（含 `worker/` 三件套）按清单下载（传入 `--skip-os` 跳过 `share/os/crag-debian13`）；ARM64 镜像的 `worker/` Go 基础设施（`kin-worker`/`kin-egress`/`kin-slot-gate`）也在镜像内从源码编译（含 ARM64 控制面自用与 amd64 集群用）。artifact 保留 7 天，正式 Release assets 不受此期限影响。
+控制面镜像（amd64 `Dockerfile` 与 `deploy/Dockerfile.arm64-control`）是多阶段构建：在镜像里编 `web/dist`、Go 过渡辅助（`kin-api-kernel`、`kin-redact`）与 Rust 控制面（`kin-scheduler` / `kin-gateway`，Rust 1.98.0），amd64 payload（含 `worker/` 三件套）按清单下载（传入 `--skip-os` 跳过 `share/os/crag-debian13`）；ARM64 镜像的 `worker/` Go 基础设施（`kin-worker`/`kin-egress`/`kin-slot-gate`）也在镜像内从源码编译（含 ARM64 控制面自用与 amd64 集群用）。artifact 保留 7 天，正式 Release assets 不受此期限影响。
 
 槽位 OS 镜像由 `.github/workflows/guest-images.yml` 独立发布：main 上 `docker/kin-os/`、`docker/kin-kvm/` 或该 workflow 有变化时触发，也可手动运行。四种系统并行构建，各用独立缓存；普通应用发版不再重复构建槽位 OS / KVM runner 镜像。
 
@@ -81,21 +92,21 @@ install -m 755 kin-kernel kin-egress kin-worker kin-codex-kernel kin-oauth-auth 
 
 ## 本机构建
 
-依赖：Node 22、Go 1.25、Rust / Cargo 1.86.0（用于编译控制面调度器 `bin/kin-scheduler`）、pnpm 10、python3（官方 CLI PTY 脚本）。OAuth 换票由控制面 spawn `bin/kin-oauth-auth` 完成；本地构建私有产物不上传到公开控制面。槽内 kernel / wrap CLI 用 payload ELF，不要在本机重编 Claude Code。
+依赖：Node 24、Go 1.26、Rust / Cargo 1.98.0（用于编译控制面调度器 `bin/kin-scheduler`）、pnpm 10、python3（官方 CLI PTY 脚本）。OAuth 换票由控制面 spawn `bin/kin-oauth-auth` 完成；本地构建私有产物不上传到公开控制面。槽内 kernel / wrap CLI 用 payload ELF，不要在本机重编 Claude Code。
 
 ```bash
 npm ci
 pnpm -C web install --frozen-lockfile
 
 npm run fetch:payload     # bin/kin-{kernel,codex-kernel,oauth-auth,computer,worker,egress,slot-gate}、share/wrap-cli、share/crag（传 --skip-os 可跳过 share/os/crag-debian13；传 --crag-debian13 仅拉 OS 资产）
-npm run build:scheduler   # bin/kin-scheduler（Rust 1.86.0，等价于 cd scheduler && cargo +1.86.0 build --release --locked --bin kin-scheduler）
+npm run build:scheduler   # bin/kin-scheduler（Rust 1.98.0，等价于 cd scheduler && cargo +1.98.0 build --release --locked --bin kin-scheduler）
 npm run build:gateway     # bin/kin-gateway（可选实验 Rust 网关，默认关闭）
 CGO_ENABLED=0 go build -trimpath -o bin/kin-api-kernel ./api-kernel/cmd/kin-api-kernel
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/kin-redact ./redact/cmd/kin-redact
 npm run build:web         # web/dist
 ```
 
-> **本地 Rust 共享编译缓存（推荐）**：安装 `mise`（`>= 2026.9.2`）并执行 `mise use --global --tool-option mr_boxington=true rust mr-boxington` 后，进入 `scheduler/` 会自动读取 [`scheduler/mise.toml`](../scheduler/mise.toml)（锁定 Rust `1.86.0` 并启用 `mr-boxington`/`mbx` 共享缓存与托管 `target` 软链接，跨 worktree 复用产物并按预算自动 GC）。请勿手动设置 `CARGO_TARGET_DIR` 覆盖托管目录；需要手动清理当前工作区可执行 `mbx clean`，单次绕过用 `MBX_DISABLE=1 cargo ...`；在 `mise` 下手动切换工具链请用 `cargo +1.86.0`（或 `MISE_RUST_VERSION=1.86.0`），不要依赖 `RUSTUP_TOOLCHAIN`。未安装 `mise` 时直接使用 `rustup` 的 `cargo +1.86.0` 即可。
+> **本地 Rust 共享编译缓存（推荐）**：安装 `mise`（`>= 2026.9.2`）并执行 `mise use --global --tool-option mr_boxington=true rust mr-boxington` 后，进入 `scheduler/` 会自动读取 [`scheduler/mise.toml`](../scheduler/mise.toml)（锁定 Rust `1.98.0` 并启用 `mr-boxington`/`mbx` 共享缓存与托管 `target` 软链接，跨 worktree 复用产物并按预算自动 GC）。请勿手动设置 `CARGO_TARGET_DIR` 覆盖托管目录；需要手动清理当前工作区可执行 `mbx clean`，单次绕过用 `MBX_DISABLE=1 cargo ...`；在 `mise` 下手动切换工具链请用 `cargo +1.98.0`（或 `MISE_RUST_VERSION=1.98.0`），不要依赖 `RUSTUP_TOOLCHAIN`。未安装 `mise` 时直接使用 `rustup` 的 `cargo +1.98.0` 即可。
 
 `bin/kin-scheduler`（及可选 `bin/kin-gateway`）、`bin/kin-api-kernel` 与 `bin/kin-redact` 为开源自编控制面二进制，不随 `deploy/payload.json` 或 GitHub Release 附件分发：Docker 部署由镜像多阶段构建自动编入并在启动时同步到 `bin/`；本机 Node / systemd 部署必须先按上文自编（也可用 `KIN_SCHEDULER_BIN`、`KIN_GATEWAY_BIN`、`KIN_API_KERNEL_BIN`、`KIN_REDACT_BIN` 指定绝对路径）。早期 Legacy 实验 `protofront/`（`kin-proto-front`）已从仓库移除；Node 旧调度残余、协议转换/整流链、旧风控前置及本地缓存业务代码亦已归为 Legacy，计划在 `1.5.15`（`v1.5.150` 系列）版本之后全面下线。缺少可执行 `kin-scheduler` 时，全部推理数据面按 fail-closed 返回 `503`（`/health` 仍返回 `200`）。
 
@@ -120,16 +131,19 @@ pnpm -C web build
 ## 验证
 
 ```bash
-npm run test:ci           # 后端 13 套核心单测
-npm test                  # 后端全量单测 + npm run test:go（worker）
-pnpm -C web test:ci       # 前端 9 套核心单测
-npm run test:web          # 前端全量单测（要先 pnpm -C web install）
+npm run test:ci           # Node 后端核心集
+npm run test:contracts    # 契约和数据归属
+npm test                  # Rust 工作区测试和 Node 后端核心集
+pnpm -C web test:ci       # 前端核心集
+npm run test:web          # 前端全量单测（先执行 pnpm -C web install）
 node --check src/server.mjs
 ```
 
-CI（[`.github/workflows/test.yml`](../.github/workflows/test.yml)）在 `dev` push 与向 `dev`/`main` 的 PR 上运行，也可手动触发，包含 `changes`、`ci` 及按需 `arm64-native-cli` 三个 job：Node 格式与语法、`worker/` / `api-kernel/` / `redact/` 的 gofmt 与测试、Rust `scheduler/` 的 fmt / clippy / test、Node 核心集（13 套）/ 全量单测、web 核心集（9 套）/ 全量单测与构建、以及按改动或 `full=true` 触发的 payload 校验。CI 不做真链路 e2e 或历史升级回归。PR 的 run 会先合入 base 分支的最新提交（GitHub 的 `refs/pull/<n>/merge` 停在 PR 最后一次 push 时的 base，重跑也沿用），所以重跑即对着当前目标分支；`dev` 的 `ci` 由红转绿时，`.github/workflows/pr-rerun.yml` 自动重跑最近一次 `ci` 失败的 open PR（非草稿、无冲突），也可手动触发。
+本 fork 的 [ci 工作流](../.github/workflows/test.yml) 在 PR、推送到 `main` 和手动运行时触发。检查范围和发布条件见 [fork CI](fork/REPO.md#ci)。作者仓库的自动化见[上游开发流程](DEVELOPMENT.md#ci-触发)。
 
 ## 升级一台已部署的机
+
+本节适用于作者版本。二开版按 [fork 生产切换](fork/DEPLOY.md#生产切换) 操作。
 
 生产环境推荐使用 `deploy/install.sh upgrade`（同时覆盖控制面、Gemini 宿主、CRAG 默认更新 `update-crag.mjs` 与 `wrap-cli` 同步）或面板一键更新（`scripts/panel-upgrade.sh` 重建控制面后调用无参 `scripts/fleet-services.mjs` 同步 `wrap-cli` 与 telemetry 并运行 `scripts/vm-maintain.mjs`；升级 CRAG 请通过面板 `/wrap` 或 `deploy/install.sh crag-update`）。详细步骤与注意事项见 [DEPLOY.md](DEPLOY.md)。
 

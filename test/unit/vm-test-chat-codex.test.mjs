@@ -1,4 +1,3 @@
-import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -12,14 +11,27 @@ import {
   syncCodexCatalog,
   testChatCredentialMode,
 } from '../../src/lib/admin/vm-test-chat.mjs'
-import { closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { getGptModelPolicy, loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
+import { toCodexResponses } from '../../src/lib/protocol/codex-convert.mjs'
+import {
+  CODEX_APP_VERSION,
+  CODEX_CATALOG_DEFAULT_VERSION,
+  CODEX_USER_AGENT,
+  exchangeCodexAuthorizationCode,
+  fetchChatgptModelCatalog,
+  refreshCodexAccessToken,
+  resolveCodexCatalogVersion,
+} from '../../src/lib/protocol/codex-models.mjs'
+import { codexUserAgentOverride } from '../../src/lib/protocol/codex-route.mjs'
+import { handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 async function withDb(t) {
-  await useTestDatabase(t, { global: true })
+  const db = await openTestDatabase({ global: true, prefix: 'vm_test_codex' })
   loadGptModelPolicy({ force: true })
-  t.after(() => {
-    closeDatabase()
+  t.after(async () => {
+    await db.close()
     loadGptModelPolicy({ force: true })
   })
 }
@@ -49,10 +61,16 @@ function seedCodexVm(root, id = 'vm-codex-01', status = 'running') {
   )
 }
 
-function seedRouting(root) {
+function seedRouting(root, codex = {}) {
   const configDir = path.join(root, 'src', 'config')
   fs.mkdirSync(configDir, { recursive: true })
-  fs.writeFileSync(path.join(configDir, 'routing.json'), JSON.stringify({}))
+  fs.writeFileSync(path.join(configDir, 'routing.json'), JSON.stringify({ codex }))
+  const dataDir = path.join(root, 'data')
+  fs.mkdirSync(dataDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(dataDir, 'codex-catalog-client.json'),
+    JSON.stringify({ version: '0.176.0', fetched_at: new Date().toISOString() }),
+  )
 }
 
 async function startLoopbackServer(t, respond) {
@@ -96,7 +114,7 @@ test('runVmTestChat Codex slot loopbacks /v1/responses and never /v1/messages', 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-codex-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedCodexVm(root)
-  seedRouting(root)
+  seedRouting(root, { catalog_client_version: 'v0.175.0', user_agent: 'custom-outbound/1.0' })
 
   const { baseUrl, calls } = await startLoopbackServer(t, () => ({
     status: 200,
@@ -129,7 +147,7 @@ test('runVmTestChat Codex slot loopbacks /v1/responses and never /v1/messages', 
   assert.equal(calls.length, 1)
   assert.equal(calls[0].headers['x-kin-vm'], 'vm-codex-01')
   assert.equal(calls[0].headers.authorization, 'Bearer test-master-key')
-  assert.equal(calls[0].headers['user-agent'], 'codex_cli_rs/0.177.3 (linux x86_64)')
+  assert.equal(calls[0].headers['user-agent'], 'codex_cli_rs/0.175.0 (linux x86_64)')
   assert.ok(calls[0].headers['x-codex-installation-id'])
   assert.match(calls[0].headers['session-id'], /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
   assert.equal(calls[0].headers['session-id'].startsWith('kin-test-'), false)
@@ -212,6 +230,10 @@ test('runVmTestChat Codex slot refreshes OAuth after wrapped 401', async (t) => 
   assert.equal(result.ok, true)
   assert.equal(result.text, 'after refresh')
   assert.equal(calls.length, 2)
+  assert.deepEqual(
+    calls.map((call) => call.headers['user-agent']),
+    ['codex_cli_rs/0.176.0 (linux x86_64)', 'codex_cli_rs/0.176.0 (linux x86_64)'],
+  )
   assert.ok(result.log.some((l) => /尝试刷新 OAuth/.test(l.message)))
   const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-codex-01', 'codex-credentials.json'), 'utf8'))
   assert.equal(saved.accounts[0].access_token, 'at-new')
@@ -239,6 +261,82 @@ test('runVmTestChat distinguishes disabled or missing GPT models from non-GPT mo
     assert.equal(result.ok, false)
     assert.equal(result.error?.code, code, model)
   }
+})
+
+// Issue #4128: Chat `input_audio` used to be dropped by `userContentParts`, so the converted
+// Codex Responses body still returned 200 with the audio gone.
+test('Chat -> Codex keeps input_audio in order and rejects unforwardable audio with a 4xx code', () => {
+  const text = { type: 'text', text: 'Transcribe.' }
+  const wav = { type: 'input_audio', input_audio: { format: 'wav', data: 'UklGRg==' } }
+
+  const mixed = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: [text, wav] }],
+  })
+  assert.equal(mixed.ok, true)
+  assert.deepEqual(mixed.body.input[0].content, [
+    { type: 'input_text', text: 'Transcribe.' },
+    { type: 'input_audio', input_audio: { data: 'UklGRg==', format: 'wav' } },
+  ])
+
+  // Audio-only turns must not collapse into an empty user message either.
+  const audioOnly = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: [wav] }],
+  })
+  assert.equal(audioOnly.ok, true)
+  assert.deepEqual(audioOnly.body.input[0].content, [
+    { type: 'input_audio', input_audio: { data: 'UklGRg==', format: 'wav' } },
+  ])
+
+  // A `data:audio/<mime>;base64,` URL names the format and must not leak the prefix into `data`.
+  const dataUrl = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [
+      { role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'data:audio/mpeg;base64,SUQz' } }] },
+    ],
+  })
+  assert.deepEqual(dataUrl.body.input[0].content, [
+    { type: 'input_audio', input_audio: { data: 'SUQz', format: 'mp3' } },
+  ])
+
+  // Images keep their existing mapping next to audio.
+  const withImage = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://e.test/a.png' } }, wav] }],
+  })
+  assert.deepEqual(
+    withImage.body.input[0].content.map((p) => p.type),
+    ['input_image', 'input_audio'],
+  )
+
+  // Unsupported format / missing data fail loudly instead of being silently stripped.
+  const flac = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [
+      { role: 'user', content: [text, { type: 'input_audio', input_audio: { format: 'flac', data: 'AAAA' } }] },
+    ],
+  })
+  assert.equal(flac.ok, false)
+  assert.equal(flac.code, 'unsupported_audio_format')
+  assert.match(flac.message, /wav, mp3/)
+
+  const noData = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { format: 'wav', data: '   ' } }] }],
+  })
+  assert.equal(noData.ok, false)
+  assert.equal(noData.code, 'invalid_audio_input')
+
+  // Text-only requests stay byte-identical to the pre-fix conversion.
+  const textOnly = toCodexResponses('openai.chat', {
+    model: 'gpt-6.3-astra',
+    messages: [{ role: 'user', content: [text] }],
+  })
+  assert.equal(textOnly.ok, true)
+  assert.deepEqual(textOnly.body.input, [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Transcribe.' }] },
+  ])
 })
 
 test('resolveTestModels(vm_id) returns only GPT ids and responses protocol', async (t) => {
@@ -534,4 +632,110 @@ test('ABI 2 shared single-writer: syncCodexCatalog delegates 401 refresh to shar
   assert.equal(unavailable.error, 'binary_missing')
   assert.equal(oauthCalls, 0)
   assert.equal(fs.readFileSync(credPath, 'utf8'), beforeRaw)
+})
+
+test('Codex default client/catalog version is 0.180.0 and manual user_agent overrides stay effective (#4003)', async (t) => {
+  assert.equal(CODEX_APP_VERSION, '0.180.0')
+  assert.equal(CODEX_CATALOG_DEFAULT_VERSION, '0.180.0')
+  assert.equal(CODEX_USER_AGENT, 'codex_cli_rs/0.180.0 (linux x86_64)')
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-default-ua-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const cachePath = path.join(dir, 'catalog.json')
+  const offline = async () => {
+    throw new Error('offline')
+  }
+
+  const resolved = await resolveCodexCatalogVersion({ cachePath, fetchImpl: offline })
+  assert.deepEqual(resolved, { ok: true, version: '0.180.0', source: 'default' })
+
+  const seenCatalog = []
+  const catalog = await fetchChatgptModelCatalog({
+    accessToken: 'tok-pro',
+    catalogVersionCachePath: cachePath,
+    versionFetchImpl: offline,
+    fetchImpl: async (url, init = {}) => {
+      seenCatalog.push({ url: String(url), headers: init.headers })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ models: [{ slug: 'gpt-6.3-astra', minimal_client_version: '0.180.0' }] }),
+      }
+    },
+  })
+  assert.equal(catalog.ok, true)
+  assert.deepEqual(catalog.ids, ['gpt-6.3-astra'])
+  assert.equal(new URL(seenCatalog[0].url).searchParams.get('client_version'), '0.180.0')
+  assert.equal(seenCatalog[0].headers['user-agent'], 'codex_cli_rs/0.180.0 (linux x86_64)')
+  assert.equal(seenCatalog[0].headers.version, '0.180.0')
+
+  const oauthAgents = []
+  const oauthFetch = async (_url, init = {}) => {
+    oauthAgents.push(init.headers?.['user-agent'])
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ access_token: 'at', refresh_token: 'rt', expires_in: 60 }),
+    }
+  }
+  const autoUa = codexUserAgentOverride({ codex: { user_agent: 'auto' } }) || undefined
+  const manualUa = codexUserAgentOverride({ codex: { user_agent: 'codex_cli_rs/0.181.0 (linux x86_64)' } }) || undefined
+  await refreshCodexAccessToken({ refreshToken: 'rt', fetchImpl: oauthFetch, userAgent: autoUa })
+  await exchangeCodexAuthorizationCode({ code: 'c', codeVerifier: 'v', fetchImpl: oauthFetch, userAgent: autoUa })
+  await refreshCodexAccessToken({ refreshToken: 'rt', fetchImpl: oauthFetch, userAgent: manualUa })
+  assert.deepEqual(oauthAgents, [
+    'codex_cli_rs/0.180.0 (linux x86_64)',
+    'codex_cli_rs/0.180.0 (linux x86_64)',
+    'codex_cli_rs/0.181.0 (linux x86_64)',
+  ])
+})
+
+test('handleCodexSearch falls back to codex_cli_rs/0.180.0 (linux x86_64) for user_agent=auto and honors manual override (#4003)', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-search-ua-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  seedCodexVm(root)
+
+  const runSearch = async (userAgentSetting) => {
+    const seen = []
+    const res = {}
+    const logBag = {}
+    const stats = { errors: 0, requests: 0, by_route: {} }
+    const out = await handleCodexSearch({
+      req: { headers: { 'user-agent': 'curl/8.0' }, apiKeyKind: 'user' },
+      res,
+      body: { model: 'gpt-6.3-astra', query: 'status' },
+      logBag,
+      stats,
+      json: (_r, status, body) => ({ status, body }),
+      routing: { codex: { user_agent: userAgentSetting } },
+      projectRoot: root,
+      schedulerRuntime: createMockSchedulerRuntime({
+        nodes: [{ node_type: 'codex_vm', node_id: 'vm-codex-01' }],
+      }),
+      ops: {
+        fetchImpl: async (_url, init = {}) => {
+          seen.push(init.headers || {})
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ results: [] }),
+            headers: new Headers(),
+          }
+        },
+      },
+    })
+    assert.equal(out.status, 200)
+    assert.equal(seen.length, 1)
+    return seen[0]
+  }
+
+  const autoHeaders = await runSearch('auto')
+  assert.equal(autoHeaders['user-agent'], 'codex_cli_rs/0.180.0 (linux x86_64)')
+  assert.equal(autoHeaders.originator, 'codex_cli_rs')
+  assert.equal(autoHeaders.version, '0.180.0')
+
+  const manualHeaders = await runSearch('custom_codex/0.181.0 (darwin arm64)')
+  assert.equal(manualHeaders['user-agent'], 'custom_codex/0.181.0 (darwin arm64)')
+  assert.equal(manualHeaders.originator, 'custom_codex')
+  assert.equal(manualHeaders.version, '0.181.0')
 })

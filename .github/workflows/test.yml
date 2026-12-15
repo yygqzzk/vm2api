@@ -59,6 +59,7 @@ jobs:
               - 'src/**'
               - 'scripts/**'
               - 'web/**'
+              - 'contracts/**'
               - 'api-kernel/**'
               - 'redact/**'
               - 'scheduler/**'
@@ -154,12 +155,12 @@ jobs:
             worker/go.sum
             api-kernel/go.sum
             redact/go.sum
-      - uses: dtolnay/rust-toolchain@1.86.0
+      - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         env:
-          RUSTUP_TOOLCHAIN: '1.86.0'
+          RUSTUP_TOOLCHAIN: '1.98.0'
         with:
           workspaces: scheduler
       - name: pinned payload
@@ -174,6 +175,8 @@ jobs:
         run: python3 -m unittest discover -s test/deploy -p test_cutover_backup.py -v
       - name: backend syntax
         run: find src scripts -name '*.mjs' -print0 | xargs -0 -n1 node --check
+      - name: contract checks
+        run: npm run test:contracts
       - name: backend tests
         env:
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
@@ -181,7 +184,7 @@ jobs:
         run: |
           python3 test/unit/gemini-host-license-align.py
           (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
-          (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy && mkdir -p ../bin && cp target/release/kin-scheduler ../bin/kin-scheduler && cp target/release/kin-gateway ../bin/kin-gateway && cp target/release/kin-proxy ../bin/kin-proxy)
+          (cd scheduler && RUSTUP_TOOLCHAIN=1.98.0 cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy && mkdir -p ../bin && cp target/release/kin-scheduler ../bin/kin-scheduler && cp target/release/kin-gateway ../bin/kin-gateway && cp target/release/kin-proxy ../bin/kin-proxy)
           VM2API_TEST_CONCURRENCY=4 npm run test:unit
       - name: Go tests
         run: |
@@ -191,7 +194,7 @@ jobs:
       - name: Rust scheduler checks
         working-directory: scheduler
         env:
-          RUSTUP_TOOLCHAIN: '1.86.0'
+          RUSTUP_TOOLCHAIN: '1.98.0'
         run: |
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
@@ -361,10 +364,11 @@ jobs:
               cp -a image-crag/. share/crag/
               test -x "$KIN_CODEX_KERNEL_BIN"
               node --test --test-name-pattern="bundled Codex credential import" test/unit/panel-vm-create.test.mjs
+              node --test --test-name-pattern="WebSocket replay omits incompatible" test/unit/responses-ws.test.mjs
               exec node --test test/unit/fork-codex-stream.test.mjs \
                 test/unit/codex-slot-pool.test.mjs \
                 test/unit/codex-kernel-client.test.mjs \
-                test/unit/codex-models.test.mjs \
+                test/unit/codex-oauth.test.mjs \
                 test/unit/oauth-auth-url.test.mjs \
                 test/unit/database-metrics.test.mjs \
                 test/unit/gateway-retry.test.mjs \
@@ -374,7 +378,7 @@ jobs:
                 test/unit/slot-browser-*.test.mjs \
                 test/unit/proxy-geo-refresh.test.mjs \
                 test/unit/proxy-timezone-api.test.mjs \
-                test/unit/codex-reauth-unrest.test.mjs
+                test/unit/codex-shared-reconcile-busy.test.mjs
             '
       - name: isolated panel and bundled kernel startup
         if: needs.changes.outputs.control_image == 'true'

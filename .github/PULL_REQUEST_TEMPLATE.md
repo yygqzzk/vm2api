@@ -1,16 +1,9 @@
 <!--
-提交前确认两件事：
+先核对目标仓库和分支。
+- 本 fork 的功能与修复从 origin/main 建 fork/<topic>，PR 目标为 yygqzzk/vm2api:main。见 docs/fork/REPO.md。
+- 向作者仓库 dofastted/vm2api 贡献时，常规 PR 目标为 dev。发版与 hotfix 见 docs/DEVELOPMENT.md。
 
-1. 目标分支（base）必须是 `dev`。功能与修复 PR 一律指向 `dev`；`main` 只接受
-   `dev → main` 的发版 PR 或 `hotfix/<slug>`，tag 只打在 `main` 上。
-   base 选错不用重开 PR：点标题下方的 base 下拉框改成 `dev` 即可。
-2. 分支从 `origin/dev` 切出，命名 `feat|fix|chore/<slug>`，不要叠在别的任务分支上。
-
-完整规则见 docs/DEVELOPMENT.md。
-
-The base branch must be `dev`, branched from `origin/dev`. `main` only takes release
-PRs from `dev` or `hotfix/<slug>`. If you opened this against `main`, switch the base
-with the dropdown above — there is no need to reopen the PR.
+Target yygqzzk/vm2api:main for fork changes. Use dofastted/vm2api:dev for regular upstream contributions.
 -->
 
 ## 问题与结果

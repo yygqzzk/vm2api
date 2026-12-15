@@ -1,68 +1,64 @@
-# Fork：Codex 首包优化与部署
+# Fork 构建、上线与回滚
 
-本目录对应 `yygqzzk/vm2api` 的二开，不修改上游安装脚本、payload 清单、默认 Compose、`VERSION` 或发布流程。
+标准发布从 `yygqzzk/vm2api:main` 的 [ci](REPO.md#ci) 取得已验收的 Linux amd64 镜像，按 digest 切换控制面。作者的 `install.sh` 和面板官方升级会覆盖 fork 镜像。
 
-## 行为边界
+## 确认发布对象
 
-Codex HTTP 流式 Responses 收到输出事件或完成、未完成终态时释放缓冲的生命周期事件。输出前收到明确过载拒绝可按预算重试。上游已创建响应后断线时，网关返回 `outcome-unknown`。显式 `previous_response_id` 的请求只可在原账号重试。
+1. 记录合入后的远端 `main` 完整 SHA。以下命令在 fork 仓库根目录执行。核对构建的仓库、分支、事件和 `headSha`。
+2. 查看 `fork-images-amd64` 的实际步骤。控制面要求镜像内回归、隔离面板与内核启动、推送 GHCR 全部成功。仅有 PR 验证或跳过构建的成功记录不能上线。
+3. 从任务摘要或推送日志取 `ghcr.io/yygqzzk/vm2api@sha256:…`。若只有文档改动，通常沿用现网镜像。确需构建时在 `main` 手动触发 `ci`。
+4. 需要更新槽位浏览器时，另核对同一提交的浏览器验收和 `ghcr.io/yygqzzk/vm2api-slot-browser@sha256:…`，在预演和切换命令都传入 `--browser-image`。省略时沿用现网浏览器。
 
-原生 WebSocket 收到有效的 `response.created` 或 `response.in_progress` 时立即转发 response ID，供 `response.interrupt` 和后续轮次使用。
+```sh
+REPO=yygqzzk/vm2api
+REV=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)
+gh run list --repo "$REPO" --workflow test.yml --branch main --commit "$REV"
+gh run view "$RUN_ID" --repo "$REPO" --json event,headSha,conclusion,jobs
+```
 
-`first_byte_ms` 计到首个上游协议事件，`first_token_ms` 计到实际生成内容。
+`RUN_ID` 取自上一步列表。`VERSION` 用于核对作者基线，`fork-<完整 SHA>` 用于定位镜像。记录 registry digest、平台及 OCI revision，容器本地 image ID 单独记录。
 
-提交条件见 `src/lib/transport/codex-kernel-client.mjs`，回归入口是 `test/unit/fork-codex-stream.test.mjs`。
+## 生产切换
 
-## 构建与本机隔离验证
+1. 用运维入口查目标节点，预演前将 `IMAGE` 设为完整的控制面 digest 引用。核对现网提交、回滚镜像、Compose 项目、覆盖文件、挂载和环境来源。输出仅留脱敏摘要。
+2. 比较现网和目标提交的数据库迁移、[载荷清单](../../deploy/payload.json) 和 [cutover.py](../../deploy/fork/cutover.py)。验证旧程序能读取升级后的数据。核对部署工具版本、备份空间、浏览器空闲状态和所有槽位健康，安排排空窗口。
+3. 预演只展示现场与命令。正式调用先执行 `preflight`，拉取并核验 revision、平台和 Compose 差异，再执行 `deploy`。切换前确认备份对应当前容器。本次需新快照时，先在目标机执行 `vm2api-cutover backup --image "$IMAGE" --revision "$REV"`，传入同一组镜像参数。
+4. 工具校验备份、暂停调度、等待在途和排队请求归零，仅替换 `vm2api`。随后预热运行中的内核，恢复调度并逐槽比对。保留现场 `.env`、路由、账号、数据库、持久卷和已有槽容器。
 
-- **完整源码构建（`linux/amd64`）：**
-  ```bash
-  REV=$(git rev-parse --short=12 HEAD)
-  docker build --platform linux/amd64 -f Dockerfile \
-    --label org.opencontainers.image.source=https://github.com/yygqzzk/vm2api \
-    --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
-    --label io.vm2api.fork.feature=codex-overload-failover \
-    -t "local/vm2api:fork-$REV" .
-  ```
-- **本机隔离运行（不挂载本机 Docker socket，不导入线上账号，只能验控制面与模拟内核 HTTP/SSE 链路）：**
-  ```bash
-  mkdir -p .local/fork-docker/{data,vms,config}
-  python3 - <<'PY'
-  import os, secrets
-  p = '.local/fork-docker.env'
-  if not os.path.exists(p):
-      fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-      with os.fdopen(fd, 'w') as f:
-          for k in ('VM2API_LOCAL_API_KEY', 'VM2API_LOCAL_ADMIN_PASSWORD', 'VM2API_LOCAL_DB_SECRET'):
-              f.write(f'{k}={secrets.token_hex(24)}\n')
-  PY
-  docker compose --env-file .local/fork-docker.env -f deploy/fork/compose.local.yml -p vm2api-fork-local up -d --build
-  curl -fsS http://127.0.0.1:18787/health
-  ```
-- **流式回归测试：**
-  - 宿主机：`npm ci && node --test test/unit/fork-codex-stream.test.mjs`
-  - 镜像内：`docker run --rm --platform linux/amd64 --entrypoint node --mount type=bind,src="$PWD/test/unit/fork-codex-stream.test.mjs",dst=/opt/vm2api/test/unit/fork-codex-stream.test.mjs,readonly "local/vm2api:fork-$REV" --test test/unit/fork-codex-stream.test.mjs`
+```sh
+OPS="$HOME/Code/dasixda-ops/scripts/ops.sh"
+NODE=$("$OPS" service vm2api)
+"$OPS" deploy-vm2api --node "$NODE" --digest "$IMAGE" --revision "$REV" --dry-run
+```
 
-## 标准化切换（GHCR + cutover.py）
+完成预演和授权核对后执行切换。
 
-`main` 合入后 CI 的 `ghcr-push` 自动推送 `ghcr.io/yygqzzk/vm2api:fork-<完整SHA>` 与 `vm2api-slot-browser`（离线包另保留 7 天兜底）。`deploy/fork/cutover.py` 固化切换流程：**一致性备份（含当前版本的 CRAG、共享 store 中的 CRAG 与 Claude 目录及协议规范，大小取决于本机保留的版本数。排除 `cli-home/.kin` 下可再生内核二进制与 socket，保留最近 `--keep-backups 3` 套）→ `/api/panel/vms/schedule/hold` 暂停调度排空 → 仅替换控制面 → `fleet-update`/`warm` 预热运行中槽位内核 → 逐项验收（失败自动回退，不覆写业务数据库）**。
+```sh
+"$OPS" deploy-vm2api --node "$NODE" --digest "$IMAGE" --revision "$REV"
+```
 
-- **只读与生产切换统一入口（全局技能 `dasixda-ops`，部署须显式指定 `--node`）：**
-  ```bash
-  OPS=~/Code/dasixda-ops/scripts/ops.sh
-  $OPS deploy-vm2api --node <node> --release <完整SHA> --dry-run
-  $OPS deploy-vm2api --node <node> --release <完整SHA>
-  # 或显式指定 digest 与 slot-browser：
-  # $OPS deploy-vm2api --node <node> --digest ghcr.io/yygqzzk/vm2api@sha256:<digest> --revision <SHA> [--browser-image ghcr.io/yygqzzk/vm2api-slot-browser@sha256:<digest>]
-  ```
-- **首次装机与单槽热重载：** 首次在目标机执行 `cd /opt/vm2api && python3 deploy/fork/cutover.py install` 并配只读 GHCR `docker login ghcr.io`。线上单槽抽样重载时，先 `POST /api/panel/vms/schedule/hold`（`{"reason":"...","ids":["<id>"]}`）确认 `paused: 1, drained: true` 后再 `fleet-update`，并在 `finally` 中 `schedule/resume`（省略 `ids` 为整组维护，空数组会被拒绝）。
+## 验收与回滚
 
-## v1.4.287 切换检查
+- 核对 `deployment.json` 的 `deployed`、`passed`、`revision` 和 `backup_dir`。确认 `healthy_required_kernels == required_kernels`，逐槽身份、调度配置、指纹、出口、挂载与受保护数据一致。区分停用槽、额度变化和新增故障。
+- 复查 `/health`、`/cc`、调度恢复、业务错误及本次变更。用运行容器的 Compose 标签核对覆盖链，保留生效的 `compose.candidate.yml`，确认重建仍选中对应 digest。跨版本另核对迁移和载荷结果。
+- 替换后验收失败时工具会尝试回滚。检查 `rolled-back.json`、原镜像身份、调度与健康。手工回滚使用**本次备份目录**里的 `rollback.sh`，随后复核内核预热和调度。脚本还原程序与受保护载荷，保留业务数据。数据库恢复需要独立方案及授权。
+- PostgreSQL 备份为经 `pg_restore` 读取验证的 `postgres.dump`，另校验 SHA-256。旧 SQLite 部署使用在线 backup API。工具默认在成功切换后保留最近三套备份。备份含敏感配置，仅在目标机受限目录保存。
 
-从 `1.4.229` 升至 `1.4.287` 或更新版本时，控制面使用 Rust `kin-scheduler`。隔离 PostgreSQL 18 已验证 007–012 迁移、二启、旧镜像回读及独立库恢复。迁移会把现有端点的 `persona` body policy 改为 `caller`。切换前按实际数据库清点受影响端点。旧粘性记录仍在 `sticky_sessions`，Rust 读取 `scheduler_sticky_bindings`。升级后通过 `/api/panel/scheduler/explain` 验证绑定密钥能够在原账号池内选槽。`1.4.292` 使用上游 Codex 调度和会话策略。
+## 本机隔离验证
 
-线上如使用 Compose PostgreSQL，先安装本候选的 `vm2api-cutover`。切换工具核对控制面配置指向同一 Compose 项目的 PostgreSQL，生成 `postgres.dump`，读完整份归档并保存 SHA-256。数据库回滚演练在隔离库恢复，线上程序回滚走旧镜像并保留当时的业务数据。
+从待验证提交构建本机镜像。先准备 Docker 和 `postgres:18-alpine`，再用[冒烟脚本](../../test/deploy/smoke_control_image.mjs) 创建内部网络和临时 PostgreSQL，检查健康、面板登录、空槽列表和随包 Codex 内核启动。脚本退出时清理临时资源。此项不消耗线上账号额度。
 
-## 生产布局与回滚
+```sh
+REV=$(git rev-parse HEAD)
+docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$REV" -t "local/vm2api:fork-$REV" .
+docker pull postgres:18-alpine
+VM2API_TEST_CONTROL_IMAGE="local/vm2api:fork-$REV" node test/deploy/smoke_control_image.mjs
+python3 -m unittest discover -s test/deploy -p test_cutover_backup.py
+```
 
-- **禁止运行面板官方一键升级或 `install.sh`：** 会将 fork 镜像覆盖回官方版本。保留现网 `/opt/vm2api/.env`、`/opt/vm2api/src/config/`、`/opt/vm2api/data/`、`/root/.vm2api/vms/` 与原 `docker-compose.yml`，仅通过 `compose.fork.yml` 覆盖镜像与 `VM2API_BROWSER_IMAGE`。
-- **备份与回滚：** 严禁直接复制正在使用 WAL 的 `kin.db`，须走在线 backup API 或 `vm2api-cutover`；切换失败或回滚可执行备份目录内的 `rollback.sh`，脚本校验版本归档，停止控制面，恢复并核验已挂载的载荷目录与协议文件，再启动旧镜像。业务数据库、凭证和账号槽保留在原处；跨版本回滚前须核对迁移脚本与 payload 兼容性。
+Codex 历史回放、流式提交与重试按 [Codex 调度说明](CODEX-SCHEDULING.md) 验证。离线交付在 `ci` 选择 `export_archive`，下载 `fork-images-linux-amd64`，两端核对 SHA-256，导入后复查 revision 与平台。
+
+## 首次安装与单槽维护
+
+- 首次部署时将已核验的 `cutover.py` 放在目标安装目录以外执行 `python3 /path/to/cutover.py install --root /opt/vm2api`，并配置只读 GHCR 拉取权限。安装器会复制脚本到目标目录。
+- 单槽重载在 `POST /api/panel/vms/schedule/hold` 传入 `reason` 与非空 `ids`。确认 `paused: 1`、`drained: true` 后执行 `fleet-update`，在 `finally` 中用相同范围调用 `schedule/resume`。省略 `ids` 表示整组维护。

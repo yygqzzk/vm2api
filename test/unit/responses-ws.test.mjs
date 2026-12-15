@@ -7,6 +7,7 @@ import path from 'node:path'
 import { once } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import { WebSocket } from 'ws'
+import { useTestDatabase } from '../lib/pg-test-db.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
@@ -1044,7 +1045,7 @@ test('decodeResponseInterrupt and accepted frame helpers mirror CPR envelope fie
   })
 })
 
-test('real handleProtocol: WebSocket replay sends inline assistant history without its incompatible ID', async () => {
+test('real handleProtocol: WebSocket replay omits incompatible message and function IDs and preserves call_id', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-message-id-'))
   writeGptVm(root, 'vm-gpt-a')
   const assistant = {
@@ -1052,7 +1053,12 @@ test('real handleProtocol: WebSocket replay sends inline assistant history witho
     role: 'assistant',
     content: [{ type: 'output_text', text: 'Earlier answer' }],
   }
-  const output = [{ ...assistant, id: 'item_previous' }]
+  const call = { type: 'function_call', name: 'lookup', arguments: '{}', call_id: 'call_lookup' }
+  const result = { type: 'function_call_output', call_id: call.call_id, output: 'Found' }
+  const output = [
+    { ...assistant, id: 'item_previous' },
+    { ...call, id: 'item_call' },
+  ]
   const sent = []
   const live = await listenWithHandleProtocol(root, {
     requestLog: {
@@ -1063,7 +1069,7 @@ test('real handleProtocol: WebSocket replay sends inline assistant history witho
     codexOps: {
       streamCodexKernel: async ({ envelope, onEvent }) => {
         sent.push(envelope)
-        if (envelope.body.input.some((item) => item.type === 'message' && item.id === output[0].id)) {
+        if (envelope.body.input.some((item) => item.id?.startsWith('item_'))) {
           return { ok: false, status: 400, body: { error: { code: 'invalid_id_prefix' } } }
         }
         const response = { id: 'resp_message_' + sent.length, status: 'completed', output }
@@ -1090,14 +1096,14 @@ test('real handleProtocol: WebSocket replay sends inline assistant history witho
         type: 'response.create',
         model: 'gpt-5.4',
         previous_response_id: completed.response.id,
-        input: 'Continue',
+        input: [{ ...result, id: 'item_result' }],
         store: false,
       }),
     )
     const continued = await followUp
     assert.equal(continued.type, 'response.completed', continued.error?.code)
     assert.equal(sent.length, 2)
-    assert.deepEqual(sent[1].body.input[1], assistant)
+    assert.deepEqual(sent[1].body.input.slice(1), [assistant, call, result])
     assert.deepEqual(sent[1].options.ws_replay, { previous_response_id: completed.response.id })
   } finally {
     opened?.ws?.close()
@@ -1226,10 +1232,10 @@ test('real handleProtocol: interrupt after hop finish bills once without duplica
   }
 })
 
-test('real handleProtocol: a Codex incomplete response reaches WebSocket and its usage counts toward quota', async () => {
+test('real handleProtocol: a Codex incomplete response reaches WebSocket and its usage counts toward quota', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-key-quota-'))
   writeGptVm(root, 'vm-gpt-a')
-  const keys = new ApiKeyStore({ dataDir: fs.mkdtempSync(path.join(root, 'keys-')) })
+  const keys = new ApiKeyStore({ db: await useTestDatabase(t) })
   const key = keys.create({ name: 'gpt', quota: 0.000001 })
   const finishCalls = []
   let hops = 0
@@ -1961,10 +1967,11 @@ test('multiplexed WS frame prompt_cache_key isolates mismatched handshake sessio
   }
 })
 
-test('real handleProtocol + StickyRouter keeps distinct outbound_session_id per prompt_cache_key on one WS', async () => {
+test('real handleProtocol + StickyRouter keeps distinct outbound_session_id per prompt_cache_key on one WS', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-pool-iso-'))
   writeGptVm(root, 'vm-gpt-a')
   const stickyRouter = new StickyRouter({
+    db: await useTestDatabase(t),
     dataDir: path.join(root, 'data'),
     config: { sticky: { enabled: true, mode: 'conversation', ttl_seconds: 3600 } },
   })
@@ -2045,7 +2052,6 @@ test('real handleProtocol + StickyRouter keeps distinct outbound_session_id per 
     await once(ws, 'close')
   } finally {
     await live.close()
-    stickyRouter.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
@@ -2101,10 +2107,11 @@ test('sessionless Responses WS previous_response_id chain propagates stable _res
   }
 })
 
-test('7-slot pool + real handleProtocol + kin-scheduler keeps sessionless WS warmup, previous_response_id, and unchained follow-ups on the same slot', async () => {
+test('7-slot pool + real handleProtocol + kin-scheduler keeps sessionless WS warmup, previous_response_id, and unchained follow-ups on the same slot', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-7slot-'))
   for (let i = 1; i <= 7; i += 1) writeGptVm(root, `vm-gpt-${i}`)
   const stickyRouter = new StickyRouter({
+    db: await useTestDatabase(t),
     dataDir: path.join(root, 'data'),
     config: { sticky: { enabled: true, mode: 'conversation', ttl_seconds: 3600 } },
   })
@@ -2229,15 +2236,15 @@ test('7-slot pool + real handleProtocol + kin-scheduler keeps sessionless WS war
     assert.ok(firstTurnSlots.size > 1, 'initial turns must distribute across multiple slots in the 7-slot pool')
   } finally {
     await live.close()
-    stickyRouter.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('real handleProtocol + kin-scheduler isolates client_metadata.session_id and client_metadata.thread_id across 4 GPT slots on one WS', async () => {
+test('real handleProtocol + kin-scheduler isolates client_metadata.session_id and client_metadata.thread_id across 4 GPT slots on one WS', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-client-meta-'))
   for (let i = 1; i <= 4; i += 1) writeGptVm(root, `vm-cm-${i}`)
   const stickyRouter = new StickyRouter({
+    db: await useTestDatabase(t),
     dataDir: path.join(root, 'data'),
     config: { sticky: { enabled: true, mode: 'conversation', ttl_seconds: 3600 } },
   })
@@ -2333,7 +2340,6 @@ test('real handleProtocol + kin-scheduler isolates client_metadata.session_id an
     await once(ws, 'close')
   } finally {
     await live.close()
-    stickyRouter.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

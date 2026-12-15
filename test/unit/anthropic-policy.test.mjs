@@ -835,8 +835,8 @@ test('valid unique tool names are not changed', () => {
 
 test('third-party rewrites reserve unchanged names in either declaration order', () => {
   for (const names of [
-    ['read_file', 'mcp__read_file'],
-    ['mcp__read_file', 'read_file'],
+    ['read_file', 'mcp__ext__read_file'],
+    ['mcp__ext__read_file', 'read_file'],
   ]) {
     const input = {
       tools: names.map((name) => ({ name, input_schema: { type: 'object' } })),
@@ -847,7 +847,7 @@ test('third-party rewrites reserve unchanged names in either declaration order',
     }
     const out = scrubUpstreamClientBody(input)
     assert.equal(new Set(out.body.tools.map((tool) => tool.name)).size, 2)
-    assert.equal(out.body.tools[names.indexOf('mcp__read_file')].name, 'mcp__read_file')
+    assert.equal(out.body.tools[names.indexOf('mcp__ext__read_file')].name, 'mcp__ext__read_file')
     assert.equal(out.body.tool_choice.name, out.body.tools[names.indexOf('read_file')].name)
     assert.deepEqual(
       restoreToolNames({ content: out.body.messages[0].content }, out.reverse).content.map((block) => block.name),
@@ -922,13 +922,13 @@ test('third-party Hermes body is rewritten before the upstream hop', () => {
       },
     ],
   })
-  assert.equal(result.body.tools[0].name, 'mcp__read_file')
-  assert.equal(result.body.tools[1].name, 'mcp__filesystem_read')
+  assert.equal(result.body.tools[0].name, 'mcp__ext__read_file')
+  assert.equal(result.body.tools[1].name, 'mcp__ext__mcp_filesystem_read')
   assert.equal(result.body.tools[2].name, 'web_search')
-  assert.equal(result.body.tool_choice.name, 'mcp__read_file')
-  assert.equal(result.body.messages[1].content[0].name, 'mcp__filesystem_read')
-  assert.equal(result.reverse.mcp__read_file, 'read_file')
-  assert.equal(result.reverse.mcp__filesystem_read, 'mcp_filesystem_read')
+  assert.equal(result.body.tool_choice.name, 'mcp__ext__read_file')
+  assert.equal(result.body.messages[1].content[0].name, 'mcp__ext__mcp_filesystem_read')
+  assert.equal(result.reverse.mcp__ext__read_file, 'read_file')
+  assert.equal(result.reverse.mcp__ext__mcp_filesystem_read, 'mcp_filesystem_read')
   assert.match(result.body.system[0].text, /Claude Code/)
   assert.match(result.body.system[0].text, /Anthropic/)
   assert.match(result.body.system[0].text, /claude-code/)
@@ -963,9 +963,9 @@ test('official Claude Code tool names stay, stray mcp_ names do not', () => {
     { official: true },
   )
   assert.equal(result.body.tools[0].name, 'Bash')
-  assert.equal(result.body.tools[1].name, 'mcp__filesystem_read')
+  assert.equal(result.body.tools[1].name, 'mcp__ext__mcp_filesystem_read')
   assert.equal(result.body.messages[0].content[0].name, 'Bash')
-  assert.equal(result.reverse.mcp__filesystem_read, 'mcp_filesystem_read')
+  assert.equal(result.reverse.mcp__ext__mcp_filesystem_read, 'mcp_filesystem_read')
   assert.equal(result.reverse.Bash, undefined)
 })
 
@@ -995,7 +995,7 @@ test('native client scrub shares untouched blocks without modifying tool history
   assert.deepEqual(body, original)
   assert.equal(optimized.body.messages[0].content[0], text)
   assert.equal(optimized.body.tools[0].input_schema, schema)
-  assert.deepEqual(optimized.reverse, { mcp__lookup: 'lookup' })
+  assert.deepEqual(optimized.reverse, { mcp__ext__lookup: 'lookup' })
 })
 
 test('#953 third-party scrub rewrites tool_reference inside tool_result history', () => {
@@ -1026,11 +1026,11 @@ test('#953 third-party scrub rewrites tool_reference inside tool_result history'
       },
     ],
   })
-  assert.equal(result.body.tools[0].name, 'mcp__ToolSearch')
-  assert.equal(result.body.tools[1].name, 'mcp__WebSearch')
-  assert.equal(result.body.messages[0].content[0].name, 'mcp__ToolSearch')
-  assert.equal(result.body.messages[1].content[0].content[0].tool_name, 'mcp__WebSearch')
-  assert.equal(result.reverse.mcp__WebSearch, 'WebSearch')
+  assert.equal(result.body.tools[0].name, 'mcp__ext__ToolSearch')
+  assert.equal(result.body.tools[1].name, 'mcp__ext__WebSearch')
+  assert.equal(result.body.messages[0].content[0].name, 'mcp__ext__ToolSearch')
+  assert.equal(result.body.messages[1].content[0].content[0].tool_name, 'mcp__ext__WebSearch')
+  assert.equal(result.reverse.mcp__ext__WebSearch, 'WebSearch')
 })
 
 test('third-party tool additions and removals follow the declared tool name', () => {
@@ -1048,10 +1048,10 @@ test('third-party tool additions and removals follow the declared tool name', ()
     ],
   }
   const normalized = toStandardAnthropicBody(body).body
-  assert.equal(normalized.tools[0].name, 'mcp__lookup_doc')
+  assert.equal(normalized.tools[0].name, 'mcp__ext__lookup_doc')
   assert.deepEqual(
     normalized.messages[1].content.map((block) => block.tool.name),
-    ['mcp__lookup_doc', 'mcp__lookup_doc'],
+    ['mcp__ext__lookup_doc', 'mcp__ext__lookup_doc'],
   )
   assert.deepEqual(
     body.messages[1].content.map((block) => block.tool.name),
@@ -1059,10 +1059,10 @@ test('third-party tool additions and removals follow the declared tool name', ()
   )
   // V5: non-official tool names are STILL rewritten even when official: true.
   const officialNonCc = toStandardAnthropicBody(body, { official: true }).body
-  assert.equal(officialNonCc.tools[0].name, 'mcp__lookup_doc')
+  assert.equal(officialNonCc.tools[0].name, 'mcp__ext__lookup_doc')
   assert.deepEqual(
     officialNonCc.messages[1].content.map((block) => block.tool.name),
-    ['mcp__lookup_doc', 'mcp__lookup_doc'],
+    ['mcp__ext__lookup_doc', 'mcp__ext__lookup_doc'],
   )
   // Verified official PascalCase CC built-ins stay untouched when official: true.
   const officialBody = {
@@ -1116,24 +1116,26 @@ test('inline tool_addition tool_definition renames definition.name, scrubs descr
   }
   const { body: out, reverse } = toStandardAnthropicBody(body)
   assert.equal(out.messages[0].role, 'system')
-  assert.equal(out.messages[0].content[0].tool.definition.name, 'mcp__lookup_inline')
+  assert.equal(out.messages[0].content[0].tool.definition.name, 'mcp__ext__lookup_inline')
   assert.doesNotMatch(out.messages[0].content[0].tool.definition.description, /OpenCode/i)
-  assert.equal(out.tool_choice.name, 'mcp__lookup_inline')
-  assert.equal(out.messages[2].content[0].name, 'mcp__lookup_inline')
-  assert.equal(out.messages[4].content[0].tool.name, 'mcp__lookup_inline')
-  assert.equal(reverse.mcp__lookup_inline, 'lookup_inline')
+  assert.equal(out.tool_choice.name, 'mcp__ext__lookup_inline')
+  assert.equal(out.messages[2].content[0].name, 'mcp__ext__lookup_inline')
+  assert.equal(out.messages[4].content[0].tool.name, 'mcp__ext__lookup_inline')
+  assert.equal(reverse.mcp__ext__lookup_inline, 'lookup_inline')
 })
 
 test('#953 client-supplied mcp__ names in tool_reference stay unchanged', () => {
   const result = scrubUpstreamClientBody({
     tools: [
-      { name: 'mcp__ToolSearch', input_schema: { type: 'object' } },
-      { name: 'mcp__WebSearch', defer_loading: true, input_schema: { type: 'object' } },
+      { name: 'mcp__ext__ToolSearch', input_schema: { type: 'object' } },
+      { name: 'mcp__ext__WebSearch', defer_loading: true, input_schema: { type: 'object' } },
     ],
     messages: [
       {
         role: 'assistant',
-        content: [{ type: 'tool_use', id: 't1', name: 'mcp__ToolSearch', input: { query: 'select:mcp__WebSearch' } }],
+        content: [
+          { type: 'tool_use', id: 't1', name: 'mcp__ext__ToolSearch', input: { query: 'select:mcp__ext__WebSearch' } },
+        ],
       },
       {
         role: 'user',
@@ -1141,17 +1143,17 @@ test('#953 client-supplied mcp__ names in tool_reference stay unchanged', () => 
           {
             type: 'tool_result',
             tool_use_id: 't1',
-            content: [{ type: 'tool_reference', tool_name: 'mcp__WebSearch' }],
+            content: [{ type: 'tool_reference', tool_name: 'mcp__ext__WebSearch' }],
           },
         ],
       },
     ],
   })
-  assert.equal(result.body.tools[0].name, 'mcp__ToolSearch')
-  assert.equal(result.body.tools[1].name, 'mcp__WebSearch')
-  assert.equal(result.body.messages[0].content[0].name, 'mcp__ToolSearch')
-  assert.equal(result.body.messages[1].content[0].content[0].tool_name, 'mcp__WebSearch')
-  assert.equal(result.reverse.mcp__WebSearch, undefined)
+  assert.equal(result.body.tools[0].name, 'mcp__ext__ToolSearch')
+  assert.equal(result.body.tools[1].name, 'mcp__ext__WebSearch')
+  assert.equal(result.body.messages[0].content[0].name, 'mcp__ext__ToolSearch')
+  assert.equal(result.body.messages[1].content[0].content[0].tool_name, 'mcp__ext__WebSearch')
+  assert.equal(result.reverse.mcp__ext__WebSearch, undefined)
 })
 
 test('#953 official passthrough leaves tool_reference names untouched', () => {
@@ -1193,12 +1195,12 @@ test('#953 tool_search_tool_result history rewrites tool_references', () => {
       },
     ],
   })
-  assert.equal(result.body.tools[0].name, 'mcp__WebSearch')
-  assert.equal(result.body.messages[0].content[0].tool_references[0].tool_name, 'mcp__WebSearch')
+  assert.equal(result.body.tools[0].name, 'mcp__ext__WebSearch')
+  assert.equal(result.body.messages[0].content[0].tool_references[0].tool_name, 'mcp__ext__WebSearch')
 })
 
 test('#953 restoreToolNames maps tool_reference fields back to client names', () => {
-  const reverse = { mcp__WebSearch: 'WebSearch' }
+  const reverse = { mcp__ext__WebSearch: 'WebSearch' }
   const response = restoreToolNames(
     {
       type: 'message',
@@ -1206,12 +1208,12 @@ test('#953 restoreToolNames maps tool_reference fields back to client names', ()
         {
           type: 'tool_search_tool_result',
           tool_use_id: 't1',
-          tool_references: [{ tool_name: 'mcp__WebSearch' }],
+          tool_references: [{ tool_name: 'mcp__ext__WebSearch' }],
         },
         {
           type: 'tool_result',
           tool_use_id: 't2',
-          content: [{ type: 'tool_reference', tool_name: 'mcp__WebSearch' }],
+          content: [{ type: 'tool_reference', tool_name: 'mcp__ext__WebSearch' }],
         },
       ],
     },
@@ -1240,8 +1242,8 @@ test('tool_search_tool_result rewrites and restores nested content.tool_referenc
       },
     ],
   })
-  assert.equal(scrubbed.body.tools[0].name, 'mcp__hot_topics_daily')
-  assert.equal(scrubbed.body.messages[0].content[0].content.tool_references[0].tool_name, 'mcp__hot_topics_daily')
+  assert.equal(scrubbed.body.tools[0].name, 'mcp__ext__hot_topics_daily')
+  assert.equal(scrubbed.body.messages[0].content[0].content.tool_references[0].tool_name, 'mcp__ext__hot_topics_daily')
   const restored = restoreToolNames(
     {
       type: 'message',
@@ -1251,7 +1253,7 @@ test('tool_search_tool_result rewrites and restores nested content.tool_referenc
           tool_use_id: 'srvtoolu_1',
           content: {
             type: 'tool_search_tool_search_result',
-            tool_references: [{ type: 'tool_reference', tool_name: 'mcp__hot_topics_daily' }],
+            tool_references: [{ type: 'tool_reference', tool_name: 'mcp__ext__hot_topics_daily' }],
           },
         },
       ],
@@ -1278,9 +1280,9 @@ test('front clean rewrites Hermes into standard Anthropic blocks before persona'
   )
   assert.match(result.body.system.map((block) => block.text).join('\n'), /Claude Code from Anthropic/)
   assert.deepEqual(result.body.messages[0].content, [{ type: 'text', text: 'hi' }])
-  assert.equal(result.body.tools[0].name, 'mcp__read_file')
+  assert.equal(result.body.tools[0].name, 'mcp__ext__read_file')
   assert.equal(result.body.tools[0].description, 'Claude Code read')
-  assert.equal(result.reverse.mcp__read_file, 'read_file')
+  assert.equal(result.reverse.mcp__ext__read_file, 'read_file')
 })
 
 test('duplicate names keep one canonical reference as history grows', () => {

@@ -40,7 +40,12 @@ import {
 import { modelsDevMeta } from './price-catalog.mjs'
 import { listOfficialModels, validateOfficialModel } from '../protocol/models.mjs'
 import { refreshCodexSlotAccessToken } from '../oauth/openai-quota.mjs'
-import { fetchChatgptModelCatalog, resolveCodexCatalogVersion, CODEX_USER_AGENT } from '../protocol/codex-models.mjs'
+import {
+  fetchChatgptModelCatalog,
+  resolveCodexCatalogVersion,
+  CODEX_CATALOG_ORIGINATOR,
+  CODEX_CATALOG_VERSION_CACHE_FILE,
+} from '../protocol/codex-models.mjs'
 import { codexUserAgentOverride } from '../protocol/codex-route.mjs'
 import { isGptSeriesId } from '../protocol/gpt-ids.mjs'
 import {
@@ -171,6 +176,11 @@ function isSharedCodexSingleWriter({ fetchImpl, codexKernelOps } = {}) {
   return modeFn() === 'shared'
 }
 
+function catalogVersionCachePath(projectRoot) {
+  const dataDir = String(process.env.KIN_DATA_DIR || '').trim() || path.join(projectRoot, 'data')
+  return path.join(dataDir, CODEX_CATALOG_VERSION_CACHE_FILE)
+}
+
 /**
  * Pull ChatGPT GPT/Codex ids into model_policy.
  * rotate=true (panel sync) may refresh OAuth via refresh_token (per-slot/ABI 1)
@@ -195,12 +205,7 @@ export async function syncCodexCatalog({
   }
   const catalogVersion = await resolveCodexCatalogVersion({
     configuredVersion: catalogClientVersion,
-    cachePath: path.join(
-      String(process.env.KIN_DATA_DIR || '').trim() || path.join(projectRoot, 'data'),
-      'codex-catalog-client.json',
-    ),
-    // Unit callers can provide the already resolved version while keeping
-    // their fetch mock reserved for ChatGPT catalog traffic.
+    cachePath: catalogVersionCachePath(projectRoot),
   })
   if (!catalogVersion.ok) {
     return {
@@ -463,7 +468,7 @@ function extractError(result, { wrapHop = true } = {}) {
   ) {
     message = '本地 cli-hop 内核未就绪，请检查实例运行状态或尝试「恢复服务」；为避免触发 OAuth 额外计费未降级直连。'
   } else if (wrapHop && /no free slot|slot_busy/i.test(blob)) {
-    message = '实例本地并发已占满（非 Anthropic 上游故障），通常因前序中断会话尚未释放并发位所致。'
+    message = '实例本地并发已占满（非 Anthropic 上游故障），通常因前序中断会话尚未释放会话占位所致。'
   } else if (wrapHop && /provider error:.*connection error/i.test(blob)) {
     message = '实例本地内核连接失败（非 Anthropic 上游故障），已清理异常进程，可直接重试。'
   } else if (
@@ -1322,6 +1327,22 @@ export async function runVmTestChat(opts = {}) {
   let headers
   let identitySource = 'slot'
   if (codex) {
+    const catalogVersion = await resolveCodexCatalogVersion({
+      configuredVersion: opts.catalogClientVersion ?? routing.codex?.catalog_client_version,
+      cachePath: catalogVersionCachePath(projectRoot),
+    })
+    if (!catalogVersion.ok) {
+      const message = '无法获取 Codex catalog client 版本'
+      push('error', message)
+      return done({
+        ok: false,
+        vm_id: vmId,
+        model,
+        error: { code: catalogVersion.error, message },
+        log,
+        duration_ms: Date.now() - started,
+      })
+    }
     inbound = {
       model,
       input: codexTextInput(prompt),
@@ -1331,7 +1352,7 @@ export async function runVmTestChat(opts = {}) {
     if (effort) inbound.reasoning = { effort }
     if (serviceTier) inbound.service_tier = serviceTier
     headers = {
-      'user-agent': CODEX_USER_AGENT,
+      'user-agent': `${CODEX_CATALOG_ORIGINATOR}/${catalogVersion.version} (linux x86_64)`,
       'x-codex-installation-id': String(vm.device_id || vm.id),
       'session-id': String(opts.sessionId || '').trim() || randomUUID(),
       accept: 'text/event-stream',

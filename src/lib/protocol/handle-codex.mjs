@@ -3,6 +3,7 @@
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
 import { codexImageStats, codexReplayReceipts, hasSelfContainedInput } from './codex-ws-replay.mjs'
+import { recordCodexOverloadAttempt } from './codex-overload-attempt.mjs'
 import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
@@ -355,7 +356,7 @@ function applyCodexRebuildBody(body, sessionId, mode) {
   return out
 }
 
-function stripIncompatibleCodexMessageIds(input) {
+function stripIncompatibleCodexItemIds(input) {
   const referencedIds = new Set()
   for (const item of input) {
     if (item?.type === 'item_reference') referencedIds.add(item.id)
@@ -363,15 +364,19 @@ function stripIncompatibleCodexMessageIds(input) {
 
   let normalized
   for (const [index, item] of input.entries()) {
-    if (item?.type !== 'message' || typeof item.id !== 'string' || item.id.startsWith('msg_')) continue
-    if (referencedIds.has(item.id)) continue
-    if (!(Array.isArray(item.content) || typeof item.content === 'string') || !item.content.length) continue
+    if (typeof item?.id !== 'string') continue
+    if (item.type === 'message') {
+      if (item.id.startsWith('msg_') || referencedIds.has(item.id)) continue
+      if (!(Array.isArray(item.content) || typeof item.content === 'string') || !item.content.length) continue
+    } else if (item.type === 'function_call' || item.type === 'function_call_output') {
+      if (item.id.startsWith('fc')) continue
+    } else continue
 
-    // Inline history already has the message body. Omit incompatible IDs instead of inventing an upstream reference.
+    // Inline tool pairs use call_id. Omit the invalid item ID without inventing an upstream reference.
     normalized ??= input.slice()
-    const message = { ...item }
-    delete message.id
-    normalized[index] = message
+    const copy = { ...item }
+    delete copy.id
+    normalized[index] = copy
   }
   return normalized ?? input
 }
@@ -1106,6 +1111,7 @@ export async function runCodexKernelHop({
     if (onEvent) await onEvent(line)
   }
   const invoke = async (hopArgs, retry = false) => {
+    const startedAt = Date.now()
     const envelope = hopArgs.envelope
     const res = await hop({
       ...hopArgs,
@@ -1114,7 +1120,7 @@ export async function runCodexKernelHop({
         envelope && { envelope: { ...envelope, options: { ...envelope.options, ws_replay: {} } } }),
       onEvent: wrapped,
     })
-    if (onAttempt) onAttempt(res, hopArgs.body)
+    if (onAttempt) onAttempt(res, hopArgs.body, startedAt)
     return res
   }
   const cleanArgs =
@@ -1282,6 +1288,7 @@ export async function handleCodexProtocol({
   requestLog = null,
   lifecycleTracker = null,
   slotRegistry = null,
+  attemptsRepo = null,
   deps = null,
 }) {
   const effectiveLifecycleTracker = lifecycleTracker || deps?.lifecycleTracker || null
@@ -1328,7 +1335,7 @@ export async function handleCodexProtocol({
       error: {
         type: 'invalid_request_error',
         code: converted.code,
-        message: 'request could not be converted to Codex Responses',
+        message: converted.message || 'request could not be converted to Codex Responses',
       },
     })
   }
@@ -1489,7 +1496,7 @@ export async function handleCodexProtocol({
     preCheck.scope?.vm_pool_id ||
     VIRTUAL_POOL_IDS.codex
   const input = Array.isArray(converted.body.input)
-    ? stripIncompatibleCodexMessageIds(converted.body.input)
+    ? stripIncompatibleCodexItemIds(converted.body.input)
     : converted.body.input
   const isManagedPool = Boolean(effectivePoolAccess && effectivePoolAccess.legacy === false)
   const resolvedAllowedNodeKeys =
@@ -1935,10 +1942,22 @@ export async function handleCodexProtocol({
         ? { ...codexImageStats(outboundBody.input), prefix_matched: !!receipt?.wsReplay.previous_response_id }
         : null
       if (history) logBag.hop_meta = { ...logBag.hop_meta, codex_history: history }
-      const recordTimingAttempt = (attemptResult, sentBody) => {
+      const recordTimingAttempt = (attemptResult, sentBody, startedAt) => {
         if (captureOutbound && sentBody) logBag.outbound_body = sentBody
         gatewayOutcomeUnknown ||=
           upstreamSentOf(attemptResult) === 'unknown' || gatewayRetryDecision(attemptResult) === 'outcome-unknown'
+        if (routing.notify?.enabled === true && routing.notify.events?.account_upstream_error_burst === true) {
+          recordCodexOverloadAttempt(attemptsRepo, attemptResult, {
+            requestId: liveRequestId,
+            attemptNo: codexTimingAttempts.length + 1,
+            startedAt,
+            ownerId: vm.owner_user_id || preCheck.owner?.userId,
+            usageAccountId: codexIdent.usageAccountId,
+            slotId: vm.id,
+            slotLabel: vm.name || codexIdent.slotCode,
+            model: outboundBody.model,
+          })
+        }
         const firstTextMs = Number.isFinite(attemptResult?.firstTokenAt)
           ? Math.max(0, attemptResult.firstTokenAt - requestStartedAt)
           : (attemptResult?.ttftMs ?? null)
@@ -2345,6 +2364,7 @@ export async function handleCodexProtocol({
           res._kinRequestId,
           logBag._riskPolicy || null,
           logBag._riskPunishment,
+          { provider: 'OpenAI' },
         )
         logBag.final_state = 'refusal_guard'
         logBag.error_code = error.body.error.code

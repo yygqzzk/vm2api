@@ -666,6 +666,30 @@ impl CragDispatchRequest {
     }
 }
 
+fn carry_system_cache_control_backward(kept: &mut [serde_json::Value], cc: serde_json::Value) {
+    for prev in kept.iter_mut().rev() {
+        if let Some(prev_obj) = prev.as_object_mut() {
+            if prev_obj
+                .get("cache_control")
+                .is_some_and(serde_json::Value::is_object)
+            {
+                return;
+            }
+            prev_obj.insert("cache_control".to_owned(), cc);
+            return;
+        }
+        if let Some(s) = prev.as_str() {
+            let text = s.to_owned();
+            *prev = serde_json::json!({
+                "type": "text",
+                "text": text,
+                "cache_control": cc,
+            });
+            return;
+        }
+    }
+}
+
 fn strip_official_boilerplate_from_body_system(
     obj: &mut serde_json::Map<String, serde_json::Value>,
 ) {
@@ -702,7 +726,19 @@ fn strip_official_boilerplate_from_body_system(
                             .unwrap_or("")
                             .to_owned();
                         match strip_official_boilerplate_from_text(&txt) {
-                            Some(cleaned) if cleaned.is_empty() => continue,
+                            Some(cleaned) if cleaned.is_empty() => {
+                                if let Some(mut cc) = bobj.remove("cache_control") {
+                                    if let Some(cc_obj) = cc.as_object_mut() {
+                                        cc_obj.remove("scope");
+                                        if cc_obj.get("type").and_then(serde_json::Value::as_str)
+                                            == Some("ephemeral")
+                                        {
+                                            carry_system_cache_control_backward(&mut kept, cc);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             Some(cleaned) => {
                                 bobj.insert("text".to_owned(), serde_json::Value::String(cleaned));
                             }
@@ -1320,13 +1356,30 @@ impl CragUdsClient {
         request_id: &str,
         session_id: Option<&str>,
     ) -> Result<StatusCode, GatewayError> {
+        self.cancel_request_with_reason(vm, request_id, session_id, None)
+            .await
+    }
+
+    /// Best-effort cancellation signal (`POST /internal/v1/cancel`) with an optional `reason`
+    /// tag (e.g. `"output_limit"` when `ClientOutputLimiter` intentionally stops an upstream
+    /// stream after satisfying `stop_sequences` or `max_tokens`).
+    pub async fn cancel_request_with_reason(
+        &self,
+        vm: &VmRuntimeRecord,
+        request_id: &str,
+        session_id: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<StatusCode, GatewayError> {
         let socket_path = self.resolve_socket_path(vm);
         let token = self.read_internal_token(vm, &socket_path)?;
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "request_id": request_id,
-            "session_id": session_id,
-        }))
-        .map_err(|e| GatewayError::Upstream(format!("serialize cancel body: {e}")))?;
+        let mut body_obj = serde_json::Map::new();
+        body_obj.insert("request_id".to_owned(), serde_json::json!(request_id));
+        body_obj.insert("session_id".to_owned(), serde_json::json!(session_id));
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            body_obj.insert("reason".to_owned(), serde_json::json!(r));
+        }
+        let payload = serde_json::to_vec(&serde_json::Value::Object(body_obj))
+            .map_err(|e| GatewayError::Upstream(format!("serialize cancel body: {e}")))?;
 
         let mut builder = Request::builder()
             .method(Method::POST)
@@ -1352,7 +1405,12 @@ impl CragUdsClient {
         let http_req = builder
             .body(Full::new(Bytes::from(payload)))
             .map_err(|e| GatewayError::Upstream(format!("build crag cancel request: {e}")))?;
-        let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(http_req))
+        let cancel_timeout = if reason == Some("output_limit") {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(3)
+        };
+        let resp = tokio::time::timeout(cancel_timeout, sender.send_request(http_req))
             .await
             .map_err(|_| {
                 UpstreamStreamError::new(UpstreamTransportKind::Timeout, "crag cancel timeout")
@@ -2077,5 +2135,52 @@ mod tests {
         assert_eq!(ctrl_val["first_user_prefix"], "Inspect repo layout");
         assert_eq!(ctrl_val["slot_switched"], true);
         assert_eq!(ctrl_val["is_tool_continuation"], true);
+    }
+
+    #[test]
+    fn strip_official_boilerplate_from_body_system_carries_cache_control_backward() {
+        // 1. Dropped boilerplate block with `cache_control` carries it backward onto the last
+        //    kept system block (stripping `scope: "global"`).
+        let mut body = serde_json::json!({
+            "system": [
+                { "type": "text", "text": "Custom project rules." },
+                {
+                    "type": "text",
+                    "text": "<total_tokens>14649768 tokens left</total_tokens>",
+                    "cache_control": { "type": "ephemeral", "ttl": "1h", "scope": "global" }
+                }
+            ]
+        });
+        strip_official_boilerplate_from_body_system(body.as_object_mut().unwrap());
+        let sys = body["system"].as_array().unwrap();
+        assert_eq!(sys.len(), 1);
+        assert_eq!(sys[0]["text"], "Custom project rules.");
+        assert_eq!(
+            sys[0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+        );
+
+        // 2. Existing `cache_control` on the previous kept block is preserved (never overwritten).
+        let mut body_existing = serde_json::json!({
+            "system": [
+                {
+                    "type": "text",
+                    "text": "Custom project rules.",
+                    "cache_control": { "type": "ephemeral", "ttl": "5m" }
+                },
+                {
+                    "type": "text",
+                    "text": "<total_tokens>100 tokens left</total_tokens>",
+                    "cache_control": { "type": "ephemeral", "ttl": "1h" }
+                }
+            ]
+        });
+        strip_official_boilerplate_from_body_system(body_existing.as_object_mut().unwrap());
+        let sys2 = body_existing["system"].as_array().unwrap();
+        assert_eq!(sys2.len(), 1);
+        assert_eq!(
+            sys2[0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral", "ttl": "5m" })
+        );
     }
 }

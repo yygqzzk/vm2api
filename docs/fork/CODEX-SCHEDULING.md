@@ -6,7 +6,15 @@
 2. **`websocket_connection_limit_reached`（400）**：上游 WebSocket 连接达 60 分钟上限时返回 HTTP 400，原逻辑直接报 400 给客户端，既不在池内换号，也会触发 `new-api` 遇到 400 停止外层重试。
 3. **同会话 FIFO 排队超时（`session_queue_timeout`）与池准入拒绝**：未触发上游执行即返回 429，原 `POOL_ADMISSION_ERRORS` 未包含 `session_queue_timeout` / `session_queue_full` / `session_node_busy`，导致 `new-api` 收到 `never`。
 
-## 当前处理策略（v1.5.089）
+## Responses 历史回放中的 ID
+
+遇到 `400 invalid_id_prefix` 且提示 `input[n].id` 应以 `fc` 开头时，先查看该项的 `type`、`id` 前缀及配对的 `call_id`。这是请求格式问题，切换账号不会纠正历史内容。
+
+HTTP 和 WebSocket 续聊共用 [handle-codex.mjs](../../src/lib/protocol/handle-codex.mjs) 的出站处理。`function_call` 和 `function_call_output` 中的字符串 `id` 若不以 `fc` 开头，网关在第一次发往内核前省略该字段。调用与结果仍通过原来的 `call_id` 配对。合法的 `fc` 前缀、`item_reference` 和自定义工具项保持原有处理方式，原始输入不变。
+
+回归覆盖 [HTTP 长历史](../../test/unit/handle-codex-reliability.test.mjs)、[WebSocket 续聊](../../test/unit/responses-ws.test.mjs) 和[真实内核回环](../../test/unit/codex-kernel-loopback.test.mjs)。
+
+## 额度与故障转移
 
 - **HTTP Responses 提交与重试**：延迟释放 `response.created`，到首个 `response.output_*` 或正常终态才交付。输出前收到 `server_is_overloaded` 可在预算内重试同号或改选账号。普通调用方在号池耗尽时收到 HTTP 429，允许外层切换时带 `X-Vm2api-Retry: next-channel`。已受理后断线或发生传输超时的请求返回 `outcome-unknown`，显式续接 ID 只发往原账号。
 - **计时与原生 WS**：`first_byte_ms` 记录首个上游协议事件，`first_token_ms` 记录首个实际生成输出分片；原生 WS 提前交付有效 response ID 以支持软中断和续接。

@@ -106,6 +106,7 @@ import {
 } from './lib/transport/codex-kernel-supervisor.mjs'
 import { slotExec, stopSlot } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
+import { reconcileRebindEgressStaleHolds } from './lib/vm/proxy-egress-guard.mjs'
 import { releaseKernelInstallSafetyHold, resumePendingKernelInstalls } from './lib/vm/kernel-install.mjs'
 import { createUsageProbeMonitor, normalizeUsageProbeConfig } from './lib/oauth/usage-probe-monitor.mjs'
 import { createWarmupMonitor } from './lib/pool/warmup-monitor.mjs'
@@ -154,6 +155,12 @@ import { SchedulerPoolsRepo } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
 import { bootstrapSchedulerPools } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { createSchedulerRuntime, formatNodeKey, parseNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
+import {
+  createCodexQuotaCooldownRevalidation,
+  normalizeQuotaCooldownRevalidationConfig,
+} from './lib/scheduler/quota-cooldown-revalidation.mjs'
+import { queryOpenaiQuota } from './lib/oauth/openai-quota.mjs'
+import { codexUserAgentOverride, normalizeCodexRouting } from './lib/protocol/codex-route.mjs'
 import { createDailySessionGate } from './lib/pool/daily-session-gate.mjs'
 import { SettingsRepo } from './lib/db/repos/settings-repo.mjs'
 import { ApiEndpointStore } from './lib/admin/api-endpoints.mjs'
@@ -671,6 +678,7 @@ let cliNodeGuard = null
 let cragZombieGuard = null
 let deadSlotReaper = null
 let usageProbeMonitor = null
+let quotaCooldownRevalidationMonitor = null
 let geminiUsageProbeMonitor = null
 let warmupMonitor = null
 let catalogMonitor = null
@@ -738,6 +746,9 @@ const routingRt = createRoutingRuntime({
   },
   get usageProbeMonitor() {
     return usageProbeMonitor
+  },
+  get quotaCooldownRevalidationMonitor() {
+    return quotaCooldownRevalidationMonitor
   },
   get geminiUsageProbeMonitor() {
     return geminiUsageProbeMonitor
@@ -811,6 +822,9 @@ if (routingConfig.official_cc) {
 }
 routingConfig.health_probe = normalizeHealthProbeConfig(routingConfig.health_probe)
 routingConfig.usage_probe = normalizeUsageProbeConfig(routingConfig.usage_probe)
+routingConfig.quota_cooldown_revalidation = normalizeQuotaCooldownRevalidationConfig(
+  routingConfig.quota_cooldown_revalidation,
+)
 routingConfig.warmup = normalizeWarmupConfig(routingConfig.warmup)
 routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig(routingConfig.crag_zombie_guard)
 routingConfig.dead_slot_reap = normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)
@@ -872,7 +886,10 @@ runAtActivation('quota-flusher', () => {
   }
 })
 
-const apiKeyStore = new ApiKeyStore({ dataDir: cfg.paths.data })
+const apiKeyStore = new ApiKeyStore({
+  dataDir: cfg.paths.data,
+  rustOwnsUsageQueue: embeddedControlPlanePolicy.rustOwnsUsageQueue,
+})
 runAtActivation('api-key-usage-flusher', () => {
   apiKeyStore.startUsageFlusher()
 })
@@ -1408,6 +1425,9 @@ backupService.onRestored(async (db) => {
   }
   routingConfig.health_probe = normalizeHealthProbeConfig(routingConfig.health_probe)
   routingConfig.usage_probe = normalizeUsageProbeConfig(routingConfig.usage_probe)
+  routingConfig.quota_cooldown_revalidation = normalizeQuotaCooldownRevalidationConfig(
+    routingConfig.quota_cooldown_revalidation,
+  )
   routingConfig.warmup = normalizeWarmupConfig(routingConfig.warmup)
   routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig(routingConfig.crag_zombie_guard)
   routingConfig.dead_slot_reap = normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)
@@ -1442,6 +1462,7 @@ backupService.onRestored(async (db) => {
   deadSlotReaper?.setConfig?.(routingConfig.dead_slot_reap)
   configureSlotCapacity(routingConfig.slot_capacity)
   usageProbeMonitor?.setConfig(routingConfig.usage_probe)
+  quotaCooldownRevalidationMonitor?.setConfig(routingConfig.quota_cooldown_revalidation)
   warmupMonitor?.setConfig(routingConfig.warmup)
   notifyMonitor?.setConfig(routingConfig.notify)
 
@@ -1917,6 +1938,7 @@ const handleKeySelf = createKeySelfHandler({
 // Issued tool calls outlive a restart, so returning long sessions keep their upstream cache prefix.
 const issuedToolReplayStore = createIssuedToolReplayStore({ dir: path.join(dataDir, 'issued-tool-replay') })
 const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
+  getAttemptsRepo: () => attemptsRepo,
   issuedToolReplayStore,
   // The public handler routes `/v1/messages` itself and answers in the Anthropic
   // shape. Rewriting req.url into the session path made the response carry
@@ -2286,7 +2308,10 @@ const geminiSlotPrefs = createGeminiSlotPrefs({
     set: (key, value) => new SettingsRepo().set(key, value),
   },
 })
+const geminiTurnState = getCacheRuntime().stateClient
+if (!geminiTurnState.redisConfig) console.warn('[gemini] No shared Redis configured; turn isolation is process-local')
 const geminiScheduler = createGeminiScheduler({
+  turnStateClient: geminiTurnState.redisConfig ? geminiTurnState : null,
   callHost: callGeminiHost,
   resolveProxy: (proxyId, envOwnerId) => geminiProxyFor(proxyPool, proxyId, { ownerUserId: envOwnerId }),
   resolveProxyEgressOptions: (proxyId, envOwnerId) =>
@@ -2335,6 +2360,30 @@ geminiUsageProbeMonitor = createGeminiPanelUsageProbeMonitor({
   getRoutingConfig: () => routingConfig,
 })
 geminiScheduler.usageProbeMonitor = geminiUsageProbeMonitor
+// A Codex slot that hit a quota window is parked until the reset the upstream announced,
+// which can be days out; this rechecks such a parked slot out of band and releases it as
+// soon as a fresh usage sample shows both windows recovered (see the module header).
+quotaCooldownRevalidationMonitor = createCodexQuotaCooldownRevalidation({
+  config: routingConfig.quota_cooldown_revalidation,
+  getSchedulerRuntime: () => schedulerRuntime || poolScheduler?.schedulerRuntime,
+  // Same read-only usage call as the panel's `POST /api/panel/vms/:id/probe`.
+  probeOne: (vmId) =>
+    queryOpenaiQuota({
+      projectRoot: cfg.paths.project,
+      vmId,
+      rotate: true,
+      policy: normalizeCodexRouting(routingConfig.codex).quota,
+      userAgent: codexUserAgentOverride(routingConfig) || '',
+      slotRegistry,
+      lifecycleTracker,
+    }),
+  accountQuota,
+  formatNodeKey,
+  logger: {
+    info: (line) => console.log(line),
+    warn: (line) => console.warn(line),
+  },
+})
 const handleGeminiPublic = createGeminiPublicHandler({
   json,
   readBody,
@@ -2456,6 +2505,7 @@ const integrationTokenStore = new IntegrationTokenStore()
 const afoBackendModeStore = new AfoBackendModeStore()
 const supplierTagStore = new SupplierTagStore()
 const handlePanel = createPanelHandler({
+  codexRuntimeStore,
   getDb,
   getSchedulerRuntime: () => schedulerRuntime,
   get schedulerRuntime() {
@@ -2499,6 +2549,9 @@ const handlePanel = createPanelHandler({
   },
   get usageProbeMonitor() {
     return usageProbeMonitor
+  },
+  get quotaCooldownRevalidationMonitor() {
+    return quotaCooldownRevalidationMonitor
   },
   get geminiUsageProbeMonitor() {
     return geminiUsageProbeMonitor
@@ -2621,6 +2674,9 @@ function stopLeaderJobs() {
   } catch {}
   try {
     usageProbeMonitor?.stop?.()
+  } catch {}
+  try {
+    quotaCooldownRevalidationMonitor?.stop?.()
   } catch {}
   try {
     geminiUsageProbeMonitor?.stop?.()
@@ -3561,14 +3617,14 @@ server.listen(cfg.port, cfg.host, () => {
           maintainingGeminiSub = false
         })
       }
-      const geminiSubTimer = setInterval(maintainGeminiSub, 15_000).unref()
+      const geminiSubTimer = setInterval(maintainGeminiSub, 60_000).unref()
       onLeaderStop(() => clearInterval(geminiSubTimer))
       maintainGeminiSub()
       const refresh = () =>
         void cragSubscription.refreshExpiredEntitlement().catch(() => {
           console.warn('[crag-subscription] expired quota refresh deferred')
         })
-      const timer = setInterval(refresh, 15_000).unref()
+      const timer = setInterval(refresh, 60_000).unref()
       onLeaderStop(() => clearInterval(timer))
       refresh()
     }
@@ -3609,6 +3665,27 @@ server.listen(cfg.port, cfg.host, () => {
       const timer = setInterval(warmCatalog, 5 * 60_000).unref()
       onLeaderStop(() => clearInterval(timer))
       warmCatalog()
+    }
+    // A rebind that left a slot's container on its old egress network holds the slot out of the pool
+    // until the container follows the bound proxy again; nothing else re-checks that hold.
+    if (process.env.KIN_CRS_MOCK !== '1') {
+      const reconcileEgressStaleHolds = async () => {
+        try {
+          const lifted = await reconcileRebindEgressStaleHolds(cfg.paths.project, {
+            isActive: () => !leaderJobsStopped,
+          })
+          if (lifted.length) {
+            console.warn(
+              `[egress-guard] ${lifted.join(', ')} back on the bound egress network; stale-egress hold lifted`,
+            )
+          }
+        } catch {
+          console.warn('[egress-guard] stale-egress hold reconcile deferred')
+        }
+      }
+      const timer = setInterval(reconcileEgressStaleHolds, 30_000).unref()
+      onLeaderStop(() => clearInterval(timer))
+      reconcileEgressStaleHolds()
     }
     // Installation intent is durable; reconnecting nodes must not depend on a lost HTTP callback.
     if (process.env.KIN_CRS_MOCK !== '1') {
@@ -3819,6 +3896,14 @@ server.listen(cfg.port, cfg.host, () => {
               console.log(
                 `[codex-shared] startup reconcile ok: accounts=${res.accounts}/${codexVms.length} state=${res.registryState || 'ready'} (verified)`,
               )
+              const skippedBusy = (res.skipped || []).map((row) => `${row.ref}(${row.reason})`)
+              if (skippedBusy.length > 0) {
+                // Busy draining slots stayed unregistered (or kept their previous
+                // registration); on-demand upsert re-registers them once drained.
+                console.warn(
+                  `[codex-shared] startup reconcile left busy slots unregistered: ${skippedBusy.join(',')} — on-demand upsert re-registers them once they drain`,
+                )
+              }
             } else if (res?.ok) {
               // The registry dropped refs the ack claimed: without this warning
               // the boot log overstates the pool and every dropped slot 404s
@@ -3852,6 +3937,11 @@ server.listen(cfg.port, cfg.host, () => {
       usageProbeMonitor?.start?.({ immediate: true })
     } catch (e) {
       console.warn('[usage-probe] start failed', e?.message || e)
+    }
+    try {
+      quotaCooldownRevalidationMonitor?.start?.({ immediate: true })
+    } catch (e) {
+      console.warn('[quota-cooldown-revalidation] start failed', e?.message || e)
     }
     try {
       warmupMonitor?.start?.()

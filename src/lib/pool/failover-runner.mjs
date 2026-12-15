@@ -1,6 +1,7 @@
 import { gatewayRetryDecision } from '../fork/gateway-retry.mjs'
 import crypto from 'node:crypto'
-import { MAX_ACCOUNTS_PER_REQUEST, maxAccountsPerRequest } from '../core/config.mjs'
+import { isDeepStrictEqual } from 'node:util'
+import { maxAccountsPerRequest } from '../core/config.mjs'
 import { isLocalCragEmptyReplaceUnsupportedError } from '../protocol/crag-print-prompt.mjs'
 import {
   classifyUpstreamResult,
@@ -164,7 +165,6 @@ function isKernelCapabilityRejection(result) {
 const DEFAULTS = {
   max_account_switches: 3,
   max_total_attempts: 12,
-  max_accounts_per_request: MAX_ACCOUNTS_PER_REQUEST,
   total_retry_deadline_ms: 120000,
   poison_request_threshold: 2,
   poison_request_window_ms: 30 * 60_000,
@@ -1994,14 +1994,17 @@ export class FailoverRunner {
               }
               throw repairError
             }
-            repaired = true
-            repairPolicy = { action: policy.action, reason: policy.reason }
-            repairPending = true
-            if (policy.reason === 'search_repairable' && repairKey && fingerprint()) {
-              searchRepair = { key: repairKey }
+            // Some other repairs change outbound assembly through repairPolicy rather than the canonical body.
+            if (policy.reason !== 'tool_pair_repairable' || !isDeepStrictEqual(nextBody, requestBody)) {
+              repaired = true
+              repairPolicy = { action: policy.action, reason: policy.reason }
+              repairPending = true
+              if (policy.reason === 'search_repairable' && repairKey && fingerprint()) {
+                searchRepair = { key: repairKey }
+              }
+              requestBody = nextBody
+              continue
             }
-            requestBody = nextBody
-            continue
           }
 
           if (

@@ -1476,16 +1476,96 @@ function formatExecutableCodePart(part) {
   return ''
 }
 
+function isOpenAIChatShapedMessagesBody(body) {
+  if (!isPlainObject(body)) return false
+  if (
+    body.max_completion_tokens != null ||
+    body.reasoning_effort != null ||
+    body.reasoning != null ||
+    body.response_format != null ||
+    body.stream_options != null ||
+    body.functions != null ||
+    body.function_call != null ||
+    body.stop != null ||
+    body.n != null
+  ) {
+    return true
+  }
+  if (
+    Array.isArray(body.tools) &&
+    body.tools.some((t) => isPlainObject(t) && t.type === 'function' && isPlainObject(t.function))
+  ) {
+    return true
+  }
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      if (!isPlainObject(msg)) continue
+      if (
+        msg.role === 'tool' ||
+        msg.role === 'function' ||
+        Array.isArray(msg.tool_calls) ||
+        isPlainObject(msg.function_call) ||
+        typeof msg.tool_call_id === 'string'
+      ) {
+        return true
+      }
+      if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (
+            isPlainObject(part) &&
+            (part.type === 'image_url' ||
+              part.type === 'input_image' ||
+              part.type === 'input_audio' ||
+              part.type === 'file')
+          ) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * When a caller sends an Anthropic Messages or OpenAI Chat `messages` payload to a
+ * native Gemini endpoint (`contents` absent or empty), detect the actual body dialect
+ * so parsing, canonicalization, and upstream dispatch handle it without a spurious 400.
+ */
+export function detectGeminiInboundBodyProtocol(protocol, body) {
+  if (protocol !== 'gemini' || !isPlainObject(body)) return protocol
+  if (Array.isArray(body.contents) && body.contents.length > 0) return 'gemini'
+  if (body.contents != null && !Array.isArray(body.contents)) return 'gemini'
+  if (!Array.isArray(body.messages) || body.messages.length === 0) return 'gemini'
+  return isOpenAIChatShapedMessagesBody(body) ? 'openai-chat' : 'anthropic'
+}
+
 function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = {} }) {
-  const body = geminiCamelCase(rawBody)
-  const rawSelected = routeModel || (typeof body.model === 'string' ? body.model : '')
-  if (body.model != null && routeModel && body.model !== routeModel) {
+  const rawModel = typeof rawBody.model === 'string' ? rawBody.model : ''
+  const rawSelected = routeModel || rawModel
+  if (rawBody.model != null && routeModel && rawBody.model !== routeModel) {
     throw makeProtocolError(400, 'gemini_invalid_model', 'A valid Gemini model is required.')
   }
   const { model, parenEffort } = parseInboundModelSpec(rawSelected, { allowLeadingModelsPrefix: true })
   if (!model) {
     throw makeProtocolError(400, 'gemini_invalid_model', 'A valid Gemini model is required.')
   }
+  const foreignProto = detectGeminiInboundBodyProtocol('gemini', rawBody)
+  if (foreignProto !== 'gemini') {
+    const adaptedBody = { ...rawBody, model: rawSelected }
+    delete adaptedBody.contents
+    const adaptedIr =
+      foreignProto === 'openai-chat'
+        ? parseOpenAIChatInbound(adaptedBody, { headers })
+        : parseAnthropicInbound(adaptedBody, { headers })
+    return {
+      ...adaptedIr,
+      protocol: 'gemini',
+      adaptedFromProtocol: foreignProto,
+      stream: typeof routeStream === 'boolean' ? routeStream : rawBody.stream === true,
+    }
+  }
+  const body = geminiCamelCase(rawBody)
   if (!Array.isArray(body.contents) || body.contents.length === 0) {
     throw makeProtocolError(400, 'gemini_invalid_request', 'Gemini contents must be a non-empty array.')
   }
@@ -4283,6 +4363,32 @@ export function validateAntigravityTargetAdmission(
   } = {},
 ) {
   const parsed = ir || parseInboundToGemini(protocol, rawBody, { routeModel })
+  const lastAssistantIndex = parsed.messages?.findLastIndex((message) => message?.role === 'assistant') ?? -1
+  if (lastAssistantIndex >= 0) {
+    const calls = (parsed.messages[lastAssistantIndex].parts || []).filter((part) => part?.kind === 'tool_call')
+    const ids = calls.map((call) => call.id)
+    if (ids.length > 1 && ids.every((id) => typeof id === 'string' && id.length > 0)) {
+      const results = parsed.messages
+        .slice(lastAssistantIndex + 1)
+        .flatMap((message) => message?.parts || [])
+        .filter((part) => part?.kind === 'tool_result')
+      const expected = new Set(ids)
+      if (
+        results.length &&
+        (expected.size !== ids.length ||
+          results.length !== ids.length ||
+          results.some((result) => !expected.delete(result.callId)))
+      ) {
+        const err = makeProtocolError(
+          400,
+          'gemini_invalid_request',
+          'A tool batch requires exactly one result for every tool_use id.',
+        )
+        err.details = { reason: 'unmatched_tool_result' }
+        throw err
+      }
+    }
+  }
   const effectivePolicy =
     acpPolicy ||
     resolveEffectiveAgyAcpPolicy({
@@ -6072,6 +6178,15 @@ function responsesItemFromToolCall(tc, itemHex = randomHex(10)) {
   }
 }
 
+function imageOutputFormatFromMime(mediaType) {
+  const lower = String(mediaType || '')
+    .trim()
+    .toLowerCase()
+  if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpeg'
+  if (lower === 'image/webp') return 'webp'
+  return 'png'
+}
+
 function markdownImageFor(mediaType, data) {
   return `![image](data:${mediaType || 'image/png'};base64,${data})`
 }
@@ -6196,11 +6311,13 @@ export function renderGeminiProtocolResponse(
       })
     }
     for (let i = 0; i < (collected.images?.length || 0); i++) {
+      const img = collected.images[i]
       output.push({
         id: `ig_${randomHex(8)}_${i}`,
         type: 'image_generation_call',
         status: 'completed',
-        result: collected.images[i].data,
+        result: img.data,
+        output_format: imageOutputFormatFromMime(img.mediaType),
       })
     }
     for (const tc of collected.toolCalls) {
@@ -7117,8 +7234,13 @@ export function createGeminiProtocolStreamEncoder(
           type: 'image_generation_call',
           status: 'completed',
           result: event.data,
+          output_format: imageOutputFormatFromMime(event.mediaType),
         }
-        out += sse('response.output_item.added', { output_index: index, item: { ...item, status: 'in_progress' } })
+        out += sse('response.output_item.added', {
+          output_index: index,
+          item: { id: item.id, type: 'image_generation_call', status: 'in_progress' },
+        })
+        out += sse('response.image_generation_call.completed', { output_index: index, item_id: item.id })
         out += sse('response.output_item.done', { output_index: index, item })
         return out
       }
