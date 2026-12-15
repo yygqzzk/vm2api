@@ -553,6 +553,8 @@ class Cutover:
         while time.monotonic() < deadline:
             try:
                 if self.api("/health", timeout=5).get("status") == "ok":
+                    # Rust serves /health before its hosted Node panel can accept warm-up requests.
+                    self.api("/api/panel/vms/fleet-status", timeout=5)
                     return
             except Exception as error:  # container may still be starting; retry until deadline
                 last_error = error

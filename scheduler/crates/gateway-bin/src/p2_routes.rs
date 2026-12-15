@@ -1871,7 +1871,7 @@ pub async fn handle_models_route(
     } else {
         gpt_setting
             .as_ref()
-            .map(|v| models_from_policy_setting(&v, "openai", "codex", "gpt-model-policy"))
+            .map(|v| models_from_policy_setting(v, "openai", "codex", "gpt-model-policy"))
             .filter(|v| !v.is_empty())
             .unwrap_or_else(default_gpt_seed_models)
     };

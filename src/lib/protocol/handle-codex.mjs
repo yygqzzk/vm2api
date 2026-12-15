@@ -946,10 +946,14 @@ export function reasoningHistoryFallback(args, result) {
   }
 }
 
+function codexProviderError(result) {
+  const error = result.body?.error || result.body?.response?.error
+  return !error || error.code === 'upstream_status' ? result.upstreamError || error : error
+}
+
 function encryptedToolOutputError(result) {
   if (result?.ok || Number(result?.status) !== 400) return null
-  const error = result.body?.error || result.body?.response?.error
-  const provider = !error || error.code === 'upstream_status' ? result.upstreamError || error : error
+  const provider = codexProviderError(result)
   if (provider?.code && provider.code !== 'invalid_encrypted_content') return null
   return typeof provider?.message === 'string' &&
     /^Encrypted function output content could not be decrypted or decoded\.?$/i.test(provider.message.trim())
@@ -1061,6 +1065,33 @@ const REPLAY_BODY_ERROR_CATEGORIES = new Set([
   'search_or_cache_invalid',
   'unknown',
 ])
+
+function rejectedIncrementalContext(result, error) {
+  const timing = result.turnTiming
+  const sent = upstreamSentOf(result)
+  if (error === result.upstreamError && (error.stage !== 'websocket_first_event' || Number(error.status) !== 400))
+    return false
+  return (
+    result.ok === false &&
+    Number(result.status) === 400 &&
+    !result.committed &&
+    !result.transportError &&
+    !isClientCancelledResult(result) &&
+    !result.gatewayOutcomeUnknown &&
+    !result.accountQuotaRejected &&
+    !result.wsConnectionLimitReached &&
+    (!sent || sent === '1') &&
+    (error.param == null || error.param === 'previous_response_id') &&
+    timing?.transport === 'websocket' &&
+    timing.request_mode === 'incremental' &&
+    timing.first_event_type === 'error' &&
+    timing.outcome === 'error' &&
+    timing.sent === '1' &&
+    timing.first_generated_ms == null &&
+    !timing.first_generated_type &&
+    timing.first_text_ms == null
+  )
+}
 
 function isReplayBodyFallbackEligible(result, body) {
   if (
@@ -1907,8 +1938,7 @@ export async function handleCodexProtocol({
       const wsReplay =
         req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
       const kernelOptions = codexKernelRequestOptions(routing, vm, { codexIdentity: effectiveSlotIdentity })
-      const httpReplay =
-        process.env.VM2API_CODEX_HTTP_WS_REPLAY !== '0' &&
+      const canReplayHttpHistory =
         req.method === 'POST' &&
         protocol === 'openai.responses' &&
         isResponsesPath(ctx.path?.split('?', 1)[0]) &&
@@ -1920,8 +1950,9 @@ export async function handleCodexProtocol({
         !ctx.body?.background &&
         ctx.body?.store !== true &&
         ctx.body?.generate !== false &&
-        kernelOptions.upstream_transport === 'prefer_websocket' &&
-        hasSelfContainedInput(outboundBody)
+        kernelOptions.upstream_transport === 'prefer_websocket'
+      const httpReplay =
+        process.env.VM2API_CODEX_HTTP_WS_REPLAY !== '0' && canReplayHttpHistory && hasSelfContainedInput(outboundBody)
       const receipt =
         httpReplay && attempts === 1
           ? codexReplayReceipts.begin(outboundBody, outboundHeaders, [
@@ -1995,6 +2026,7 @@ export async function handleCodexProtocol({
         logBag.attempt_count += 1
         return true
       }
+      let forceFullHistory = false
       const runHop = () => {
         markCodexVmUsed(vm.id)
         const hopBody = httpReplay && attempts === 1 && receipt?.replayBody ? receipt.replayBody : outboundBody
@@ -2040,7 +2072,7 @@ export async function handleCodexProtocol({
                 ...(effectiveSlotIdentity.deviceId ? { installation_id: effectiveSlotIdentity.deviceId } : {}),
                 ...(isResponsesWs
                   ? { ws_replay: activeSlotSwitched ? {} : wsReplay }
-                  : httpReplay
+                  : httpReplay || forceFullHistory
                     ? { ws_replay: attempts === 1 && receipt ? receipt.wsReplay : {} }
                     : wsReplay
                       ? { ws_replay: wsReplay }
@@ -2117,19 +2149,30 @@ export async function handleCodexProtocol({
       const runAttempt = async () => {
         let result = await runHop()
         let policyRefusal = afterHop?.(result, { blockSessionOn400: false })
+        // Even without a Node receipt the kernel can select an incremental WS
+        // prefix. An explicit empty ws_replay disables that selection for the retry.
+        const providerError = codexProviderError(result)
+        const persistedContext = providerError?.code === 'unsupported_persisted_item_context'
         if (
           attempts === 1 &&
-          receipt?.rewritten &&
           !policyRefusal &&
           !gatewayOutcomeUnknown &&
           !hopEmitted &&
           !res.headersSent &&
           !gone.signal.aborted &&
-          isReplayBodyFallbackEligible(result, outboundBody)
+          (persistedContext
+            ? canReplayHttpHistory &&
+              !hasPreviousResponseId &&
+              rejectedIncrementalContext(result, providerError) &&
+              hasSelfContainedInput(inbound || ctx.body, { fullRetry: true }) &&
+              hasSelfContainedInput(outboundBody, { fullRetry: true })
+            : receipt?.rewritten && isReplayBodyFallbackEligible(result, outboundBody))
         ) {
-          receipt.invalidate()
+          receipt?.invalidate()
           if (reserveSameAccountRetry()) {
-            history.replay_body_retried = true
+            forceFullHistory = true
+            if (history) history.replay_body_retried = true
+            if (persistedContext) logBag.hop_meta.codex_persisted_context_retried = true
             result = await runHop()
             policyRefusal = afterHop?.(result, { blockSessionOn400: false })
           }

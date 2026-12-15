@@ -1962,3 +1962,110 @@ for (const scenario of [
     }
   })
 }
+
+const persistedError = {
+  type: 'invalid_request_error',
+  code: 'unsupported_persisted_item_context',
+  param: 'previous_response_id',
+}
+for (const scenario of [
+  { name: 'kernel-selected prefix', retry: true },
+  { name: 'ultra', retry: true, effort: 'ultra' },
+  { name: 'high', retry: true, effort: 'high' },
+  { name: 'wrapped first-event error', wrapped: true, retry: true },
+  { name: 'rejected again', retry: true, repeat: true },
+  { name: 'different param', error: { param: 'input' } },
+  { name: 'unrelated error', error: { code: 'invalid_value' } },
+  { name: 'full request', timing: { request_mode: 'full' } },
+  { name: 'HTTP upstream', timing: { transport: 'http' } },
+  { name: 'late rejection', timing: { first_event_type: 'response.created' } },
+  { name: 'already generated', timing: { first_generated_ms: 0 } },
+  { name: 'unknown execution', failure: { upstreamSent: 'unknown' } },
+  { name: 'contradictory receipts', failure: { upstreamSent: '0' } },
+  { name: 'cancelled', failure: { clientCancelled: true } },
+  { name: 'unknown timing', failure: { turnTiming: null } },
+  { name: 'committed', failure: { committed: true } },
+  { name: 'client already received an event', emit: true },
+  { name: 'policy refusal', refusal: true },
+  { name: 'explicit continuation', body: { previous_response_id: 'resp_client' } },
+  { name: 'stateful conversation', body: { conversation: 'conv_client' } },
+  { name: 'stored request', body: { store: true } },
+  { name: 'client websocket', ws: true },
+  { name: 'reference', extra: { type: 'item_reference', id: 'rs_client' } },
+  { name: 'orphaned output', extra: { type: 'function_call_output', call_id: 'other', output: 'orphan' } },
+  { name: 'exhausted total budget', maxAttempts: 1 },
+  { name: 'disabled same-account retries', sameRetries: 0 },
+]) {
+  test(`Codex persisted context recovery: ${scenario.name}`, async (t) => {
+    const input = [
+      { role: 'user', content: 'find it' },
+      { type: 'additional_tools', role: 'developer', tools: [] },
+      { type: 'reasoning', summary: [], encrypted_content: null },
+      { type: 'agent_message', content: [{ type: 'input_text', text: 'agent' }] },
+      { type: 'compaction', encrypted_content: 'sealed' },
+      { type: 'function_call', name: 'lookup', arguments: '{}', call_id: 'a' },
+      { type: 'function_call_output', call_id: 'a', output: 'found' },
+      { type: 'custom_tool_call', name: 'read', input: 'file', call_id: 'b' },
+      { type: 'custom_tool_call_output', call_id: 'b', output: 'result' },
+    ]
+    if (scenario.extra) input.push(scenario.extra)
+    const calls = []
+    const fx = fixture(t, {
+      body: {
+        model: 'gpt-6.3-astra',
+        reasoning: { effort: scenario.effort || 'xhigh' },
+        store: false,
+        input,
+        ...scenario.body,
+      },
+      headers: { 'session-id': 'context-' + scenario.name.replaceAll(' ', '-') },
+      hop: async ({ envelope, exec, onEvent }) => {
+        calls.push({ vm: exec.vmId, ...structuredClone(envelope) })
+        if (calls.length > 1 && !scenario.repeat)
+          return { ok: true, status: 200, terminalState: 'verified', body: response }
+        if (scenario.emit) await onEvent('data: {"type":"response.created"}')
+        return {
+          ok: false,
+          status: 400,
+          body: { error: scenario.wrapped ? { code: 'upstream_status' } : { ...persistedError, ...scenario.error } },
+          upstreamError: scenario.wrapped
+            ? { stage: 'websocket_first_event', status: 400, ...persistedError }
+            : undefined,
+          turnTiming: {
+            transport: 'websocket',
+            request_mode: 'incremental',
+            first_event_type: 'error',
+            sent: '1',
+            outcome: 'error',
+            ...scenario.timing,
+          },
+          ...scenario.failure,
+        }
+      },
+    })
+    fx.args.req.method = 'POST'
+    fx.args.ctx.path = '/v1/responses'
+    if (scenario.ws) fx.args.req._responsesWsReplay = {}
+    if (scenario.refusal) fx.args.afterHop = () => 'upstream:usage_policy'
+    fx.args.routing.failover = {
+      max_total_attempts: scenario.maxAttempts ?? 4,
+      max_same_account_retries: scenario.sameRetries ?? 3,
+    }
+    await handleCodexProtocol(fx.args)
+    assert.equal(calls.length, scenario.retry ? 2 : 1)
+    assert.equal(fx.acquired.length, 1)
+    assert.equal(fx.args.logBag.attempt_count, calls.length)
+    if (scenario.retry) {
+      assert.equal(calls[0].options.ws_replay, undefined)
+      assert.deepEqual(calls[1], { ...calls[0], options: { ...calls[0].options, ws_replay: {} } })
+      assert.equal(calls[1].body.model, 'gpt-6.3-astra')
+      assert.equal(calls[1].body.reasoning.effort, scenario.effort || 'xhigh')
+      assert.deepEqual(
+        calls[1].body.input.map((i) => i.call_id),
+        input.map((i) => i.call_id),
+      )
+      assert.equal(fx.args.logBag.hop_meta.codex_persisted_context_retried, true)
+      assert.equal(fx.res.statusCode, scenario.repeat ? 400 : 200)
+    }
+  })
+}

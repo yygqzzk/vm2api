@@ -14,6 +14,14 @@ HTTP 和 WebSocket 续聊共用 [handle-codex.mjs](../../src/lib/protocol/handle
 
 回归覆盖 [HTTP 长历史](../../test/unit/handle-codex-reliability.test.mjs)、[WebSocket 续聊](../../test/unit/responses-ws.test.mjs) 和[真实内核回环](../../test/unit/codex-kernel-loopback.test.mjs)。
 
+## HTTP 完整历史被自动改写为增量请求
+
+即使客户端提交了完整的 Responses 历史，Codex 内核也可能复用 WebSocket 前缀，只发送 `previous_response_id` 和新增输入。上游无法回放已保存的推理、压缩或工具状态时，可能在首帧返回 HTTP 400 和 `unsupported_persisted_item_context`。排查时核对内核的 `request_mode` 和 `first_event_type`，仅凭模型和思考档位无法判断原因。
+
+Rust 网关和 Node 在首次请求遇到这个错误时，只有确认 WebSocket 增量请求在首帧遭拒、没有生成或交付内容、客户端提供了可独立重放的历史且重试预算充足，才会在同一槽位用完整请求重试一次。重试显式设置 `options.ws_replay = {}`，沿用原模型、思考档位和工具配对。省略这个字段仍会允许内核自动选择前缀。客户端显式续接、单独的历史引用、找不到调用的工具结果、取消及执行状态未知的请求均不走这条恢复路径。
+
+在 Node 日志中查找 `hop_meta.codex_persisted_context_retried`，再对照 `codex_vm_timing.attempts` 的两次请求。Rust 开启请求日志时，首次失败的尝试记录同一错误码和 `retry_same_slot`。回归见[内核回环](../../test/unit/codex-kernel-loopback.test.mjs)和 [Rust 网关集成测试](../../scheduler/crates/gateway-bin/tests/e2e_gateway_integration.rs)。
+
 ## 额度与故障转移
 
 - **HTTP Responses 提交与重试**：延迟释放 `response.created`，到首个 `response.output_*` 或正常终态才交付。输出前收到 `server_is_overloaded` 可在预算内重试同号或改选账号。普通调用方在号池耗尽时收到 HTTP 429，允许外层切换时带 `X-Vm2api-Retry: next-channel`。已受理后断线或发生传输超时的请求返回 `outcome-unknown`，显式续接 ID 只发往原账号。

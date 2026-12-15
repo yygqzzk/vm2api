@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy" / "fork"))
 import cutover  # noqa: E402
@@ -79,6 +79,18 @@ class CutoverVerification(unittest.TestCase):
         cutover.save(self.root / "database.json", self.before["database"])
         cutover.save(self.root / "manifest.json", {"database_quick_check": "ok", "payload": {}})
         cutover.save(self.root / "compose-environment.json", {"EXTRA": "production"})
+
+    def test_health_waits_for_hosted_panel_before_kernel_warmup(self):
+        self.cutover.api = Mock(side_effect=[
+            {"status": "ok"}, ConnectionError("panel starting"),
+            {"status": "ok"}, {"items": [], "actions": ["warm"]},
+        ])
+        with patch.object(cutover.time, "sleep") as sleep, patch.object(cutover.time, "monotonic", side_effect=[0, 1, 2, 121]):
+            self.cutover.wait_health()
+        self.assertEqual(self.cutover.api.call_args_list, [
+            call("/health", timeout=5), call("/api/panel/vms/fleet-status", timeout=5),
+        ] * 2)
+        sleep.assert_called_once_with(1)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the production GNU tar restore options")
     def test_payload_rollback_restores_factory_spec_and_store_without_touching_other_state(self):

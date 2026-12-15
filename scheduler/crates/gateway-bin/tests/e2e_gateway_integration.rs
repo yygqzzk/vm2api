@@ -1821,7 +1821,19 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                         .as_str()
                         .unwrap_or("")
                         .to_owned();
+                    let reject = echoed_in == "reject persisted context"
+                        && env_json["options"]["ws_replay"].is_null();
                     cap.lock().unwrap().push(env_json);
+                    if reject {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            [(
+                                header::HeaderName::from_static("x-tap-turn-timing"),
+                                HeaderValue::from_static(r#"{"transport":"websocket","request_mode":"incremental","first_event_type":"error","outcome":"error","sent":"1"}"#),
+                            )],
+                            Body::from(r#"{"error":{"type":"invalid_request_error","code":"unsupported_persisted_item_context","param":"previous_response_id"}}"#),
+                        );
+                    }
                     let reply_txt = format!("Echoed {echoed_in}");
                     let delta_ev = json!({
                         "type": "response.output_text.delta",
@@ -2209,6 +2221,50 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         assert!(
             !raw_cap.contains("SECRET_TOKEN_XYZ999") && raw_cap.contains("[[KIN_REDACT_0001]]"),
             "upstream Codex kernel must only see redacted placeholder: {raw_cap}"
+        );
+    }
+
+    // A kernel may select incremental mode even without an explicit ws_replay hint.
+    let continuation = json!({
+        "model": "gpt-6.3-astra", "stream": true, "store": false, "reasoning": {"effort":"ultra"},
+        "input": [
+            {"role":"user","content":"reject persisted context"},
+            {"type":"reasoning","summary":[]},
+            {"type":"function_call","name":"lookup","arguments":"{}","call_id":"call_1"},
+            {"type":"function_call_output","call_id":"call_1","output":"found"}
+        ]
+    });
+    let recovered = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("session-id", "persisted-context")
+                .body(Body::from(continuation.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = recovered.status();
+    let sse = recovered.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, StatusCode::OK, "{sse:?}");
+    assert!(String::from_utf8_lossy(&sse).contains("Echoed reject persisted context"));
+    {
+        let caps = codex_captured.lock().unwrap();
+        assert_eq!(caps.len(), 3);
+        assert!(caps[1]["options"]["ws_replay"].is_null());
+        assert_eq!(caps[2]["options"]["ws_replay"], json!({}));
+        assert_eq!(caps[2]["body"]["model"], "gpt-6.3-astra");
+        assert_eq!(caps[2]["body"]["reasoning"]["effort"], "ultra");
+        assert_eq!(caps[1]["body"], caps[2]["body"]);
+        assert_eq!(caps[1]["session"], caps[2]["session"]);
+        assert_eq!(caps[1]["account"], caps[2]["account"]);
+        assert_eq!(
+            caps[2]["body"]["input"].as_array().unwrap().last().unwrap()["call_id"],
+            "call_1"
         );
     }
 
@@ -4294,6 +4350,8 @@ async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() 
         pg_pool_max: 4,
         dataplane_mode: DataplaneMode::Anthropic,
         manage_node: false,
+        // The test hand-feeds the topology via `engine.bootstrap` below (legacy Node owner path).
+        topology_owner: gateway_bin::TopologyOwner::Node,
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
